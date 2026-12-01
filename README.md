@@ -230,6 +230,19 @@ conflicting revision disappears or changes before the retry, it returns
 but only `purge` removes the key's prior revisions. `get` returns `.Key_Deleted`
 with the marker's revision, distinct from `.Key_Not_Found` and an empty value.
 `bucket_delete` permanently deletes the `KV_<name>` stream and its values.
+Use `bucket_status` to read the current settings and stored message counts.
+`bucket_list_names` and `bucket_list` stream names and statuses across broker
+pages under one deadline. Entries are borrowed, and the list is not a snapshot.
+`bucket_update` and `bucket_create_or_update` replace the exposed bucket
+limits while preserving omitted advanced options and the broker's other stream
+settings. Description, replicas, placement, republish, S2 compression, and
+metadata are configurable. A positive bucket TTL
+can shorten the existing duplicate window. Storage is immutable: pass the
+existing storage type when updating a bucket. Use the returned handle or
+reopen the bucket; old handles retain their cached value-size limit and read
+mode. Lowering limits can discard revisions. Serialize configuration changes
+and deletion against these operations; JetStream does not offer conditional
+stream updates.
 
 All operations take a timeout; `create` uses one deadline for its conditional
 publish, marker lookup and conditional retry. Writes return the acknowledged
@@ -243,12 +256,30 @@ Buckets can use file or memory storage, 1–64 retained revisions per key, and a
 bucket TTL. Values are limited to 512 KiB by this client. An explicit
 `max_value_size` sets the broker's message limit (320 bytes to 512 KiB), which
 includes stored headers.
+Set `allow_msg_ttl` or a positive `limit_marker_ttl` to opt in to `ttl` on
+`create` and `purge`. The latter expires the purge marker, not the purged value.
+Write TTLs are specified in whole seconds. The broker may extend a shorter
+write TTL to `limit_marker_ttl` when history is greater than one. An expiry
+marker is reported as a purge. TTL configuration requires broker support.
+`kv_purge_deletes` trims history behind observed delete/purge markers and
+removes markers older than its threshold (default 30 minutes; negative means
+all). A newer write on the same key is preserved; the cleanup is not atomic.
+
+Use `bucket_create` with `mirror` or `sources` for origins in the local account.
+A mirror reads and watches its copy and sends writes to its origin; replication
+can lag the acknowledged write. A sourced bucket rewrites imported keys under
+its own prefix and accepts local writes. Topology setup is create-only: omit it
+on update to retain it. Origins must be ordinary KV buckets and require
+`STREAM.INFO` permission. Chained origins, external accounts, domains and
+transformed mirrors are not supported.
 Opening an existing bucket rejects input subject transforms and positive
 message limits below 320 bytes, the reserve for write headers.
 Odin-created buckets use bounded JSON reads. Opening buckets without a small
 message bound (including default Go buckets) requires `allow_direct` and uses
-Direct Get. In a cluster a Direct Get may read a replica; CAS still runs at the
-broker. Stored messages over the value limit are unsupported; a Direct Get
+Direct Get. A miss or a response from a mirror is checked with Stream Message
+Get on the requested stream; permissions must allow that request as well.
+In a cluster a Direct Get may read a replica; CAS still runs at the broker.
+Stored messages over the value limit are unsupported; a Direct Get
 reply or Watch delivery that exceeds the core 1 MiB frame limit can close the connection.
 
 Keys are limited to 512 bytes and must be literal subjects without empty tokens.
@@ -270,10 +301,16 @@ boundary, and a listing may repeat a key if it changes during the scan.
 
 Entry data is borrowed during the callback; timestamps are Unix nanoseconds.
 Call `kv_stop` on the same connection and event-loop thread to finish with
-`.Cancelled`. Disconnects and ambiguous pull timeouts end the watch with an
-error; watches do not resume automatically. The client attempts to delete its
-temporary broker consumer on completion, with broker inactivity expiry as a
-fallback. Per-key TTL, mirrors and sources remain out of scope.
+`.Cancelled`. By default, a disconnect ends the watch with an error. Enable
+`auto_recover` to recreate the consumer after reconnect or consumer loss and
+continue without replaying delivered revisions. Only retained revisions can
+be recovered; the snapshot signal is not sent twice. Each recovery has its own
+timeout. Explicit consumer-leadership-change statuses and ambiguous pull
+timeouts still end the watch. Keep the connection alive until its terminal callback.
+The client attempts to delete its temporary broker consumer on completion,
+with broker inactivity expiry as a fallback.
+Set `resume_from_revision` to watch from an inclusive revision instead of
+receiving the latest revision per key.
 
 ## Test and benchmark
 

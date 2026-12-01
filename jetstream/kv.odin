@@ -4,6 +4,7 @@ import "../nats"
 import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
@@ -22,6 +23,17 @@ Bucket_Config :: struct {
 	history: int,
 	ttl: time.Duration,
 	max_bytes, max_value_size: i64,
+	num_replicas: int, // Zero defaults to one on create and retains the current count on update.
+	// Unset options retain their current values on update.
+	description: Maybe(string),
+	placement: Maybe(Stream_Placement), // Local cluster/tags; an empty value clears placement.
+	republish: Maybe(Stream_Republish), // An empty value disables republishing.
+	compression: Maybe(bool), // S2 when true.
+	metadata: Maybe(map[string]string), // Replaces application metadata; an empty map clears it.
+	limit_marker_ttl: Maybe(time.Duration), // Positive enables message TTLs; zero clears just the marker TTL.
+	allow_msg_ttl: Maybe(bool), // Explicit opt-in without markers; once enabled, cannot be disabled.
+	mirror: Maybe(KV_Origin), // Creation only. Writes issued through the mirror target its origin.
+	sources: []KV_Origin, // Creation only. Source messages are rewritten to this bucket's key subjects.
 }
 
 // Copyable handle; owns its name and does not retain a Connection.
@@ -30,7 +42,9 @@ Bucket :: distinct Bucket_State
 	name_bytes: [KV_MAX_BUCKET]byte,
 	name_len: int,
 	max_value: int,
-	direct: bool,
+	direct, allow_ttl: bool,
+	mirror_name: [KV_MAX_BUCKET]byte,
+	mirror_len: int,
 }
 
 KV_Operation :: enum { Put, Delete, Purge }
@@ -45,34 +59,56 @@ Bucket_Handler :: #type proc(c: ^nats.Connection, bucket: Bucket, err: Error, da
 KV_Get_Handler :: #type proc(c: ^nats.Connection, entry: KV_Entry, err: Error, data: rawptr)
 KV_Write_Handler :: #type proc(c: ^nats.Connection, revision: u64, err: Error, data: rawptr)
 
+// A topology requires STREAM.INFO access to each origin. Serialize topology
+// changes and deletion/recreation; origin validation is not a broker transaction.
 bucket_create :: proc(c: ^nats.Connection, config: Bucket_Config, handler: Bucket_Handler, data: rawptr = nil,
 	timeout := DEFAULT_TIMEOUT) -> nats.Error {
-	if !valid_kv_name(config.name, true) || config.history < 0 || config.history > 64 || config.ttl < 0 ||
-	   config.max_bytes < -1 || config.max_value_size > KV_MAX_VALUE ||
-	   (config.max_value_size != 0 && config.max_value_size < KV_HEADER_ROOM) ||
-	   handler == nil || timeout <= 0 { return .Invalid_Argument }
-	buf: [256]byte
-	subject_buf: [256]byte
-	stream := fmt.bprintf(buf[:], "KV_%s", config.name)
-	filter := fmt.bprintf(subject_buf[:], "$KV.%s.>", config.name)
-	p := new_clone(Bucket_Open{handler = handler, data = data})
+	if !valid_bucket_config(config) || handler == nil || timeout <= 0 { return .Invalid_Argument }
+	deadline := time.tick_add(time.tick_now(), timeout)
+	p := Bucket_Open{handler = handler, data = data, allocator = context.allocator}
 	p.name_len = copy(p.name[:], config.name)
-	_, err := stream_create(c, {name = stream, subjects = {filter}, storage = config.storage,
-		max_bytes = config.max_bytes, max_age = config.ttl, max_msgs_per_subject = i64(max(1, config.history)),
-		max_msg_size = config.max_value_size if config.max_value_size != 0 else KV_MAX_STORED,
-		duplicate_window = min(config.ttl, 2 * time.Minute), discard_new = true, allow_rollup = true,
-		deny_delete = true, allow_direct = true}, on_bucket_info, p, timeout)
-	if err != .None { free(p) }
-	return err
+	wire := bucket_config_wire(config)
+	wire.mirror, wire.sources = kv_topology_config(config)
+	payload, err := bucket_create_payload(wire, config.name)
+	if err != nil { return .Invalid_Argument }
+	check_ttl := wire.allow_msg_ttl.? or_else false
+	if wire.mirror == nil && len(wire.sources) == 0 {
+		defer delete(payload)
+		return start_bucket_config_request(c, p, payload, deadline, "CREATE", check_ttl)
+	}
+	Pending :: struct { target: Bucket_Open, payload: []byte, deadline: time.Tick, check_ttl: bool }
+	pending := new_clone(Pending{p, payload, deadline, check_ttl})
+	start_err := check_kv_origins(c, wire.mirror, wire.sources, deadline, proc(c: ^nats.Connection, err: Error, data: rawptr) {
+		p := (^Pending)(data)
+		defer free(p, p.target.allocator)
+		defer delete(p.payload, p.target.allocator)
+		result := err
+		if result == nil {
+			if next := start_bucket_config_request(c, p.target, p.payload, p.deadline, "CREATE", p.check_ttl); next != .None { result = next }
+		}
+		if result != nil { p.target.handler(c, {}, result, p.target.data) }
+	}, pending)
+	if start_err != .None { delete(payload); free(pending) }
+	return start_err
+}
+
+@(private)
+valid_bucket_config :: proc(config: Bucket_Config) -> bool {
+	return valid_kv_name(config.name, true) && config.history >= 0 && config.history <= 64 && config.ttl >= 0 &&
+		config.max_bytes >= -1 && config.max_value_size <= KV_MAX_VALUE &&
+		(config.max_value_size == 0 || config.max_value_size >= KV_HEADER_ROOM) &&
+		config.num_replicas >= 0 && config.num_replicas <= 5 &&
+		valid_stream_options(config.republish, config.allow_msg_ttl, config.limit_marker_ttl) && valid_kv_origins(config)
 }
 
 bucket_open :: proc(c: ^nats.Connection, name: string, handler: Bucket_Handler, data: rawptr = nil,
 	timeout := DEFAULT_TIMEOUT) -> nats.Error {
 	if !valid_kv_name(name, true) || handler == nil || timeout <= 0 { return .Invalid_Argument }
 	buf: [256]byte
-	p := new_clone(Bucket_Open{handler = handler, data = data})
+	p := new_clone(Bucket_Open{handler = handler, data = data, allocator = context.allocator,
+		deadline = time.tick_add(time.tick_now(), timeout)})
 	p.name_len = copy(p.name[:], name)
-	_, err := stream_info(c, fmt.bprintf(buf[:], "KV_%s", name), on_bucket_info, p, timeout)
+	_, err := rpc_until(Stream_Info, c, fmt.bprintf(buf[:], "$JS.API.STREAM.INFO.KV_%s", name), nil, on_bucket_info, p, p.deadline)
 	if err != .None { free(p) }
 	return err
 }
@@ -96,26 +132,63 @@ bucket_delete :: proc(c: ^nats.Connection, name: string, handler: Delete_Handler
 	name_len: int,
 	handler: Bucket_Handler,
 	data: rawptr,
+	allocator: mem.Allocator,
+	deadline: time.Tick,
+	bucket: Bucket,
 }
 
 @(private)
 on_bucket_info :: proc(c: ^nats.Connection, info: Stream_Info, err: Error, data: rawptr) {
 	p := (^Bucket_Open)(data)
-	defer free(p)
-	if err != nil { p.handler(c, {}, kv_error(err), p.data); return }
-	name := string(p.name[:p.name_len])
+	if err != nil { finish_bucket_open(c, kv_error(err), p); return }
+	bucket, valid := bucket_from_info(info, p.name, p.name_len)
+	if !valid { finish_bucket_open(c, KV_Error.Bad_Bucket, p); return }
+	p.bucket = bucket
+	if info.config.mirror != nil || len(info.config.sources) != 0 {
+		if start_err := check_kv_origins(c, info.config.mirror, info.config.sources, p.deadline, finish_bucket_open, p); start_err != .None {
+			finish_bucket_open(c, start_err, p)
+		}
+		return
+	}
+	finish_bucket_open(c, nil, p)
+}
+
+@(private)
+finish_bucket_open :: proc(c: ^nats.Connection, err: Error, data: rawptr) {
+	p := (^Bucket_Open)(data)
+	defer free(p, p.allocator)
+	bucket := p.bucket if err == nil else Bucket{}
+	p.handler(c, bucket, err, p.data)
+}
+
+@(private)
+bucket_from_info :: proc(info: Stream_Info, name_bytes: [KV_MAX_BUCKET]byte, name_len: int) -> (Bucket, bool) {
+	bytes := name_bytes
+	name := string(bytes[:name_len])
 	buf, filter_buf: [256]byte
 	w := info.config
 	bounded := w.max_msg_size > 0 && w.max_msg_size <= KV_MAX_STORED
-	if w.name != fmt.bprintf(buf[:], "KV_%s", name) || len(w.subjects) != 1 ||
-	   w.subjects[0] != fmt.bprintf(filter_buf[:], "$KV.%s.>", name) || w.retention != "limits" ||
+	if w.name != fmt.bprintf(buf[:], "KV_%s", name) || w.retention != "limits" ||
 	   w.max_msgs_per_subject < 1 || w.max_msgs_per_subject > 64 || !w.allow_rollup_hdrs || w.sealed || w.no_ack ||
-	   w.mirror != nil || len(w.sources) != 0 || w.subject_transform != nil ||
+	   w.subject_transform != nil || w.allow_msg_counter ||
 	   (bounded && w.max_msg_size < KV_HEADER_ROOM) || (!bounded && !w.allow_direct) {
-		p.handler(c, {}, KV_Error.Bad_Bucket, p.data)
-		return
+		return {}, false
 	}
-	p.handler(c, {p.name, p.name_len, min(int(w.max_msg_size), KV_MAX_VALUE) if bounded else KV_MAX_VALUE, !bounded}, nil, p.data)
+	bucket := Bucket{name_bytes = name_bytes, name_len = name_len, allow_ttl = w.allow_msg_ttl,
+		max_value = min(int(w.max_msg_size), KV_MAX_VALUE) if bounded else KV_MAX_VALUE, direct = !bounded}
+	if mirror, ok := w.mirror.?; ok {
+		origin, valid := kv_origin_bucket(mirror)
+		if !valid || origin == name || len(w.subjects) != 0 || len(w.sources) != 0 ||
+		   mirror.filter_subject != "" || len(mirror.subject_transforms) != 0 { return {}, false }
+		bucket.mirror_len = copy(bucket.mirror_name[:], origin)
+	} else {
+		if len(w.subjects) != 1 || w.subjects[0] != fmt.bprintf(filter_buf[:], "$KV.%s.>", name) { return {}, false }
+		for source in w.sources {
+			origin, valid := kv_origin_bucket(source)
+			if !valid || origin == name || !valid_kv_source_transform(source, origin, name) { return {}, false }
+		}
+	}
+	return bucket, true
 }
 
 get :: proc(c: ^nats.Connection, bucket: Bucket, key: string, handler: KV_Get_Handler, data: rawptr = nil,
@@ -138,30 +211,37 @@ get_revision :: proc(c: ^nats.Connection, bucket: Bucket, key: string, revision:
 	data: rawptr,
 	subject, stream: string,
 	revision: u64,
+	deadline: time.Tick,
 }
 
 @(private)
 kv_get :: proc(c: ^nats.Connection, bucket: Bucket, key: string, revision: u64, handler: KV_Get_Handler,
-	data: rawptr, deadline: time.Tick) -> nats.Error {
+	data: rawptr, deadline: time.Tick, lookup_origin := false) -> nats.Error {
 	if bucket.name_len == 0 || !valid_kv_name(key, false) || handler == nil { return .Invalid_Argument }
 	b := bucket
 	name := string(b.name_bytes[:b.name_len])
+	subject_name := string(b.mirror_name[:b.mirror_len]) if b.mirror_len != 0 else name
+	direct := b.direct
+	if lookup_origin && b.mirror_len != 0 { name, direct = subject_name, false }
+	p := new_clone(KV_Read{handler, data, fmt.aprintf("$KV.%s.%s", subject_name, key), fmt.aprintf("KV_%s", name), revision, deadline})
+	err := start_kv_read(c, p, direct)
+	if err != .None { free_kv_read(p) }
+	return err
+}
+
+@(private)
+start_kv_read :: proc(c: ^nats.Connection, p: ^KV_Read, direct: bool) -> nats.Error {
 	buf: [256]byte
-	target := fmt.bprintf(buf[:], "$JS.API.%s.KV_%s", "DIRECT.GET" if bucket.direct else "STREAM.MSG.GET", name)
-	p := new_clone(KV_Read{handler, data, fmt.aprintf("$KV.%s.%s", name, key), fmt.aprintf("KV_%s", name), revision})
+	target := fmt.bprintf(buf[:], "$JS.API.%s.%s", "DIRECT.GET" if direct else "STREAM.MSG.GET", p.stream)
 	payload, json_err := json.marshal(struct {
 		last_by_subj: string `json:",omitempty"`,
 		seq: u64 `json:",omitempty"`,
-	}{p.subject if revision == 0 else "", revision})
+	}{p.subject if p.revision == 0 else "", p.revision})
 	defer delete(payload)
-	if json_err != nil { free_kv_read(p); return .Invalid_Argument }
+	if json_err != nil { return .Invalid_Argument }
 	err: nats.Error
-	if bucket.direct {
-		_, err = nats.request_until(c, target, payload, deadline, on_kv_direct, p)
-	} else {
-		_, err = rpc_until(Stored_KV_Response, c, target, payload, on_kv_stored, p, deadline)
-	}
-	if err != .None { free_kv_read(p) }
+	if direct { _, err = nats.request_until(c, target, payload, p.deadline, on_kv_direct, p) }
+	else { _, err = rpc_until(Stored_KV_Response, c, target, payload, on_kv_stored, p, p.deadline) }
 	return err
 }
 
@@ -210,11 +290,14 @@ next_kv_header :: proc(cursor: ^string) -> (nats.Header, bool) {
 @(private)
 on_kv_direct :: proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
 	p := (^KV_Read)(data)
-	defer free_kv_read(p)
+	owned := true
+	defer { if owned { free_kv_read(p) } }
 	if err != .None { p.handler(c, {}, err, p.data); return }
 	if status, found := wire_status(msg); found {
 		if status.code == 404 && (status.description == "No Messages" || status.description == "Message Not Found") {
-			p.handler(c, {}, KV_Error.Key_Not_Found, p.data)
+			// A mirror can answer the origin's Direct Get and report a false miss.
+			start_err := start_kv_read(c, p, false)
+			if start_err == .None { owned = false } else { p.handler(c, {}, start_err, p.data) }
 		}
 		else { p.handler(c, {}, status, p.data) }
 		return
@@ -243,8 +326,13 @@ on_kv_direct :: proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, da
 	}
 	revision, ok := strconv.parse_u64(sequence, 10)
 	buf: [20]byte
-	if invalid || stream != p.stream || !ok || sequence != fmt.bprintf(buf[:], "%d", revision) {
+	if invalid || stream == "" || !ok || sequence != fmt.bprintf(buf[:], "%d", revision) {
 		p.handler(c, {}, Client_Error.Invalid_Response, p.data)
+		return
+	}
+	if stream != p.stream {
+		start_err := start_kv_read(c, p, false)
+		if start_err == .None { owned = false } else { p.handler(c, {}, start_err, p.data) }
 		return
 	}
 	finish_kv_read(c, p, subject, revision, created, msg)
@@ -303,30 +391,31 @@ delete_key :: proc(c: ^nats.Connection, bucket: Bucket, key: string, handler: KV
 }
 
 purge :: proc(c: ^nats.Connection, bucket: Bucket, key: string, handler: KV_Write_Handler,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, revision: Maybe(u64) = nil) -> nats.Error {
-	return kv_mutate(c, bucket, key, nil, .Purge, revision, handler, data, timeout)
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, revision: Maybe(u64) = nil, ttl: time.Duration = 0) -> nats.Error {
+	return kv_mutate(c, bucket, key, nil, .Purge, revision, handler, data, timeout, ttl)
 }
 
 @(private)
 kv_mutate :: proc(c: ^nats.Connection, bucket: Bucket, key: string, value: []byte, operation: KV_Operation,
-	revision: Maybe(u64), handler: KV_Write_Handler, data: rawptr, timeout: time.Duration) -> nats.Error {
+	revision: Maybe(u64), handler: KV_Write_Handler, data: rawptr, timeout: time.Duration, ttl: time.Duration = 0) -> nats.Error {
 	if timeout <= 0 || handler == nil { return .Invalid_Argument }
 	p := new_clone(struct { handler: KV_Write_Handler, data: rawptr }{handler, data})
 	err := kv_publish(c, bucket, key, value, operation, revision, proc(c: ^nats.Connection, ack: Pub_Ack, err: Error, data: rawptr) {
 		p := (^struct { handler: KV_Write_Handler, data: rawptr })(data)
 		defer free(p)
 		p.handler(c, ack.sequence, kv_error(err), p.data)
-	}, p, time.tick_add(time.tick_now(), timeout))
+	}, p, time.tick_add(time.tick_now(), timeout), ttl)
 	if err != .None { free(p) }
 	return err
 }
 
 @(private)
 kv_publish :: proc(c: ^nats.Connection, bucket: Bucket, key: string, value: []byte, operation: KV_Operation,
-	revision: Maybe(u64), handler: Publish_Handler, data: rawptr, deadline: time.Tick) -> nats.Error {
+	revision: Maybe(u64), handler: Publish_Handler, data: rawptr, deadline: time.Tick, ttl: time.Duration = 0) -> nats.Error {
 	if bucket.name_len == 0 || !valid_kv_name(key, false) { return .Invalid_Argument }
+	if ttl != 0 && (ttl < time.Second || ttl % time.Second != 0 || (!bucket.allow_ttl && bucket.mirror_len == 0)) { return .Invalid_Argument }
 	if len(value) > bucket.max_value { return .Payload_Too_Large }
-	headers: [3]nats.Header
+	headers: [4]nats.Header
 	n := 0
 	if operation != .Put { headers[n] = {"KV-Operation", "DEL" if operation == .Delete else "PURGE"}; n += 1 }
 	if operation == .Purge { headers[n] = {"Nats-Rollup", "sub"}; n += 1 }
@@ -335,8 +424,13 @@ kv_publish :: proc(c: ^nats.Connection, bucket: Bucket, key: string, value: []by
 		headers[n] = {"Nats-Expected-Last-Subject-Sequence", fmt.bprintf(seq_buf[:], "%d", seq)}
 		n += 1
 	}
+	ttl_buf: [24]byte
+	if ttl != 0 {
+		headers[n] = {"Nats-TTL", fmt.bprintf(ttl_buf[:], "%d", i64(ttl / time.Second))}
+		n += 1
+	}
 	b := bucket
-	name := string(b.name_bytes[:b.name_len])
+	name := string(b.mirror_name[:b.mirror_len]) if b.mirror_len != 0 else string(b.name_bytes[:b.name_len])
 	stream_buf: [128]byte
 	subject_buf: [KV_MAX_BUCKET + KV_MAX_KEY + 5]byte
 	_, err := publish_until(c, fmt.bprintf(subject_buf[:], "$KV.%s.%s", name, key), value, handler, data, deadline,
@@ -351,22 +445,23 @@ kv_publish :: proc(c: ^nats.Connection, bucket: Bucket, key: string, value: []by
 	deadline: time.Tick,
 	handler: KV_Write_Handler,
 	data: rawptr,
+	ttl: time.Duration,
 }
 
 create :: proc(c: ^nats.Connection, bucket: Bucket, key: string, value: []byte, handler: KV_Write_Handler,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, ttl: time.Duration = 0) -> nats.Error {
 	if timeout <= 0 || handler == nil || bucket.name_len == 0 || !valid_kv_name(key, false) { return .Invalid_Argument }
 	if len(value) > bucket.max_value { return .Payload_Too_Large }
 	deadline := time.tick_add(time.tick_now(), timeout)
-	p := new_clone(KV_Create{bucket, strings.clone(key), slice.clone(value), deadline, handler, data})
+	p := new_clone(KV_Create{bucket, strings.clone(key), slice.clone(value), deadline, handler, data, ttl})
 	err := kv_publish(c, bucket, key, value, .Put, u64(0), proc(c: ^nats.Connection, ack: Pub_Ack, err: Error, data: rawptr) {
 		p := (^KV_Create)(data)
 		api, ok := err.(API_Error)
 		// 10164 is an in-flight CAS, not a committed revision to look up.
 		if !ok || api.err_code != 10071 { finish_kv_create(c, p, ack.sequence, kv_error(err)); return }
-		start_err := kv_get(c, p.bucket, p.key, 0, on_create_lookup, p, p.deadline)
+		start_err := kv_get(c, p.bucket, p.key, 0, on_create_lookup, p, p.deadline, lookup_origin = true)
 		if start_err != .None { finish_kv_create(c, p, 0, start_err) }
-	}, p, p.deadline)
+	}, p, p.deadline, p.ttl)
 	if err != .None { free_kv_create(p) }
 	return err
 }
@@ -383,7 +478,7 @@ on_create_lookup :: proc(c: ^nats.Connection, entry: KV_Entry, err: Error, data:
 	}
 	start_err := kv_publish(c, p.bucket, p.key, p.value, .Put, entry.revision, proc(c: ^nats.Connection, ack: Pub_Ack, err: Error, data: rawptr) {
 		finish_kv_create(c, (^KV_Create)(data), ack.sequence, kv_error(err))
-	}, p, p.deadline)
+	}, p, p.deadline, p.ttl)
 	if start_err != .None { finish_kv_create(c, p, 0, start_err) }
 }
 

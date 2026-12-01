@@ -1,6 +1,7 @@
 package jetstream
 
 import "../nats"
+import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
@@ -12,10 +13,19 @@ import "core:time"
 Error :: union { nats.Error, API_Error, Status, Client_Error, KV_Error }
 API_Error :: struct { code, err_code: int, description: string }
 Status :: struct { code: int, description: string }
-Client_Error :: enum { Invalid_Response }
+Client_Error :: enum { Invalid_Response, Message_TTL_Not_Supported }
 DEFAULT_TIMEOUT :: 5 * time.Second
 
 Storage :: enum { File, Memory }
+Stream_Placement :: struct {
+	cluster: string,
+	tags: []string `json:",omitempty"`,
+}
+Stream_Republish :: struct {
+	src: string `json:",omitempty"`,
+	dest: string,
+	headers_only: bool `json:",omitempty"`,
+}
 Stream_Config :: struct {
 	name: string,
 	subjects: []string,
@@ -24,15 +34,30 @@ Stream_Config :: struct {
 	max_age, duplicate_window: time.Duration,
 	max_msgs_per_subject, max_msg_size: i64,
 	discard_new, allow_rollup, deny_delete, allow_direct: bool,
+	num_replicas: int, // Zero defaults to one for creation only.
+	description: Maybe(string),
+	placement: Maybe(Stream_Placement),
+	republish: Maybe(Stream_Republish),
+	compression: Maybe(bool), // S2 when true.
+	metadata: Maybe(map[string]string),
+	allow_msg_ttl: Maybe(bool),
+	subject_delete_marker_ttl: Maybe(time.Duration),
 }
 Stream_Info :: struct {
 	config: struct {
 		name, storage, retention: string,
 		subjects: []string,
+		num_replicas: int,
+		description, compression: string,
+		placement: Maybe(Stream_Placement),
+		republish: Maybe(Stream_Republish),
+		metadata: map[string]string,
+		max_age, duplicate_window, subject_delete_marker_ttl: time.Duration,
+		allow_msg_ttl, deny_purge, allow_msg_counter: bool,
 		max_msgs_per_subject, max_msg_size: i64,
 		allow_direct, allow_rollup_hdrs, sealed, no_ack: bool,
-		mirror: Maybe(struct { name: string }),
-		sources: []struct { name: string },
+		mirror: Maybe(Stream_Origin),
+		sources: []Stream_Origin,
 		subject_transform: Maybe(struct { src, dest: string }),
 	},
 	state: struct { messages, bytes, first_seq, last_seq: u64 },
@@ -52,34 +77,133 @@ Pub_Ack :: struct {
 	duplicate: bool,
 }
 Delete_Result :: struct { success: bool }
+Purge_Result :: struct { success: bool, purged: u64 }
+Account_Info :: struct {
+	memory, storage, streams, consumers: u64,
+	domain: string,
+	api: Maybe(struct { total, errors: u64, level: int }),
+}
+Names_Page :: struct {
+	total, offset, limit: int,
+	streams, consumers: []string,
+}
+Stored_Message :: struct {
+	subject, created: string,
+	revision: u64,
+	value: []byte,
+	headers: string,
+}
+Stored_Message_Handler :: #type proc(^nats.Connection, Stored_Message, Error, rawptr)
 
 Stream_Handler :: #type proc(c: ^nats.Connection, value: Stream_Info, err: Error, data: rawptr)
 Consumer_Handler :: #type proc(c: ^nats.Connection, value: Consumer_Info, err: Error, data: rawptr)
 Publish_Handler :: #type proc(c: ^nats.Connection, value: Pub_Ack, err: Error, data: rawptr)
 Delete_Handler :: #type proc(c: ^nats.Connection, value: Delete_Result, err: Error, data: rawptr)
+Purge_Handler :: #type proc(c: ^nats.Connection, value: Purge_Result, err: Error, data: rawptr)
+Account_Handler :: #type proc(c: ^nats.Connection, value: Account_Info, err: Error, data: rawptr)
+Names_Handler :: #type proc(c: ^nats.Connection, value: Names_Page, err: Error, data: rawptr)
+
+account_info :: proc(c: ^nats.Connection, handler: Account_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
+	return rpc(Account_Info, c, "$JS.API.INFO", nil, handler, data, timeout)
+}
+
+// Names are borrowed; use the returned offset and actual count for the next page.
+stream_names :: proc(c: ^nats.Connection, offset: int, handler: Names_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
+	if offset < 0 { return 0, .Invalid_Argument }
+	return control(Names_Page, c, "$JS.API.STREAM.NAMES", struct { offset: int }{offset}, handler, data, timeout)
+}
+
+consumer_names :: proc(c: ^nats.Connection, stream: string, offset: int, handler: Names_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
+	if !valid_name(stream) || offset < 0 { return 0, .Invalid_Argument }
+	buf: [256]byte
+	return control(Names_Page, c, fmt.bprintf(buf[:], "$JS.API.CONSUMER.NAMES.%s", stream), struct { offset: int }{offset}, handler, data, timeout)
+}
 
 stream_create :: proc(c: ^nats.Connection, config: Stream_Config, handler: Stream_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
+	return stream_configure(c, config, handler, data, timeout, "CREATE")
+}
+
+// Replaces the configuration, including defaults for omitted fields. Use only
+// for streams whose required settings are represented by Stream_Config.
+// Set num_replicas explicitly; read it from stream_info to retain it.
+stream_update :: proc(c: ^nats.Connection, config: Stream_Config, handler: Stream_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
+	if config.num_replicas == 0 { return 0, .Invalid_Argument }
+	return stream_configure(c, config, handler, data, timeout, "UPDATE")
+}
+
+@(private)
+stream_configure :: proc(c: ^nats.Connection, config: Stream_Config, handler: Stream_Handler, data: rawptr, timeout: time.Duration, action: string) -> (nats.Request_ID, nats.Error) {
 	if !valid_name(config.name) || len(config.subjects) == 0 || len(config.subjects) > 128 ||
 	   config.max_msgs < -1 || config.max_bytes < -1 || config.max_age < 0 || config.duplicate_window < 0 ||
-	   config.max_msgs_per_subject < -1 || config.max_msg_size < -1 || config.max_msg_size > i64(max(i32)) { return 0, .Invalid_Argument }
+	   config.num_replicas < 0 || config.num_replicas > 5 ||
+	   config.max_msgs_per_subject < -1 || config.max_msg_size < -1 || config.max_msg_size > i64(max(i32)) ||
+	   !valid_stream_options(config.republish, config.allow_msg_ttl, config.subject_delete_marker_ttl) { return 0, .Invalid_Argument }
 	for subject in config.subjects { if !valid_filter(subject) { return 0, .Invalid_Argument } }
-	wire: struct {
-		name, storage: string,
-		subjects: []string,
-		max_msgs: i64 `json:",omitempty"`,
-		max_bytes: i64 `json:",omitempty"`,
-		max_age: i64 `json:",omitempty"`,
-		duplicate_window: i64 `json:",omitempty"`,
-		num_replicas: int,
-		max_msgs_per_subject, max_msg_size: i64 `json:",omitempty"`,
-		discard: string `json:",omitempty"`,
-		allow_rollup_hdrs, deny_delete, allow_direct: bool `json:",omitempty"`,
-	} = {config.name, "memory" if config.storage == .Memory else "file", config.subjects,
-	     config.max_msgs, config.max_bytes, i64(config.max_age), i64(config.duplicate_window), 1,
-	     config.max_msgs_per_subject, config.max_msg_size, "new" if config.discard_new else "",
-	     config.allow_rollup, config.deny_delete, config.allow_direct}
+	wire := stream_config_wire(config)
+	wire.num_replicas = max(config.num_replicas, 1)
 	buf: [256]byte
-	return control(Stream_Info, c, fmt.bprintf(buf[:], "$JS.API.STREAM.CREATE.%s", config.name), wire, handler, data, timeout)
+	return control(Stream_Info, c, fmt.bprintf(buf[:], "$JS.API.STREAM.%s.%s", action, config.name), wire, handler, data, timeout)
+}
+
+@(private) Stream_Config_Wire :: struct {
+	name: string `json:",omitempty"`,
+	storage: string,
+	subjects: []string `json:",omitempty"`,
+	mirror: Maybe(Stream_Origin) `json:",omitempty"`,
+	sources: []Stream_Origin `json:",omitempty"`,
+	max_msgs: Maybe(i64) `json:",omitempty"`,
+	max_bytes, max_msgs_per_subject, max_msg_size: i64,
+	max_age: time.Duration,
+	duplicate_window: Maybe(time.Duration) `json:",omitempty"`,
+	num_replicas: Maybe(int) `json:",omitempty"`,
+	discard: string `json:",omitempty"`,
+	allow_rollup_hdrs, deny_delete, allow_direct: Maybe(bool) `json:",omitempty"`,
+	description: Maybe(string) `json:",omitempty"`,
+	placement: Maybe(Stream_Placement) `json:",omitempty"`,
+	republish: union { Stream_Republish, json.Null } `json:",omitempty"`,
+	compression: Maybe(string) `json:",omitempty"`,
+	metadata: Maybe(map[string]string) `json:",omitempty"`,
+	allow_msg_ttl: Maybe(bool) `json:",omitempty"`,
+	subject_delete_marker_ttl: Maybe(time.Duration) `json:",omitempty"`,
+}
+
+@(private)
+valid_stream_options :: proc(republish: Maybe(Stream_Republish), allow_ttl: Maybe(bool), marker_ttl: Maybe(time.Duration)) -> bool {
+	if rp, present := republish.?; present {
+		if rp.dest == "" {
+			if rp.src != "" || rp.headers_only { return false }
+		} else if rp.src != "" && !valid_filter(rp.src) { return false }
+		// Destination transforms have a different grammar from subject filters.
+	}
+	if ttl, present := marker_ttl.?; present && ttl != 0 {
+		return ttl >= time.Second && !(allow_ttl != nil && !allow_ttl.?)
+	}
+	return true
+}
+
+@(private)
+stream_config_wire :: proc(config: Stream_Config) -> Stream_Config_Wire {
+	wire := Stream_Config_Wire{
+		name = config.name, storage = "memory" if config.storage == .Memory else "file", subjects = config.subjects,
+		max_bytes = config.max_bytes, max_age = config.max_age,
+		max_msgs_per_subject = config.max_msgs_per_subject, max_msg_size = config.max_msg_size,
+		discard = "new" if config.discard_new else "",
+		description = config.description, placement = config.placement, metadata = config.metadata,
+		allow_msg_ttl = config.allow_msg_ttl, subject_delete_marker_ttl = config.subject_delete_marker_ttl,
+	}
+	if config.max_msgs != 0 { wire.max_msgs = config.max_msgs }
+	if config.allow_rollup { wire.allow_rollup_hdrs = true }
+	if config.deny_delete { wire.deny_delete = true }
+	if config.allow_direct { wire.allow_direct = true }
+	if config.num_replicas != 0 { wire.num_replicas = config.num_replicas }
+	if config.duplicate_window != 0 { wire.duplicate_window = config.duplicate_window }
+	if rp, ok := config.republish.?; ok {
+		if rp.dest != "" { wire.republish = rp }
+		else { wire.republish = json.Null(nil) }
+	}
+	if compressed, ok := config.compression.?; ok { wire.compression = "s2" if compressed else "none" }
+	if ttl, ok := config.subject_delete_marker_ttl.?; ok && ttl > 0 { wire.allow_msg_ttl = true }
+	return wire
 }
 
 stream_info :: proc(c: ^nats.Connection, stream: string, handler: Stream_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
@@ -92,6 +216,46 @@ stream_delete :: proc(c: ^nats.Connection, stream: string, handler: Delete_Handl
 	if !valid_name(stream) { return 0, .Invalid_Argument }
 	buf: [256]byte
 	return rpc(Delete_Result, c, fmt.bprintf(buf[:], "$JS.API.STREAM.DELETE.%s", stream), nil, handler, data, timeout)
+}
+
+// An empty filter selects the entire stream. Keep zero removes all matches.
+stream_purge :: proc(c: ^nats.Connection, stream: string, handler: Purge_Handler, data: rawptr = nil,
+	timeout := DEFAULT_TIMEOUT, filter := "", keep: u64 = 0) -> (nats.Request_ID, nats.Error) {
+	if !valid_name(stream) || (filter != "" && !valid_filter(filter)) { return 0, .Invalid_Argument }
+	buf: [256]byte
+	wire := struct { filter: string, keep: u64 }{filter, keep}
+	return control(Purge_Result, c, fmt.bprintf(buf[:], "$JS.API.STREAM.PURGE.%s", stream), wire, handler, data, timeout)
+}
+
+// Select exactly one stored message by sequence or by last matching subject.
+stream_get_message :: proc(c: ^nats.Connection, stream: string, handler: Stored_Message_Handler, data: rawptr = nil,
+	timeout := DEFAULT_TIMEOUT, sequence: u64 = 0, last_by_subject := "") -> (nats.Request_ID, nats.Error) {
+	if !valid_name(stream) || handler == nil || (sequence == 0) == (last_by_subject == "") ||
+	   (last_by_subject != "" && !valid_filter(last_by_subject)) { return 0, .Invalid_Argument }
+	Pending :: struct { handler: Stored_Message_Handler, data: rawptr, sequence: u64, filter: string, allocator: mem.Allocator }
+	p := new_clone(Pending{handler, data, sequence, strings.clone(last_by_subject), context.allocator})
+	buf: [256]byte
+	wire := struct { seq: u64 `json:",omitempty"`, last_by_subj: string `json:",omitempty"` }{sequence, last_by_subject}
+	id, err := control(Stored_KV_Response, c, fmt.bprintf(buf[:], "$JS.API.STREAM.MSG.GET.%s", stream), wire,
+		proc(c: ^nats.Connection, response: Stored_KV_Response, err: Error, data: rawptr) {
+			p := (^Pending)(data)
+			defer free(p, p.allocator)
+			defer delete(p.filter, p.allocator)
+			if err != nil { p.handler(c, {}, err, p.data); return }
+			m := response.message
+			value, value_err := base64.decode(m.data, options = {.Strict})
+			defer delete(value)
+			headers, headers_err := base64.decode(m.hdrs, options = {.Strict})
+			defer delete(headers)
+			if value_err != nil || headers_err != nil || m.time == "" ||
+			   (p.sequence != 0 && m.seq != p.sequence) || (p.filter != "" && !matches_filter(m.subject, p.filter)) {
+				p.handler(c, {}, Client_Error.Invalid_Response, p.data)
+				return
+			}
+			p.handler(c, {m.subject, m.time, m.seq, value, string(headers)}, nil, p.data)
+		}, p, timeout)
+	if err != .None { delete(p.filter); free(p) }
+	return id, err
 }
 
 consumer_create :: proc(c: ^nats.Connection, stream: string, config: Consumer_Config, handler: Consumer_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
@@ -148,6 +312,7 @@ RPC :: struct($T: typeid) {
 	handler: proc(^nats.Connection, T, Error, rawptr),
 	data: rawptr,
 	expected_stream: string,
+	allocator: mem.Allocator,
 }
 
 @(private)
@@ -172,11 +337,11 @@ rpc_until :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []b
 	handler: proc(^nats.Connection, T, Error, rawptr), data: rawptr, deadline: time.Tick,
 	headers: []nats.Header = nil, expected_stream := "") -> (nats.Request_ID, nats.Error) {
 	if handler == nil { return 0, .Invalid_Argument }
-	p := new_clone(RPC(T){handler, data, strings.clone(expected_stream)})
+	p := new_clone(RPC(T){handler, data, strings.clone(expected_stream), context.allocator})
 	id, err := nats.request_until(c, subject, payload, deadline, proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
 		p := (^RPC(T))(data)^
-		free((^RPC(T))(data))
-		defer delete(p.expected_stream)
+		free((^RPC(T))(data), p.allocator)
+		defer delete(p.expected_stream, p.allocator)
 		if err != .None { p.handler(c, {}, err, p.data); return }
 		if status, found := wire_status(msg); found { p.handler(c, {}, status, p.data); return }
 		arena: mem.Dynamic_Arena
@@ -205,6 +370,9 @@ valid_response :: proc(value: $T, expected_stream: string) -> bool {
 	else when T == Consumer_Info { return value.stream_name != "" && value.name != "" }
 	else when T == KV_Scan_Info { return value.stream_name != "" && value.name != "" }
 	else when T == Delete_Result { return value.success }
+	else when T == Purge_Result { return value.success }
+	else when T == Account_Info { return value.api != nil }
+	else when T == Names_Page { return value.total >= 0 && value.offset >= 0 && value.limit > 0 }
 	else when T == Stored_KV_Response { return value.message.subject != "" && value.message.seq != 0 }
 }
 
@@ -226,6 +394,19 @@ valid_filter :: proc(subject: string) -> bool {
 		if token == "" || (strings.contains_any(token, "*>") && token != "*" && !(token == ">" && rest == "")) { return false }
 	}
 	return subject[len(subject)-1] != '.'
+}
+
+@(private)
+matches_filter :: proc(subject, filter: string) -> bool {
+	if !valid_filter(subject) || strings.contains_any(subject, "*>") { return false }
+	left, pattern := subject, filter
+	for token in strings.split_by_byte_iterator(&pattern, '.') {
+		part, found := strings.split_by_byte_iterator(&left, '.')
+		if !found { return false }
+		if token == ">" { return true } // At least one token must remain.
+		if token != "*" && token != part { return false }
+	}
+	return left == ""
 }
 
 @(private)

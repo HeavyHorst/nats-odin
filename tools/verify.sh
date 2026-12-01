@@ -53,6 +53,11 @@ if [[ $mode == jetstream || $mode == kv ]]; then
     "$server" -v
     start_jetstream
     if [[ $mode == kv ]]; then
+        timeout 15 "$scratch/odin" kv "$endpoint" bulk
+        timeout 15 "$scratch/odin" kv "$endpoint" topology
+        timeout 15 "$scratch/odin" kv "$endpoint" recover
+        timeout 15 "$scratch/odin" kv "$endpoint" config
+        timeout 15 "$scratch/odin" kv "$endpoint" ttl
         (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" ./kv)
         timeout 10 "$scratch/go" "$endpoint" setup
         timeout 15 "$scratch/odin" kv "$endpoint" core
@@ -62,6 +67,21 @@ if [[ $mode == jetstream || $mode == kv ]]; then
         server_pid=
         start_jetstream
         timeout 10 "$scratch/odin" kv "$endpoint" after-restart
+        kill "$server_pid"
+        wait "$server_pid"
+        server_pid=
+        cat >"$scratch/bulk.conf" <<'EOF'
+jetstream { domain: BULK }
+mappings {
+    "$JS.API.STREAM.PURGE.KV_BULK_RACE": "bulk.purge.gate"
+    "$JS.API.DIRECT.GET.KV_DIRECT_ORIGIN": "$JS.API.DIRECT.GET.KV_DIRECT_MIRROR"
+}
+EOF
+        "$server" -a 127.0.0.1 -p "$port" -sd "$scratch/bulk-store" -c "$scratch/bulk.conf" >"$scratch/server.log" 2>&1 &
+        server_pid=$!
+        wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
+        timeout 15 "$scratch/odin" kv "$endpoint" bulk-race
+        timeout 15 "$scratch/odin" kv "$endpoint" direct-mirror
         kill "$server_pid"
         wait "$server_pid"
         server_pid=

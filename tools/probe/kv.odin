@@ -2,6 +2,7 @@ package main
 
 import js "../../jetstream"
 import "../../nats"
+import "core:encoding/json"
 import "core:fmt"
 import "core:nbio"
 import "core:net"
@@ -60,9 +61,21 @@ kv_check :: proc(c: ^nats.Connection, bucket: js.Bucket, key: string, expect: []
 integration_kv :: proc(endpoint: net.Endpoint, mode: string) {
 	if mode == "errors" { kv_error_paths(endpoint); return }
 	if mode == "scan-script" { kv_scripted_scans(endpoint); return }
+	if mode == "recover" { integration_kv_recover(endpoint); return }
+	if mode == "config" { integration_kv_config(endpoint); return }
+	if mode == "config-replicas" { integration_kv_config(endpoint, "odin-replica-probe", "kv-eligible"); return }
+	if mode == "bulk" { integration_kv_bulk(endpoint); return }
+	if mode == "bulk-race" { integration_kv_bulk_race(endpoint); return }
 	c: nats.Connection
 	connect(&c, endpoint)
 	defer close(&c)
+	if mode == "ttl" { kv_ttl_paths(&c); return }
+	if mode == "topology" { kv_topology_paths(&c); return }
+	if mode == "direct-mirror" { kv_direct_mirror_paths(&c); return }
+	if mode == "management" || mode == "management-replicas" {
+		kv_management_paths(&c, 3 if mode == "management-replicas" else 1)
+		return
+	}
 	r: KV_Result
 	if mode == "after-restart" {
 		assert(js.bucket_open(&c, "ODIN_KV", kv_opened, &r) == .None)
@@ -85,6 +98,7 @@ integration_kv :: proc(endpoint: net.Endpoint, mode: string) {
 		return
 	}
 	assert(mode == "core")
+	kv_management_paths(&c, 1)
 	assert(js.bucket_open(&c, "GO.KV", kv_opened, &r) == .Invalid_Argument && !r.done)
 	_, stream_err := js.stream_create(&c, {name = "KV_FOREIGN", subjects = {"not.kv"}},
 		proc(_: ^nats.Connection, _: js.Stream_Info, err: js.Error, data: rawptr) {
@@ -206,6 +220,157 @@ integration_kv :: proc(endpoint: net.Endpoint, mode: string) {
 	kv_scan_paths(&c, &d, g, endpoint)
 }
 
+KV_Status_Result :: struct {
+	done: bool,
+	err: js.Error,
+	want: js.Bucket_Status,
+}
+
+// Leave space for the stored _nats.req.level, but not the two INFO-only fields.
+KV_METADATA_PADDING :: 128 * 1024 - 16 - len("owner") - len("test \"Ω\"") - len("padding")
+
+kv_status_checked :: proc(_: ^nats.Connection, got: js.Bucket_Status, err: js.Error, data: rawptr) {
+	r := (^KV_Status_Result)(data)
+	assert(!r.done)
+	r.done, r.err = true, err
+	if err != nil { assert(got.name == "" && got.metadata == nil); return }
+	w := r.want
+	assert(got.name == w.name && got.backing_store == "JetStream" && got.history == w.history && got.ttl == w.ttl &&
+		got.limit_marker_ttl == w.limit_marker_ttl && got.compressed == w.compressed && got.num_replicas == w.num_replicas,
+		fmt.tprintf("unexpected KV status: %v, wanted %v", got, w))
+	assert(got.values == w.values && (got.bytes > 0) == (w.values > 0))
+	if w.compressed {
+		assert(got.metadata["owner"] == "test \"Ω\"")
+		assert(len(got.metadata["padding"]) == KV_METADATA_PADDING)
+		for b in transmute([]byte)got.metadata["padding"] { assert(b == 'x') }
+		assert(got.metadata["_nats.ver"] != "" && got.metadata["_nats.level"] != "")
+	}
+}
+
+kv_status_check :: proc(c: ^nats.Connection, name: string, want: js.Bucket_Status = {}, err: js.Error = nil) {
+	r := KV_Status_Result{want = want}
+	assert(js.bucket_status(c, name, kv_status_checked, &r) == .None)
+	assert(nbio.run_until(&r.done) == nil && r.done && r.err == err,
+		fmt.tprintf("KV status %s: got %v, wanted %v", name, r.err, err))
+}
+
+kv_management_paths :: proc(c: ^nats.Connection, replicas: int) {
+	// Neither Stream_Config nor Bucket_Config exposes these fixture settings.
+	first: u64 = 9007199254740993 if replicas == 1 else 1
+	padding := strings.repeat("x", KV_METADATA_PADDING)
+	defer delete(padding)
+	seed := fmt.aprintf("%s%d%s%s%s%d%s", `{"name":"KV_MANAGED","subjects":["$KV.MANAGED.>"],"num_replicas":`, replicas, `,
+		"description":"keep me", "allow_rollup_hdrs":true,"allow_direct":true,"deny_delete":true,
+		"discard":"new","max_msgs":200,"max_msgs_per_subject":3,"max_msg_size":1024,"compression":"s2",
+		"duplicate_window":45000000000,"allow_msg_ttl":true,"subject_delete_marker_ttl":5000000000,
+		"metadata":{"owner":"test \"Ω\"","padding":"`, padding, `"},"first_seq":`, first, `,"consumer_limits":{"max_ack_pending":9}}`)
+	defer delete(seed)
+	done := false
+	_, err := nats.request(c, "$JS.API.STREAM.CREATE.KV_MANAGED", transmute([]byte)seed,
+		proc(_: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
+			assert(err == .None && strings.contains(string(msg.data), `"name":"KV_MANAGED"`) &&
+				!strings.contains(string(msg.data), `"error":`), fmt.tprintf("seed stream: %v %s", err, string(msg.data)))
+			(^bool)(data)^ = true
+		}, &done)
+	assert(err == .None && nbio.run_until(&done) == nil && done)
+	status := js.Bucket_Status{name = "MANAGED", history = 3, limit_marker_ttl = 5 * time.Second, compressed = true,
+		num_replicas = replicas}
+	kv_status_check(c, "MANAGED", status)
+	kv_status_check(c, "NO_BUCKET", err = js.KV_Error.Bucket_Not_Found)
+	pending: KV_Status_Result
+	assert(js.bucket_status(c, "bad.name", kv_status_checked, &pending) == .Invalid_Argument && !pending.done)
+
+	r: KV_Result
+	assert(js.bucket_update(c, {name = "NO_BUCKET"}, kv_opened, &r) == .None)
+	kv_wait(&r, js.KV_Error.Bucket_Not_Found)
+	r = {}
+	assert(js.bucket_update(c, {name = "MANAGED", history = 65}, kv_opened, &r) == .Invalid_Argument && !r.done)
+	assert(js.bucket_open(c, "MANAGED", kv_opened, &r) == .None)
+	kv_wait(&r)
+	managed := r.bucket
+	kv_scan_put(c, managed, "key", 1)
+	kv_scan_put(c, managed, "key", 2)
+	r = {}
+	assert(js.delete_key(c, managed, "key", kv_written, &r) == .None)
+	kv_wait(&r)
+	assert(r.revision == first + 2)
+	status.values = 3
+	kv_status_check(c, "MANAGED", status)
+
+	r = {}
+	assert(js.bucket_update(c, {name = "MANAGED", history = 4, ttl = 60 * time.Second, max_bytes = 65536,
+		max_value_size = 512}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	managed = r.bucket
+	status.history, status.ttl = 4, 60 * time.Second
+	kv_status_check(c, "MANAGED", status)
+	kv_managed_config_check(c, first, 45 * time.Second, 65536)
+	kv_check(c, managed, "key", {1}, revision = first)
+	kv_check(c, managed, "key", err = js.KV_Error.Key_Deleted, operation = .Delete)
+	r = {}
+	too_large: [513]byte
+	assert(js.put(c, managed, "key", too_large[:], kv_written, &r) == .Payload_Too_Large && !r.done)
+
+	assert(js.bucket_create_or_update(c, {name = "MANAGED", history = 5, ttl = 30 * time.Second}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	status.history, status.ttl = 5, 30 * time.Second
+	kv_status_check(c, "MANAGED", status)
+	kv_managed_config_check(c, first, 30 * time.Second, -1)
+	r = {}
+	assert(js.bucket_create_or_update(c, {name = "MANAGED", history = 5}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	status.ttl = 0
+	kv_status_check(c, "MANAGED", status)
+	kv_managed_config_check(c, first, 30 * time.Second, -1)
+
+	r = {}
+	assert(js.bucket_create_or_update(c, {name = "UPSERT_NEW", storage = .Memory, history = 2}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	kv_scan_put(c, r.bucket, "first", 1)
+	kv_status_check(c, "UPSERT_NEW", {name = "UPSERT_NEW", history = 2, values = 1, num_replicas = 1})
+
+	done = false
+	_, err = js.stream_create(c, {name = "KV_MANAGEMENT_FOREIGN", subjects = {"foreign"}},
+		proc(_: ^nats.Connection, _: js.Stream_Info, err: js.Error, data: rawptr) {
+			assert(err == nil)
+			(^bool)(data)^ = true
+		}, &done)
+	assert(err == .None && nbio.run_until(&done) == nil && done)
+	kv_status_check(c, "MANAGEMENT_FOREIGN", err = js.KV_Error.Bad_Bucket)
+	r = {}
+	assert(js.bucket_update(c, {name = "MANAGEMENT_FOREIGN"}, kv_opened, &r) == .None)
+	kv_wait(&r, js.KV_Error.Bad_Bucket)
+	r = {}
+	assert(js.bucket_create_or_update(c, {name = "MANAGEMENT_FOREIGN"}, kv_opened, &r) == .None)
+	kv_wait(&r, js.KV_Error.Bad_Bucket)
+	fmt.printf("PASS: KV status, update, create-or-update and preserved stream options (R%d)\n", replicas)
+}
+
+kv_managed_config_check :: proc(c: ^nats.Connection, first: u64, window: time.Duration, max_bytes: i64) {
+	Expected :: struct { done: bool, first: u64, window, max_bytes: i64 }
+	checked := Expected{false, first, i64(window), max_bytes}
+	_, err := nats.request(c, "$JS.API.STREAM.INFO.KV_MANAGED", nil,
+		proc(_: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
+			info: struct { config: struct {
+				description, discard: string,
+				first_seq: u64,
+				max_msgs, max_bytes, duplicate_window: i64,
+				allow_msg_ttl, allow_direct, deny_delete: bool,
+				consumer_limits: struct { max_ack_pending: int },
+			} }
+			assert(err == .None && json.unmarshal(msg.data, &info, .JSON) == nil)
+			defer { delete(info.config.description); delete(info.config.discard) }
+			w := info.config
+			checked := (^Expected)(data)
+			assert(w.description == "keep me" && w.discard == "new" && w.first_seq == checked.first &&
+				w.max_msgs == 200 && w.max_bytes == checked.max_bytes && w.duplicate_window == checked.window &&
+				w.allow_msg_ttl && w.allow_direct && w.deny_delete && w.consumer_limits.max_ack_pending == 9,
+				fmt.tprintf("unexpected stream config: %v", w))
+			checked.done = true
+		}, &checked)
+	assert(err == .None && nbio.run_until(&checked.done) == nil && checked.done)
+}
+
 KV_Scan_Probe :: struct {
 	id: js.KV_Scan_ID,
 	keys: [dynamic]string,
@@ -316,6 +481,29 @@ kv_scan_paths :: proc(c, writer: ^nats.Connection, go_bucket: js.Bucket, endpoin
 	assert(js.delete_key(writer, b, "versions", kv_written, &mutation) == .None)
 	kv_wait(&mutation)
 	for i in 0..<35 { kv_scan_put(writer, b, fmt.tprintf("key.%02d", i), byte(i)) }
+
+	_, err = js.kv_watch(c, b, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r,
+		options = {resume_from_revision = mutation.revision - 1, include_history = true})
+	assert(err == .Invalid_Argument && !r.done)
+	r.stop_snapshot = true
+	r.id, err = js.kv_watch(c, b, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r,
+		filters = {"versions"}, options = {resume_from_revision = mutation.revision - 1})
+	assert(err == .None)
+	kv_scan_wait(&r, nats.Error.Cancelled)
+	assert(r.snapshot && r.snapshot_count == 2 && slice.equal(r.revisions[:], []u64{mutation.revision - 1, mutation.revision}))
+	assert(r.ops[0] == .Put && r.ops[1] == .Delete && slice.equal(r.values[:], []int{2, -1}))
+	kv_scan_reset(&r)
+
+	start_revision := kv_check(c, b, "key.34", {34}) + 2
+	r.stop_count = 1
+	r.id, err = js.kv_watch(c, b, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r,
+		filters = {"resume"}, options = {resume_from_revision = start_revision})
+	assert(err == .None && nbio.run_until(&r.snapshot) == nil && r.snapshot_count == 0)
+	kv_scan_put(writer, b, "resume", 1) // One revision before the starting sequence.
+	kv_scan_put(writer, b, "resume", 2)
+	kv_scan_wait(&r, nats.Error.Cancelled)
+	assert(slice.equal(r.revisions[:], []u64{start_revision}) && slice.equal(r.values[:], []int{2}))
+	kv_scan_reset(&r)
 
 	_, err = js.kv_list_keys(c, b, kv_scan_key, kv_scan_done, &r, filters = {"key.>", "key.*"})
 	assert(err == .Invalid_Argument && !r.done)
