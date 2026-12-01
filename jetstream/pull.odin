@@ -26,32 +26,31 @@ Fetch_Done :: #type proc(c: ^nats.Connection, result: Fetch_Result, data: rawptr
 // Each callback borrows the message. Every accepted pull completes exactly
 // once, even if a message callback cancels the pull or closes the connection.
 fetch :: proc(c: ^nats.Connection, stream, consumer: string, batch: int,
-	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (Fetch_ID, nats.Error) {
+	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (Fetch_ID, nats.Error) {
 	if timeout <= 0 { return 0, .Invalid_Argument }
-	return fetch_until(c, stream, consumer, batch, time.tick_add(time.tick_now(), timeout), on_message, on_done, data)
+	return fetch_until(c, stream, consumer, batch, time.tick_add(time.tick_now(), timeout), on_message, on_done, data, route = route)
 }
 
 fetch_no_wait :: proc(c: ^nats.Connection, stream, consumer: string, batch: int,
-	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (Fetch_ID, nats.Error) {
+	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (Fetch_ID, nats.Error) {
 	if timeout <= 0 { return 0, .Invalid_Argument }
-	return fetch_until(c, stream, consumer, batch, time.tick_add(time.tick_now(), timeout), on_message, on_done, data, no_wait = true)
+	return fetch_until(c, stream, consumer, batch, time.tick_add(time.tick_now(), timeout), on_message, on_done, data, no_wait = true, route = route)
 }
 
 fetch_until :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, deadline: time.Tick,
-	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr = nil, no_wait := false) -> (Fetch_ID, nats.Error) {
-	return fetch_batch(c, stream, consumer, batch, deadline, on_message, on_done, data, no_wait)
+	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr = nil, no_wait := false, route: Route = {}) -> (Fetch_ID, nats.Error) {
+	return fetch_batch(c, stream, consumer, batch, deadline, on_message, on_done, data, no_wait, route = route)
 }
 
 @(private)
 fetch_batch :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, deadline: time.Tick,
 	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr, no_wait: bool, broker_expiry: time.Duration = 0,
-	confirmed_end := false) -> (Fetch_ID, nats.Error) {
+	confirmed_end := false, route: Route = {}) -> (Fetch_ID, nats.Error) {
 	if !valid_name(stream) || !valid_name(consumer) || batch <= 0 || batch > MAX_BATCH || on_message == nil || on_done == nil { return 0, .Invalid_Argument }
 	remaining := time.tick_diff(time.tick_now(), deadline)
 	if remaining <= 0 { return 0, .Timeout }
 	expiry := remaining if broker_expiry == 0 else broker_expiry
-	buf: [320]byte
-	subject := fmt.bprintf(buf[:], "$JS.API.CONSUMER.MSG.NEXT.%s.%s", stream, consumer)
+	subject := api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.MSG.NEXT.%s.%s", stream, consumer)
 	payload_buf: [80]byte
 	payload := fmt.bprintf(payload_buf[:], `%s%d,"no_wait":true%s`, `{"batch":`, batch, "}") if no_wait else
 		fmt.bprintf(payload_buf[:], `%s%d,"expires":%d%s`, `{"batch":`, batch, i64(expiry), "}")
@@ -63,13 +62,13 @@ fetch_batch :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, d
 }
 
 next :: proc(c: ^nats.Connection, stream, consumer: string, on_message: Fetch_Handler, on_done: Fetch_Done,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (Fetch_ID, nats.Error) {
-	return fetch(c, stream, consumer, 1, on_message, on_done, data, timeout)
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (Fetch_ID, nats.Error) {
+	return fetch(c, stream, consumer, 1, on_message, on_done, data, timeout, route = route)
 }
 
 next_no_wait :: proc(c: ^nats.Connection, stream, consumer: string, on_message: Fetch_Handler, on_done: Fetch_Done,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (Fetch_ID, nats.Error) {
-	return fetch_no_wait(c, stream, consumer, 1, on_message, on_done, data, timeout)
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (Fetch_ID, nats.Error) {
+	return fetch_no_wait(c, stream, consumer, 1, on_message, on_done, data, timeout, route = route)
 }
 
 cancel_fetch :: proc(c: ^nats.Connection, id: Fetch_ID) -> nats.Error {
@@ -135,12 +134,15 @@ pull_metadata :: proc(subject: string) -> (meta: Pull_Metadata, ok: bool) {
 	tokens: [10]string
 	n := 0
 	for token in strings.split_by_byte_iterator(&rest, '.') {
-		if n == len(tokens) || !valid_name(token) { return }
+		if n == len(tokens) { return }
 		tokens[n] = token
 		n += 1
 	}
 	if n != 7 && n != 9 && n != 10 { return }
 	start := 2 if n == 7 else 4
+	for token, i in tokens[:n] {
+		if !(valid_domain_token(token) if start == 4 && i == 0 else valid_name(token)) { return }
+	}
 	values: [5]u64
 	for token, i in tokens[start:start+5] {
 		for b in transmute([]byte)token { if b < '0' || b > '9' { return } }

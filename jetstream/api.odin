@@ -3,7 +3,6 @@ package jetstream
 import "../nats"
 import "core:encoding/base64"
 import "core:encoding/json"
-import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:time"
@@ -103,36 +102,35 @@ Purge_Handler :: #type proc(c: ^nats.Connection, value: Purge_Result, err: Error
 Account_Handler :: #type proc(c: ^nats.Connection, value: Account_Info, err: Error, data: rawptr)
 Names_Handler :: #type proc(c: ^nats.Connection, value: Names_Page, err: Error, data: rawptr)
 
-account_info :: proc(c: ^nats.Connection, handler: Account_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
-	return rpc(Account_Info, c, "$JS.API.INFO", nil, handler, data, timeout)
+account_info :: proc(c: ^nats.Connection, handler: Account_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
+	return rpc(Account_Info, c, api_subject(&Routed_Subject_Buffer{}, route, "INFO"), nil, handler, data, timeout)
 }
 
 // Names are borrowed; use the returned offset and actual count for the next page.
-stream_names :: proc(c: ^nats.Connection, offset: int, handler: Names_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
+stream_names :: proc(c: ^nats.Connection, offset: int, handler: Names_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	if offset < 0 { return 0, .Invalid_Argument }
-	return control(Names_Page, c, "$JS.API.STREAM.NAMES", struct { offset: int }{offset}, handler, data, timeout)
+	return control(Names_Page, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.NAMES"), struct { offset: int }{offset}, handler, data, timeout)
 }
 
-consumer_names :: proc(c: ^nats.Connection, stream: string, offset: int, handler: Names_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
+consumer_names :: proc(c: ^nats.Connection, stream: string, offset: int, handler: Names_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	if !valid_name(stream) || offset < 0 { return 0, .Invalid_Argument }
-	buf: [256]byte
-	return control(Names_Page, c, fmt.bprintf(buf[:], "$JS.API.CONSUMER.NAMES.%s", stream), struct { offset: int }{offset}, handler, data, timeout)
+	return control(Names_Page, c, api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.NAMES.%s", stream), struct { offset: int }{offset}, handler, data, timeout)
 }
 
-stream_create :: proc(c: ^nats.Connection, config: Stream_Config, handler: Stream_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
-	return stream_configure(c, config, handler, data, timeout, "CREATE")
+stream_create :: proc(c: ^nats.Connection, config: Stream_Config, handler: Stream_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
+	return stream_configure(c, config, handler, data, timeout, "CREATE", route)
 }
 
 // Replaces the configuration, including defaults for omitted fields. Use only
 // for streams whose required settings are represented by Stream_Config.
 // Set num_replicas explicitly; read it from stream_info to retain it.
-stream_update :: proc(c: ^nats.Connection, config: Stream_Config, handler: Stream_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
+stream_update :: proc(c: ^nats.Connection, config: Stream_Config, handler: Stream_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	if config.num_replicas == 0 { return 0, .Invalid_Argument }
-	return stream_configure(c, config, handler, data, timeout, "UPDATE")
+	return stream_configure(c, config, handler, data, timeout, "UPDATE", route)
 }
 
 @(private)
-stream_configure :: proc(c: ^nats.Connection, config: Stream_Config, handler: Stream_Handler, data: rawptr, timeout: time.Duration, action: string) -> (nats.Request_ID, nats.Error) {
+stream_configure :: proc(c: ^nats.Connection, config: Stream_Config, handler: Stream_Handler, data: rawptr, timeout: time.Duration, action: string, route: Route) -> (nats.Request_ID, nats.Error) {
 	if !valid_name(config.name) || len(config.subjects) == 0 || len(config.subjects) > 128 ||
 	   config.max_msgs < -1 || config.max_bytes < -1 || config.max_age < 0 || config.duplicate_window < 0 ||
 	   config.num_replicas < 0 || config.num_replicas > 5 ||
@@ -141,8 +139,7 @@ stream_configure :: proc(c: ^nats.Connection, config: Stream_Config, handler: St
 	for subject in config.subjects { if !valid_filter(subject) { return 0, .Invalid_Argument } }
 	wire := stream_config_wire(config)
 	wire.num_replicas = max(config.num_replicas, 1)
-	buf: [256]byte
-	return control(Stream_Info, c, fmt.bprintf(buf[:], "$JS.API.STREAM.%s.%s", action, config.name), wire, handler, data, timeout)
+	return control(Stream_Info, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.%s.%s", action, config.name), wire, handler, data, timeout)
 }
 
 @(private) Stream_Config_Wire :: struct {
@@ -206,37 +203,33 @@ stream_config_wire :: proc(config: Stream_Config) -> Stream_Config_Wire {
 	return wire
 }
 
-stream_info :: proc(c: ^nats.Connection, stream: string, handler: Stream_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
+stream_info :: proc(c: ^nats.Connection, stream: string, handler: Stream_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	if !valid_name(stream) { return 0, .Invalid_Argument }
-	buf: [256]byte
-	return rpc(Stream_Info, c, fmt.bprintf(buf[:], "$JS.API.STREAM.INFO.%s", stream), nil, handler, data, timeout)
+	return rpc(Stream_Info, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.INFO.%s", stream), nil, handler, data, timeout)
 }
 
-stream_delete :: proc(c: ^nats.Connection, stream: string, handler: Delete_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
+stream_delete :: proc(c: ^nats.Connection, stream: string, handler: Delete_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	if !valid_name(stream) { return 0, .Invalid_Argument }
-	buf: [256]byte
-	return rpc(Delete_Result, c, fmt.bprintf(buf[:], "$JS.API.STREAM.DELETE.%s", stream), nil, handler, data, timeout)
+	return rpc(Delete_Result, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.DELETE.%s", stream), nil, handler, data, timeout)
 }
 
 // An empty filter selects the entire stream. Keep zero removes all matches.
 stream_purge :: proc(c: ^nats.Connection, stream: string, handler: Purge_Handler, data: rawptr = nil,
-	timeout := DEFAULT_TIMEOUT, filter := "", keep: u64 = 0) -> (nats.Request_ID, nats.Error) {
+	timeout := DEFAULT_TIMEOUT, filter := "", keep: u64 = 0, route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	if !valid_name(stream) || (filter != "" && !valid_filter(filter)) { return 0, .Invalid_Argument }
-	buf: [256]byte
 	wire := struct { filter: string, keep: u64 }{filter, keep}
-	return control(Purge_Result, c, fmt.bprintf(buf[:], "$JS.API.STREAM.PURGE.%s", stream), wire, handler, data, timeout)
+	return control(Purge_Result, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.PURGE.%s", stream), wire, handler, data, timeout)
 }
 
 // Select exactly one stored message by sequence or by last matching subject.
 stream_get_message :: proc(c: ^nats.Connection, stream: string, handler: Stored_Message_Handler, data: rawptr = nil,
-	timeout := DEFAULT_TIMEOUT, sequence: u64 = 0, last_by_subject := "") -> (nats.Request_ID, nats.Error) {
+	timeout := DEFAULT_TIMEOUT, sequence: u64 = 0, last_by_subject := "", route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	if !valid_name(stream) || handler == nil || (sequence == 0) == (last_by_subject == "") ||
 	   (last_by_subject != "" && !valid_filter(last_by_subject)) { return 0, .Invalid_Argument }
 	Pending :: struct { handler: Stored_Message_Handler, data: rawptr, sequence: u64, filter: string, allocator: mem.Allocator }
 	p := new_clone(Pending{handler, data, sequence, strings.clone(last_by_subject), context.allocator})
-	buf: [256]byte
 	wire := struct { seq: u64 `json:",omitempty"`, last_by_subj: string `json:",omitempty"` }{sequence, last_by_subject}
-	id, err := control(Stored_KV_Response, c, fmt.bprintf(buf[:], "$JS.API.STREAM.MSG.GET.%s", stream), wire,
+	id, err := control(Stored_KV_Response, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.MSG.GET.%s", stream), wire,
 		proc(c: ^nats.Connection, response: Stored_KV_Response, err: Error, data: rawptr) {
 			p := (^Pending)(data)
 			defer free(p, p.allocator)
@@ -258,7 +251,7 @@ stream_get_message :: proc(c: ^nats.Connection, stream: string, handler: Stored_
 	return id, err
 }
 
-consumer_create :: proc(c: ^nats.Connection, stream: string, config: Consumer_Config, handler: Consumer_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
+consumer_create :: proc(c: ^nats.Connection, stream: string, config: Consumer_Config, handler: Consumer_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	if !valid_name(stream) || !valid_name(config.name) || config.ack_wait < 0 || config.max_deliver < -1 ||
 	   (config.filter_subject != "" && !valid_filter(config.filter_subject)) { return 0, .Invalid_Argument }
 	wire: struct {
@@ -270,21 +263,18 @@ consumer_create :: proc(c: ^nats.Connection, stream: string, config: Consumer_Co
 			max_deliver: int `json:",omitempty"`,
 		},
 	} = {stream, "create", {config.name, config.name, "explicit", config.filter_subject, i64(config.ack_wait), config.max_deliver}}
-	buf: [320]byte
-	subject := fmt.bprintf(buf[:], "$JS.API.CONSUMER.CREATE.%s.%s", stream, config.name)
+	subject := api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.CREATE.%s.%s", stream, config.name)
 	return control(Consumer_Info, c, subject, wire, handler, data, timeout)
 }
 
-consumer_info :: proc(c: ^nats.Connection, stream, consumer: string, handler: Consumer_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
+consumer_info :: proc(c: ^nats.Connection, stream, consumer: string, handler: Consumer_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	if !valid_name(stream) || !valid_name(consumer) { return 0, .Invalid_Argument }
-	buf: [320]byte
-	return rpc(Consumer_Info, c, fmt.bprintf(buf[:], "$JS.API.CONSUMER.INFO.%s.%s", stream, consumer), nil, handler, data, timeout)
+	return rpc(Consumer_Info, c, api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.INFO.%s.%s", stream, consumer), nil, handler, data, timeout)
 }
 
-consumer_delete :: proc(c: ^nats.Connection, stream, consumer: string, handler: Delete_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
+consumer_delete :: proc(c: ^nats.Connection, stream, consumer: string, handler: Delete_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	if !valid_name(stream) || !valid_name(consumer) { return 0, .Invalid_Argument }
-	buf: [320]byte
-	return rpc(Delete_Result, c, fmt.bprintf(buf[:], "$JS.API.CONSUMER.DELETE.%s.%s", stream, consumer), nil, handler, data, timeout)
+	return rpc(Delete_Result, c, api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.DELETE.%s.%s", stream, consumer), nil, handler, data, timeout)
 }
 
 publish :: proc(c: ^nats.Connection, subject: string, payload: []byte, handler: Publish_Handler,

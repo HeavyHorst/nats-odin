@@ -17,11 +17,16 @@ KV_Scan_Entry :: struct {
 	revision: u64,
 	created_unix_ns: i64,
 	operation: KV_Operation,
+	delta: u64, // Broker-reported pending entries, before client-side filtering.
 }
 KV_Watch_Options :: struct {
 	updates_only, include_history, ignore_deletes, headers_only: bool,
 	resume_from_revision: u64, // Inclusive; zero uses the default delivery policy.
 	auto_recover: bool, // Recreate the consumer after disconnect or consumer loss.
+}
+KV_History_Options :: struct {
+	ignore_deletes, headers_only: bool,
+	resume_from_revision: u64, // Inclusive; zero starts at the earliest retained revision.
 }
 KV_Scan_Handler :: #type proc(^nats.Connection, KV_Scan_Entry, rawptr)
 KV_Key_Handler :: #type proc(^nats.Connection, string, rawptr)
@@ -54,9 +59,11 @@ kv_list_keys :: proc(c: ^nats.Connection, bucket: Bucket, on_key: KV_Key_Handler
 }
 
 kv_history :: proc(c: ^nats.Connection, bucket: Bucket, key: string, on_entry: KV_Scan_Handler,
-	on_done: KV_Scan_Done, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (KV_Scan_ID, nats.Error) {
+	on_done: KV_Scan_Done, data: rawptr = nil, timeout := DEFAULT_TIMEOUT,
+	options: KV_History_Options = {}) -> (KV_Scan_ID, nats.Error) {
 	if on_entry == nil || !valid_kv_name(key, false) { return 0, .Invalid_Argument }
-	return start_kv_scan(c, bucket, {key}, {mode = .History, options = {include_history = true},
+	return start_kv_scan(c, bucket, {key}, {mode = .History, options = {include_history = true,
+		ignore_deletes = options.ignore_deletes, headers_only = options.headers_only, resume_from_revision = options.resume_from_revision},
 		on_entry = on_entry, on_done = on_done, data = data}, timeout)
 }
 
@@ -99,6 +106,7 @@ kv_stop :: proc(c: ^nats.Connection, id: KV_Scan_ID) -> nats.Error {
 	on_done: KV_Scan_Done,
 	data: rawptr,
 	stream, prefix: string,
+	route: Route,
 	listed_keys: map[string]struct{},
 	config: KV_Scan_Config,
 	deadline: time.Tick,
@@ -108,7 +116,7 @@ kv_stop :: proc(c: ^nats.Connection, id: KV_Scan_ID) -> nats.Error {
 	pull: Fetch_ID,
 	batch: int,
 	sequence, revision, initial, start_floor: u64,
-	stopped, caught_up, no_wait, recovering: bool,
+	stopped, caught_up, no_wait, recovering, emitted_entry: bool,
 	allocator: runtime.Allocator,
 	failure: Error,
 }
@@ -137,6 +145,7 @@ start_kv_scan :: proc(c: ^nats.Connection, bucket: Bucket, relative_filters: []s
 	name := string(b.name_bytes[:b.name_len])
 	p := new_clone(scan)
 	p.c = c
+	p.route = b.route
 	p.allocator = context.allocator
 	p.timeout = timeout
 	p.deadline = time.tick_add(time.tick_now(), timeout)
@@ -172,8 +181,7 @@ create_kv_scan :: proc(p: ^KV_Scan) -> nats.Error {
 	payload, json_err := json.marshal(struct { stream_name, action: string, config: KV_Scan_Config }{p.stream, "create", p.config})
 	defer delete(payload)
 	if json_err != nil { return .Invalid_Argument }
-	buf: [320]byte
-	subject := fmt.bprintf(buf[:], "$JS.API.CONSUMER.CREATE.%s.%s", p.stream, p.config.name)
+	subject := api_subject(&Routed_Subject_Buffer{}, p.route, "CONSUMER.CREATE.%s.%s", p.stream, p.config.name)
 	err: nats.Error
 	p.create, err = rpc_until(KV_Scan_Info, p.c, subject, payload, on_kv_scan_create, p, p.deadline)
 	return err
@@ -226,6 +234,9 @@ on_kv_scan_create :: proc(c: ^nats.Connection, info: KV_Scan_Info, err: Error, d
 	p.recovering = false
 	p.initial = pending
 	p.batch = min(32, got.max_batch) if got.max_batch > 0 else 32
+	// A streaming service import can close its reply mapping on an empty
+	// headerless value. Metadata-only deliveries always have headers.
+	if p.route.length != 0 && !p.route.domain && !p.options.headers_only { p.batch = 1 }
 	if !p.caught_up && (pending == 0 || p.options.updates_only) { catch_up_kv_scan(p) }
 	if p.stopped || p.mode != .Watch && p.caught_up { finish_kv_scan(p, nil); return }
 	start_kv_pull(p)
@@ -237,7 +248,7 @@ start_kv_pull :: proc(p: ^KV_Scan) {
 	p.no_wait = !p.caught_up
 	deadline := time.tick_add(time.tick_now(), 3 * time.Second) if p.mode == .Watch else p.deadline
 	pull, err := fetch_batch(p.c, p.stream, p.config.name, p.batch, deadline, on_kv_scan_entry, on_kv_pull_done,
-		p, p.no_wait, broker_expiry = time.Second, confirmed_end = true)
+		p, p.no_wait, broker_expiry = time.Second, confirmed_end = true, route = p.route)
 	if err != .None { finish_kv_scan(p, err); return }
 	p.pull = pull
 }
@@ -269,7 +280,10 @@ on_kv_scan_entry :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
 				p.listed_keys[strings.clone(key, p.allocator)] = {}
 				p.on_key(c, key, p.data)
 			}
-		} else { p.on_entry(c, {key, msg.data, meta.revision, i64(meta.timestamp), op}, p.data) }
+		} else {
+			p.emitted_entry = true
+			p.on_entry(c, {key, msg.data, meta.revision, i64(meta.timestamp), op, meta.pending}, p.data)
+		}
 	}
 	if p.stopped || p.caught_up || c.state != .Ready { return }
 	if p.sequence >= p.initial || meta.pending == 0 {
@@ -344,7 +358,7 @@ catch_up_kv_scan :: proc(p: ^KV_Scan) {
 @(private)
 delete_kv_consumer :: proc(p: ^KV_Scan) {
 	if p.c.state == .Ready {
-		_, _ = consumer_delete(p.c, p.stream, p.config.name, proc(_: ^nats.Connection, _: Delete_Result, _: Error, _: rawptr) {}, timeout = time.Second)
+		_, _ = consumer_delete(p.c, p.stream, p.config.name, proc(_: ^nats.Connection, _: Delete_Result, _: Error, _: rawptr) {}, timeout = time.Second, route = p.route)
 	}
 }
 
@@ -354,7 +368,7 @@ finish_kv_scan :: proc(p: ^KV_Scan, err: Error) {
 	delete_kv_consumer(p)
 	result := err
 	if p.stopped { result = nats.Error.Cancelled }
-	else if err == nil && p.mode == .History && p.sequence == 0 { result = KV_Error.Key_Not_Found }
+	else if err == nil && p.mode == .History && !p.emitted_entry { result = KV_Error.Key_Not_Found }
 	runtime.delete_key(&kv_scans, p.id)
 	if len(kv_scans) == 0 { delete(kv_scans); kv_scans = nil }
 	p.on_done(p.c, result, p.data)

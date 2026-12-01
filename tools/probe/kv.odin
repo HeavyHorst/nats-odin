@@ -375,7 +375,7 @@ KV_Scan_Probe :: struct {
 	id: js.KV_Scan_ID,
 	keys: [dynamic]string,
 	ops: [dynamic]js.KV_Operation,
-	revisions: [dynamic]u64,
+	revisions, deltas: [dynamic]u64,
 	values: [dynamic]int,
 	snapshot, done, in_callback, stop_snapshot: bool,
 	close_callback: bool,
@@ -391,6 +391,7 @@ kv_scan_entry :: proc(c: ^nats.Connection, entry: js.KV_Scan_Entry, data: rawptr
 	kv_scan_key(c, entry.key, data)
 	append(&r.ops, entry.operation)
 	append(&r.revisions, entry.revision)
+	append(&r.deltas, entry.delta)
 	append(&r.values, int(entry.value[0]) if len(entry.value) != 0 else -1)
 	if r.close_callback { nats.close(c); assert(!r.done) }
 	if len(r.keys) == r.stop_count { assert(js.kv_stop(c, r.id) == .None && !r.done) }
@@ -426,6 +427,7 @@ kv_scan_reset :: proc(r: ^KV_Scan_Probe) {
 	delete(r.keys)
 	delete(r.ops)
 	delete(r.revisions)
+	delete(r.deltas)
 	delete(r.values)
 	r^ = {}
 }
@@ -540,6 +542,20 @@ kv_scan_paths :: proc(c, writer: ^nats.Connection, go_bucket: js.Bucket, endpoin
 	assert(err == .None)
 	kv_scan_wait(&r)
 	assert(slice.equal(r.values[:], []int{1, 2, -1}) && r.ops[2] == .Delete && r.revisions[0] < r.revisions[1] && r.revisions[1] < r.revisions[2])
+	assert(slice.equal(r.deltas[:], []u64{2, 1, 0}))
+	kv_scan_reset(&r)
+	_, err = js.kv_history(c, b, "versions", kv_scan_entry, kv_scan_done, &r,
+		options = {headers_only = true, ignore_deletes = true, resume_from_revision = mutation.revision - 1})
+	assert(err == .None)
+	kv_scan_wait(&r)
+	assert(slice.equal(r.revisions[:], []u64{mutation.revision - 1}) && slice.equal(r.ops[:], []js.KV_Operation{.Put}) &&
+		slice.equal(r.values[:], []int{-1}) && slice.equal(r.deltas[:], []u64{1}))
+	kv_scan_reset(&r)
+	_, err = js.kv_history(c, b, "versions", kv_scan_entry, kv_scan_done, &r,
+		options = {ignore_deletes = true, resume_from_revision = mutation.revision})
+	assert(err == .None)
+	kv_scan_wait(&r, js.KV_Error.Key_Not_Found)
+	assert(len(r.revisions) == 0)
 	kv_scan_reset(&r)
 	mutation = {}
 	assert(js.purge(writer, b, "versions", kv_written, &mutation) == .None)
@@ -638,6 +654,7 @@ kv_scripted_scans :: proc(endpoint: net.Endpoint) {
 				} else {
 					kv_scan_wait(&r, nats.Error.Cancelled)
 					assert(slice.equal(r.values[:], []int{1, 2, 3}))
+					assert(slice.equal(r.deltas[:], []u64{1, 0, 0}))
 				}
 			} else {
 				kv_scan_wait(&r, nats.Error.Timeout)

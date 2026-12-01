@@ -1,0 +1,114 @@
+package jetstream
+
+import "../nats"
+import "base:runtime"
+import "core:strings"
+import "core:time"
+
+Consume_ID :: distinct u64
+Consume_Done :: #type proc(c: ^nats.Connection, err: Error, data: rawptr)
+
+// Repeatedly pull at most batch messages from an existing pull consumer. On the
+// connection's nbio thread, on_message borrows each delivery; the caller owns
+// acknowledgement. Only one pull per handle is outstanding at a time.
+//
+// expires is the broker's limit for each round. timeout is that round's local
+// deadline, measured from submission on a monotonic clock, and must be longer
+// than expires. A confirmed broker expiry renews the pull; a local timeout or
+// lost connection ends consumption. Core reconnect does not restart it.
+// Start errors are returned without callbacks. After a successful start,
+// on_done runs exactly once, with nats.Error.Cancelled on an explicit stop.
+// Any description in the callback's error is borrowed for that call.
+consume :: proc(c: ^nats.Connection, stream, consumer: string, batch: int,
+	on_message: Fetch_Handler, on_done: Consume_Done, data: rawptr = nil,
+	expires := time.Second, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (Consume_ID, nats.Error) {
+	if c == nil || !valid_name(stream) || !valid_name(consumer) || batch <= 0 || batch > MAX_BATCH ||
+		on_message == nil || on_done == nil || expires <= 0 || timeout <= expires { return 0, .Invalid_Argument }
+	if c.state != .Ready { return 0, .Invalid_State }
+	if consume_serial == max(Consume_ID) { return 0, .Backpressure }
+	p := new_clone(Consume_State{c = c, stream = strings.clone(stream), consumer = strings.clone(consumer),
+		batch = batch, expires = expires, timeout = timeout, on_message = on_message, on_done = on_done,
+		data = data, allocator = context.allocator, route = route})
+	if err := start_consume_round(p); err != .None { free_consume(p); return 0, err }
+	consume_serial += 1
+	p.id = consume_serial
+	consumes[p.id] = p
+	return p.id, .None
+}
+
+// Stop local delivery without draining or deleting the broker consumer. Inside
+// on_message, completion is deferred until that callback returns. Otherwise
+// on_done may run before consume_stop returns. Use only on the event-loop thread.
+consume_stop :: proc(c: ^nats.Connection, id: Consume_ID) -> nats.Error {
+	p, found := consumes[id]
+	if !found || p.c != c { return .Invalid_Argument }
+	return cancel_fetch(c, p.pull)
+}
+
+@(private) Consume_State :: struct {
+	c: ^nats.Connection,
+	id: Consume_ID,
+	stream, consumer: string,
+	route: Route,
+	batch: int,
+	expires, timeout: time.Duration,
+	on_message: Fetch_Handler,
+	on_done: Consume_Done,
+	data: rawptr,
+	allocator: runtime.Allocator,
+	pull: Fetch_ID,
+	invalid_response: bool,
+}
+
+@(private, thread_local) consumes: map[Consume_ID]^Consume_State
+@(private, thread_local) consume_serial: Consume_ID
+
+@(private)
+start_consume_round :: proc(p: ^Consume_State) -> nats.Error {
+	deadline := time.tick_add(time.tick_now(), p.timeout)
+	pull, err := fetch_batch(p.c, p.stream, p.consumer, p.batch, deadline, on_consume_message, on_consume_round_done,
+		p, no_wait = false, broker_expiry = p.expires, confirmed_end = true, route = p.route)
+	p.pull = pull
+	return err
+}
+
+@(private)
+on_consume_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+	p := (^Consume_State)(data)
+	// confirmed_end accepts the broker's expiry frame but leaves ACK validation
+	// to the caller of fetch_batch.
+	meta, ok := pull_metadata(msg.reply)
+	if !ok || meta.stream != p.stream || meta.consumer != p.consumer {
+		p.invalid_response = true
+		_ = cancel_fetch(c, p.pull)
+		return
+	}
+	p.on_message(c, msg, p.data)
+}
+
+@(private)
+on_consume_round_done :: proc(c: ^nats.Connection, result: Fetch_Result, data: rawptr) {
+	p := (^Consume_State)(data)
+	p.pull = 0
+	err := result.error
+	if p.invalid_response { err = Client_Error.Invalid_Response }
+	if err == nil {
+		// The completed round was removed before starting its replacement.
+		// For a waiting pull with no byte limit, Exhausted means broker expiry.
+		start_err := start_consume_round(p)
+		if start_err == .None { return }
+		err = start_err
+	}
+	runtime.delete_key(&consumes, p.id)
+	if len(consumes) == 0 { delete(consumes); consumes = nil }
+	on_done, user_data := p.on_done, p.data
+	free_consume(p)
+	on_done(c, err, user_data)
+}
+
+@(private)
+free_consume :: proc(p: ^Consume_State) {
+	delete(p.stream, p.allocator)
+	delete(p.consumer, p.allocator)
+	free(p, p.allocator)
+}

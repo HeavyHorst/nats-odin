@@ -113,9 +113,9 @@ kv_recover_wait_entries :: proc(r: ^KV_Scan_Probe, count: int) {
 	assert(!r.done && len(r.revisions) == count, fmt.tprintf("watch: revisions %v, terminal error %v", r.revisions, r.err))
 }
 
-kv_recover_consumer_name :: proc(c: ^nats.Connection) -> string {
+kv_recover_consumer_name :: proc(c: ^nats.Connection, stream := "KV_WATCH_CONSUMER_LOSS") -> string {
 	name: string
-	_, err := js.consumer_names(c, "KV_WATCH_CONSUMER_LOSS", 0,
+	_, err := js.consumer_names(c, stream, 0,
 		proc(_: ^nats.Connection, page: js.Names_Page, err: js.Error, data: rawptr) {
 			assert(err == nil && page.total == 1 && len(page.consumers) == 1)
 			(^string)(data)^ = strings.clone(page.consumers[0])

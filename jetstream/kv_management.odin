@@ -24,9 +24,9 @@ Bucket_Status_Handler :: #type proc(c: ^nats.Connection, status: Bucket_Status, 
 // Fetch fresh status for an ordinary KV bucket. Strings and metadata are borrowed
 // until the callback returns. An invalid name fails without invoking the callback.
 bucket_status :: proc(c: ^nats.Connection, name: string, handler: Bucket_Status_Handler, data: rawptr = nil,
-	timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	if handler == nil { return .Invalid_Argument }
-	return start_bucket_management(c, {name = name}, nil, handler, data, timeout, false)
+	return start_bucket_management(c, {name = name}, nil, handler, data, timeout, false, route)
 }
 
 // Replace the settings exposed by Bucket_Config, using bucket_create defaults
@@ -37,17 +37,17 @@ bucket_status :: proc(c: ^nats.Connection, name: string, handler: Bucket_Status_
 // cached value-size limit, read mode and message TTL opt-in. Serialize stream configuration changes
 // and deletion/recreation: the broker does not provide a conditional UPDATE.
 bucket_update :: proc(c: ^nats.Connection, config: Bucket_Config, handler: Bucket_Handler, data: rawptr = nil,
-	timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	if handler == nil || config.mirror != nil || len(config.sources) != 0 { return .Invalid_Argument }
-	return start_bucket_management(c, config, handler, nil, data, timeout, false)
+	return start_bucket_management(c, config, handler, nil, data, timeout, false, route)
 }
 
 // As bucket_update, but create with bucket_create defaults on Stream Not Found.
 // A conflicting concurrent create is reported, not retried as a replacement.
 bucket_create_or_update :: proc(c: ^nats.Connection, config: Bucket_Config, handler: Bucket_Handler, data: rawptr = nil,
-	timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	if handler == nil || config.mirror != nil || len(config.sources) != 0 { return .Invalid_Argument }
-	return start_bucket_management(c, config, handler, nil, data, timeout, true)
+	return start_bucket_management(c, config, handler, nil, data, timeout, true, route)
 }
 
 @(private) Bucket_Management :: struct {
@@ -91,12 +91,11 @@ bucket_create_payload :: proc(options: Stream_Config_Wire, name: string) -> ([]b
 start_bucket_config_request :: proc(c: ^nats.Connection, target: Bucket_Open, payload: []byte,
 	deadline: time.Tick, action: string, check_ttl: bool) -> nats.Error {
 	if !check_ttl {
-		buf: [256]byte
 		p := new_clone(target)
 		p.allocator = context.allocator
 		p.deadline = deadline
 		name := string(p.name[:p.name_len])
-		_, err := rpc_until(Stream_Info, c, fmt.bprintf(buf[:], "$JS.API.STREAM.%s.KV_%s", action, name),
+		_, err := rpc_until(Stream_Info, c, api_subject(&Routed_Subject_Buffer{}, p.route, "STREAM.%s.KV_%s", action, name),
 			payload, on_bucket_info, p, deadline)
 		if err != .None { free(p) }
 		return err
@@ -104,7 +103,7 @@ start_bucket_config_request :: proc(c: ^nats.Connection, target: Bucket_Open, pa
 	Pending :: struct { target: Bucket_Open, payload: []byte, deadline: time.Tick, action: string }
 	p := new_clone(Pending{target, slice.clone(payload), deadline, action})
 	p.target.allocator = context.allocator
-	_, err := rpc_until(Account_Info, c, "$JS.API.INFO", nil,
+	_, err := rpc_until(Account_Info, c, api_subject(&Routed_Subject_Buffer{}, p.target.route, "INFO"), nil,
 		proc(c: ^nats.Connection, info: Account_Info, err: Error, data: rawptr) {
 			p := (^Pending)(data)
 			defer free(p, p.target.allocator)
@@ -124,9 +123,9 @@ start_bucket_config_request :: proc(c: ^nats.Connection, target: Bucket_Open, pa
 
 @(private)
 start_bucket_management :: proc(c: ^nats.Connection, config: Bucket_Config, handler: Bucket_Handler,
-	status: Bucket_Status_Handler, data: rawptr, timeout: time.Duration, create_missing: bool) -> nats.Error {
+	status: Bucket_Status_Handler, data: rawptr, timeout: time.Duration, create_missing: bool, route: Route) -> nats.Error {
 	if !valid_bucket_config(config) || timeout <= 0 { return .Invalid_Argument }
-	pending := Bucket_Management{target = {handler = handler, data = data, allocator = context.allocator}, status = status,
+	pending := Bucket_Management{target = {handler = handler, data = data, allocator = context.allocator, route = route}, status = status,
 		deadline = time.tick_add(time.tick_now(), timeout), ttl = config.ttl}
 	pending.target.name_len = copy(pending.target.name[:], config.name)
 	if status == nil {
@@ -142,8 +141,7 @@ start_bucket_management :: proc(c: ^nats.Connection, config: Bucket_Config, hand
 	}
 	p := new_clone(pending)
 	mem.dynamic_arena_init(&p.arena, block_size = 4096)
-	buf: [256]byte
-	_, err := nats.request_until(c, fmt.bprintf(buf[:], "$JS.API.STREAM.INFO.KV_%s", config.name), nil,
+	_, err := nats.request_until(c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.INFO.KV_%s", config.name), nil,
 		p.deadline, on_bucket_management_info, p)
 	if err != .None { free_bucket_management(p) }
 	return err
@@ -196,7 +194,7 @@ on_bucket_management_info :: proc(c: ^nats.Connection, msg: nats.Message, err: n
 				defer free_bucket_management(p)
 				if err != nil { fail_bucket_management(c, p, err); return }
 				finish_bucket_management_info(c, p, p.info, p.body)
-			}, p); start_err != .None { fail_bucket_management(c, p, start_err) }
+			}, p, p.target.route); start_err != .None { fail_bucket_management(c, p, start_err) }
 		else { handed_off = true }
 		return
 	}

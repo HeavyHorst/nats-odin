@@ -13,9 +13,9 @@ Bucket_List_Done :: #type proc(^nats.Connection, Error, rawptr)
 // Lists names of KV buckets this client can open. Names are borrowed
 // until on_name returns. Each candidate stream is checked for compatibility.
 bucket_list_names :: proc(c: ^nats.Connection, on_name: Bucket_Name_Handler, on_done: Bucket_List_Done,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	if on_name == nil { return .Invalid_Argument }
-	return start_bucket_list(c, {on_name = on_name, on_done = on_done, data = data}, timeout)
+	return start_bucket_list(c, {on_name = on_name, on_done = on_done, data = data, route = route}, timeout)
 }
 
 // Lists KV bucket statuses. Entries and their metadata are borrowed
@@ -23,9 +23,9 @@ bucket_list_names :: proc(c: ^nats.Connection, on_name: Bucket_Name_Handler, on_
 // snapshot: concurrent stream configuration changes can affect the results.
 // An incomplete broker page reports an error, possibly after earlier entries.
 bucket_list :: proc(c: ^nats.Connection, on_bucket: Bucket_List_Handler, on_done: Bucket_List_Done,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	if on_bucket == nil { return .Invalid_Argument }
-	return start_bucket_list(c, {on_bucket = on_bucket, on_done = on_done, data = data}, timeout)
+	return start_bucket_list(c, {on_bucket = on_bucket, on_done = on_done, data = data, route = route}, timeout)
 }
 
 @(private) Bucket_List :: struct {
@@ -33,6 +33,7 @@ bucket_list :: proc(c: ^nats.Connection, on_bucket: Bucket_List_Handler, on_done
 	on_bucket: Bucket_List_Handler,
 	on_done: Bucket_List_Done,
 	data: rawptr,
+	route: Route,
 	deadline: time.Tick,
 	offset: int,
 	candidates: [dynamic]string,
@@ -58,7 +59,7 @@ request_bucket_list_page :: proc(c: ^nats.Connection, p: ^Bucket_List) -> nats.E
 	payload, err := json.marshal(struct { offset: int }{p.offset})
 	if err != nil { return .Invalid_Argument }
 	defer delete(payload)
-	_, start_err := rpc_until(Names_Page, c, "$JS.API.STREAM.NAMES", payload, on_bucket_list_page, p, p.deadline)
+	_, start_err := rpc_until(Names_Page, c, api_subject(&Routed_Subject_Buffer{}, p.route, "STREAM.NAMES"), payload, on_bucket_list_page, p, p.deadline)
 	return start_err
 }
 
@@ -98,7 +99,7 @@ next_bucket_list_candidate :: proc(c: ^nats.Connection, p: ^Bucket_List) {
 	}
 	remaining := time.tick_diff(time.tick_now(), p.deadline)
 	if remaining <= 0 { finish_bucket_list(c, p, nats.Error.Timeout); return }
-	if err := bucket_status(c, p.candidates[p.next], on_bucket_list_status, p, remaining); err != .None {
+	if err := bucket_status(c, p.candidates[p.next], on_bucket_list_status, p, remaining, p.route); err != .None {
 		finish_bucket_list(c, p, err)
 	}
 }

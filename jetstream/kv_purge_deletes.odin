@@ -103,14 +103,13 @@ next_kv_marker_purge :: proc(c: ^nats.Connection, p: ^KV_Purge_Deletes) {
 	if p.next == len(p.markers) { finish_kv_purge_deletes(c, p, nil); return }
 	name := string(p.bucket.name_bytes[:p.bucket.name_len])
 	marker := p.markers[p.next]
-	api_buf: [256]byte
 	filter_buf: [KV_MAX_BUCKET + KV_MAX_KEY + 5]byte
 	subject_name := string(p.bucket.mirror_name[:p.bucket.mirror_len]) if p.bucket.mirror_len != 0 else name
 	filter := fmt.bprintf(filter_buf[:], "$KV.%s.%s", subject_name, marker.key)
 	payload, err := json.marshal(struct { filter: string, seq: u64 }{filter, marker.before})
 	if err != nil { finish_kv_purge_deletes(c, p, Client_Error.Invalid_Response); return }
 	defer delete(payload)
-	_, start_err := rpc_until(Purge_Result, c, fmt.bprintf(api_buf[:], "$JS.API.STREAM.PURGE.KV_%s", name), payload,
+	_, start_err := rpc_until(Purge_Result, c, api_subject(&Routed_Subject_Buffer{}, p.bucket.route, "STREAM.PURGE.KV_%s", name), payload,
 		on_kv_marker_purged, p, p.deadline)
 	if start_err != .None { finish_kv_purge_deletes(c, p, start_err) }
 }

@@ -197,6 +197,25 @@ The package supports stream and durable pull consumer creation, info and
 deletion; confirmed publish with optional message ID and expected stream; and
 explicit ACK, NAK, and confirmed ACK. It uses the default `$JS.API` prefix.
 
+### Domains and API prefixes
+
+Use `js.route_domain("HUB")` for `$JS.HUB.API`, or
+`js.route_prefix("fromA")` for a broker-configured API alias. Both return a
+copyable `Route` and a validation error. A prefix can be up to 128 bytes after
+removing one optional trailing dot. The zero route and `$JS.API` are equivalent.
+Pass `route = hub` to `account_info`, `stream_info`, `fetch`, or `bucket_open`
+to select the endpoint for that call. A `Bucket` retains the route for reads,
+writes, watches and cleanup. A missing route never falls back to `$JS.API`.
+
+An API import needs a streaming service response for pull batches and a
+separate service route for any broker ACK subjects the consumer uses. KV writes
+through `fromA` additionally need `fromA.$KV.>` routed to `$KV.>` in the
+target account. Ordinary publishes still use the caller's subject; ACKs and
+inboxes are never prefixed. Across a streaming account import, the tested
+brokers treat a headerless empty message as the end of the response mapping:
+use a non-empty payload, a header, or single-message pulls if such messages are
+possible. Object Store and external KV origins do not use `Route`.
+
 Use `fetch` for one broker request for up to 1,024 messages, or `fetch_no_wait`
 for messages immediately available. `next` and `next_no_wait` use a batch of
 one. Each message callback borrows its payload, headers and ACK subject. Copy
@@ -214,8 +233,8 @@ outcome of a publish is unknown, retry with the same message ID within the
 stream's deduplication window. `ack` and `nak` only queue writes; use
 `ack_confirmed` to wait for the broker's reply. Delivery is at-least-once.
 
-The MVP does not include push consumers, continuous consume, async publish,
-byte-limited pulls, stream/consumer updates, or JetStream domains.
+The MVP does not include push consumers, async publish,
+byte-limited pulls or consumer updates.
 
 ### Key/Value
 
@@ -292,8 +311,10 @@ for all keys. Duplicate and overlapping filters are rejected.
 
 `kv_list_keys` streams names without reading values. It excludes delete markers
 and emits each key at most once per listing.
-`kv_history` streams retained revisions for one literal key, including delete and
-purge markers; a confirmed empty history is `.Key_Not_Found`. Both use a single
+`kv_history` streams retained revisions for one literal key. Set `headers_only`
+to omit values, `ignore_deletes` to skip delete and purge markers, or
+`resume_from_revision` to start at an inclusive revision. If no entry matches,
+history completes with `.Key_Not_Found`. History and key listing use a single
 deadline for setup and delivery across all batches. It does not interrupt a
 callback already running: the final callback may return after the deadline and
 the scan can still succeed. Catch-up is not a transactional snapshot:
@@ -301,6 +322,10 @@ concurrent writes or expiration can change which entries appear before the
 boundary.
 
 Entry data is borrowed during the callback; timestamps are Unix nanoseconds.
+For watch and history, `delta` is the broker's pending count at delivery,
+including entries the client may filter out. Watches and history that retrieve
+values use single-message pulls with a custom API prefix to avoid the account
+import limit for empty values.
 Call `kv_stop` on the same connection and event-loop thread to finish with
 `.Cancelled`. By default, a disconnect ends the watch with an error. Enable
 `auto_recover` to recreate the consumer after reconnect or consumer loss and
@@ -331,6 +356,7 @@ bash tools/verify.sh ws
 bash tools/verify.sh wss
 bash tools/verify.sh jetstream
 bash tools/verify.sh kv
+bash tools/verify-route.sh
 bash tools/verify.sh bench
 ```
 

@@ -45,6 +45,7 @@ Bucket :: distinct Bucket_State
 	direct, allow_ttl: bool,
 	mirror_name: [KV_MAX_BUCKET]byte,
 	mirror_len: int,
+	route: Route,
 }
 
 KV_Operation :: enum { Put, Delete, Purge }
@@ -62,10 +63,10 @@ KV_Write_Handler :: #type proc(c: ^nats.Connection, revision: u64, err: Error, d
 // A topology requires STREAM.INFO access to each origin. Serialize topology
 // changes and deletion/recreation; origin validation is not a broker transaction.
 bucket_create :: proc(c: ^nats.Connection, config: Bucket_Config, handler: Bucket_Handler, data: rawptr = nil,
-	timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	if !valid_bucket_config(config) || handler == nil || timeout <= 0 { return .Invalid_Argument }
 	deadline := time.tick_add(time.tick_now(), timeout)
-	p := Bucket_Open{handler = handler, data = data, allocator = context.allocator}
+	p := Bucket_Open{handler = handler, data = data, allocator = context.allocator, route = route}
 	p.name_len = copy(p.name[:], config.name)
 	wire := bucket_config_wire(config)
 	wire.mirror, wire.sources = kv_topology_config(config)
@@ -87,7 +88,7 @@ bucket_create :: proc(c: ^nats.Connection, config: Bucket_Config, handler: Bucke
 			if next := start_bucket_config_request(c, p.target, p.payload, p.deadline, "CREATE", p.check_ttl); next != .None { result = next }
 		}
 		if result != nil { p.target.handler(c, {}, result, p.target.data) }
-	}, pending)
+	}, pending, route)
 	if start_err != .None { delete(payload); free(pending) }
 	return start_err
 }
@@ -102,19 +103,18 @@ valid_bucket_config :: proc(config: Bucket_Config) -> bool {
 }
 
 bucket_open :: proc(c: ^nats.Connection, name: string, handler: Bucket_Handler, data: rawptr = nil,
-	timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	if !valid_kv_name(name, true) || handler == nil || timeout <= 0 { return .Invalid_Argument }
-	buf: [256]byte
 	p := new_clone(Bucket_Open{handler = handler, data = data, allocator = context.allocator,
-		deadline = time.tick_add(time.tick_now(), timeout)})
+		deadline = time.tick_add(time.tick_now(), timeout), route = route})
 	p.name_len = copy(p.name[:], name)
-	_, err := rpc_until(Stream_Info, c, fmt.bprintf(buf[:], "$JS.API.STREAM.INFO.KV_%s", name), nil, on_bucket_info, p, p.deadline)
+	_, err := rpc_until(Stream_Info, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.INFO.KV_%s", name), nil, on_bucket_info, p, p.deadline)
 	if err != .None { free(p) }
 	return err
 }
 
 bucket_delete :: proc(c: ^nats.Connection, name: string, handler: Delete_Handler, data: rawptr = nil,
-	timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	if !valid_kv_name(name, true) || handler == nil || timeout <= 0 { return .Invalid_Argument }
 	buf: [256]byte
 	p := new_clone(struct { handler: Delete_Handler, data: rawptr }{handler, data})
@@ -122,7 +122,7 @@ bucket_delete :: proc(c: ^nats.Connection, name: string, handler: Delete_Handler
 		p := (^struct { handler: Delete_Handler, data: rawptr })(data)
 		defer free(p)
 		p.handler(c, result, kv_error(err), p.data)
-	}, p, timeout)
+	}, p, timeout, route)
 	if err != .None { free(p) }
 	return err
 }
@@ -135,6 +135,7 @@ bucket_delete :: proc(c: ^nats.Connection, name: string, handler: Delete_Handler
 	allocator: mem.Allocator,
 	deadline: time.Tick,
 	bucket: Bucket,
+	route: Route,
 }
 
 @(private)
@@ -144,8 +145,9 @@ on_bucket_info :: proc(c: ^nats.Connection, info: Stream_Info, err: Error, data:
 	bucket, valid := bucket_from_info(info, p.name, p.name_len)
 	if !valid { finish_bucket_open(c, KV_Error.Bad_Bucket, p); return }
 	p.bucket = bucket
+	p.bucket.route = p.route
 	if info.config.mirror != nil || len(info.config.sources) != 0 {
-		if start_err := check_kv_origins(c, info.config.mirror, info.config.sources, p.deadline, finish_bucket_open, p); start_err != .None {
+		if start_err := check_kv_origins(c, info.config.mirror, info.config.sources, p.deadline, finish_bucket_open, p, p.route); start_err != .None {
 			finish_bucket_open(c, start_err, p)
 		}
 		return
@@ -212,6 +214,7 @@ get_revision :: proc(c: ^nats.Connection, bucket: Bucket, key: string, revision:
 	subject, stream: string,
 	revision: u64,
 	deadline: time.Tick,
+	route: Route,
 }
 
 @(private)
@@ -223,7 +226,7 @@ kv_get :: proc(c: ^nats.Connection, bucket: Bucket, key: string, revision: u64, 
 	subject_name := string(b.mirror_name[:b.mirror_len]) if b.mirror_len != 0 else name
 	direct := b.direct
 	if lookup_origin && b.mirror_len != 0 { name, direct = subject_name, false }
-	p := new_clone(KV_Read{handler, data, fmt.aprintf("$KV.%s.%s", subject_name, key), fmt.aprintf("KV_%s", name), revision, deadline})
+	p := new_clone(KV_Read{handler, data, fmt.aprintf("$KV.%s.%s", subject_name, key), fmt.aprintf("KV_%s", name), revision, deadline, b.route})
 	err := start_kv_read(c, p, direct)
 	if err != .None { free_kv_read(p) }
 	return err
@@ -231,8 +234,7 @@ kv_get :: proc(c: ^nats.Connection, bucket: Bucket, key: string, revision: u64, 
 
 @(private)
 start_kv_read :: proc(c: ^nats.Connection, p: ^KV_Read, direct: bool) -> nats.Error {
-	buf: [256]byte
-	target := fmt.bprintf(buf[:], "$JS.API.%s.%s", "DIRECT.GET" if direct else "STREAM.MSG.GET", p.stream)
+	target := api_subject(&Routed_Subject_Buffer{}, p.route, "%s.%s", "DIRECT.GET" if direct else "STREAM.MSG.GET", p.stream)
 	payload, json_err := json.marshal(struct {
 		last_by_subj: string `json:",omitempty"`,
 		seq: u64 `json:",omitempty"`,
@@ -432,8 +434,10 @@ kv_publish :: proc(c: ^nats.Connection, bucket: Bucket, key: string, value: []by
 	b := bucket
 	name := string(b.mirror_name[:b.mirror_len]) if b.mirror_len != 0 else string(b.name_bytes[:b.name_len])
 	stream_buf: [128]byte
-	subject_buf: [KV_MAX_BUCKET + KV_MAX_KEY + 5]byte
-	_, err := publish_until(c, fmt.bprintf(subject_buf[:], "$KV.%s.%s", name, key), value, handler, data, deadline,
+	subject_buf: Routed_Subject_Buffer
+	subject := api_subject(&subject_buf, b.route, "$KV.%s.%s", name, key) if b.route.length != 0 else
+		fmt.bprintf(subject_buf[:], "$KV.%s.%s", name, key)
+	_, err := publish_until(c, subject, value, handler, data, deadline,
 		headers[:n], "", fmt.bprintf(stream_buf[:], "KV_%s", name))
 	return err
 }

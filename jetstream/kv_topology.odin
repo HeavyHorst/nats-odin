@@ -105,6 +105,7 @@ kv_topology_config :: proc(config: Bucket_Config) -> (mirror: Maybe(Stream_Origi
 	names: []string,
 	next: int,
 	deadline: time.Tick,
+	route: Route,
 	done: proc(^nats.Connection, Error, rawptr),
 	data: rawptr,
 	allocator: mem.Allocator,
@@ -115,8 +116,8 @@ kv_topology_config :: proc(config: Bucket_Config) -> (mirror: Maybe(Stream_Origi
 // origin stores. Query each direct origin and accept only ordinary KV streams.
 @(private)
 check_kv_origins :: proc(c: ^nats.Connection, mirror: Maybe(Stream_Origin), sources: []Stream_Origin,
-	deadline: time.Tick, done: proc(^nats.Connection, Error, rawptr), data: rawptr) -> nats.Error {
-	p := new_clone(KV_Origin_Check{deadline = deadline, done = done, data = data, allocator = context.allocator})
+	deadline: time.Tick, done: proc(^nats.Connection, Error, rawptr), data: rawptr, route: Route) -> nats.Error {
+	p := new_clone(KV_Origin_Check{deadline = deadline, done = done, data = data, allocator = context.allocator, route = route})
 	if origin, exists := mirror.?; exists {
 		p.names = make([]string, 1)
 		p.names[0] = strings.clone(origin.name)
@@ -131,8 +132,7 @@ check_kv_origins :: proc(c: ^nats.Connection, mirror: Maybe(Stream_Origin), sour
 
 @(private)
 request_kv_origin :: proc(c: ^nats.Connection, p: ^KV_Origin_Check) -> nats.Error {
-	buf: [256]byte
-	_, err := rpc_until(Stream_Info, c, fmt.bprintf(buf[:], "$JS.API.STREAM.INFO.%s", p.names[p.next]), nil,
+	_, err := rpc_until(Stream_Info, c, api_subject(&Routed_Subject_Buffer{}, p.route, "STREAM.INFO.%s", p.names[p.next]), nil,
 		on_kv_origin, p, p.deadline)
 	return err
 }

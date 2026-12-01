@@ -21,6 +21,7 @@ main :: proc() {
 	case "permissions": integration_permissions(endpoint)
 	case "core": integration_core(endpoint, os.args[3:])
 	case "jetstream": integration_jetstream(endpoint, os.args[3])
+	case "jetstream-route": integration_jetstream_route(endpoint, os.args[3], os.args[4])
 	case "kv": integration_kv(endpoint, os.args[3])
 	case "ws-close":
 		assert(len(os.args) == 4 || len(os.args) == 5)
