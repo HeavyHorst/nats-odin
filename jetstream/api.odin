@@ -9,7 +9,7 @@ import "core:time"
 
 // A nil Error means success. Descriptions and response fields are borrowed
 // until the callback returns. Start errors never invoke a callback.
-Error :: union { nats.Error, API_Error, Status, Client_Error }
+Error :: union { nats.Error, API_Error, Status, Client_Error, KV_Error }
 API_Error :: struct { code, err_code: int, description: string }
 Status :: struct { code: int, description: string }
 Client_Error :: enum { Invalid_Response }
@@ -22,9 +22,19 @@ Stream_Config :: struct {
 	storage: Storage,
 	max_msgs, max_bytes: i64,
 	max_age, duplicate_window: time.Duration,
+	max_msgs_per_subject, max_msg_size: i64,
+	discard_new, allow_rollup, deny_delete, allow_direct: bool,
 }
 Stream_Info :: struct {
-	config: struct { name, storage: string, subjects: []string },
+	config: struct {
+		name, storage, retention: string,
+		subjects: []string,
+		max_msgs_per_subject, max_msg_size: i64,
+		allow_direct, allow_rollup_hdrs, sealed, no_ack: bool,
+		mirror: Maybe(struct { name: string }),
+		sources: []struct { name: string },
+		subject_transform: Maybe(struct { src, dest: string }),
+	},
 	state: struct { messages, bytes, first_seq, last_seq: u64 },
 }
 Consumer_Config :: struct {
@@ -50,7 +60,8 @@ Delete_Handler :: #type proc(c: ^nats.Connection, value: Delete_Result, err: Err
 
 stream_create :: proc(c: ^nats.Connection, config: Stream_Config, handler: Stream_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
 	if !valid_name(config.name) || len(config.subjects) == 0 || len(config.subjects) > 128 ||
-	   config.max_msgs < -1 || config.max_bytes < -1 || config.max_age < 0 || config.duplicate_window < 0 { return 0, .Invalid_Argument }
+	   config.max_msgs < -1 || config.max_bytes < -1 || config.max_age < 0 || config.duplicate_window < 0 ||
+	   config.max_msgs_per_subject < -1 || config.max_msg_size < -1 || config.max_msg_size > i64(max(i32)) { return 0, .Invalid_Argument }
 	for subject in config.subjects { if !valid_filter(subject) { return 0, .Invalid_Argument } }
 	wire: struct {
 		name, storage: string,
@@ -60,8 +71,13 @@ stream_create :: proc(c: ^nats.Connection, config: Stream_Config, handler: Strea
 		max_age: i64 `json:",omitempty"`,
 		duplicate_window: i64 `json:",omitempty"`,
 		num_replicas: int,
+		max_msgs_per_subject, max_msg_size: i64 `json:",omitempty"`,
+		discard: string `json:",omitempty"`,
+		allow_rollup_hdrs, deny_delete, allow_direct: bool `json:",omitempty"`,
 	} = {config.name, "memory" if config.storage == .Memory else "file", config.subjects,
-	     config.max_msgs, config.max_bytes, i64(config.max_age), i64(config.duplicate_window), 1}
+	     config.max_msgs, config.max_bytes, i64(config.max_age), i64(config.duplicate_window), 1,
+	     config.max_msgs_per_subject, config.max_msg_size, "new" if config.discard_new else "",
+	     config.allow_rollup, config.deny_delete, config.allow_direct}
 	buf: [256]byte
 	return control(Stream_Info, c, fmt.bprintf(buf[:], "$JS.API.STREAM.CREATE.%s", config.name), wire, handler, data, timeout)
 }
@@ -109,6 +125,13 @@ consumer_delete :: proc(c: ^nats.Connection, stream, consumer: string, handler: 
 
 publish :: proc(c: ^nats.Connection, subject: string, payload: []byte, handler: Publish_Handler,
 	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, headers: []nats.Header = nil, msg_id := "", expected_stream := "") -> (nats.Request_ID, nats.Error) {
+	if timeout <= 0 { return 0, .Invalid_Argument }
+	return publish_until(c, subject, payload, handler, data, time.tick_add(time.tick_now(), timeout), headers, msg_id, expected_stream)
+}
+
+@(private)
+publish_until :: proc(c: ^nats.Connection, subject: string, payload: []byte, handler: Publish_Handler,
+	data: rawptr, deadline: time.Tick, headers: []nats.Header, msg_id, expected_stream: string) -> (nats.Request_ID, nats.Error) {
 	if len(headers) > 128 || (expected_stream != "" && !valid_name(expected_stream)) { return 0, .Invalid_Argument }
 	fields: [130]nats.Header
 	n := copy(fields[:], headers)
@@ -117,7 +140,7 @@ publish :: proc(c: ^nats.Connection, subject: string, payload: []byte, handler: 
 	}
 	if msg_id != "" { fields[n] = {"Nats-Msg-Id", msg_id}; n += 1 }
 	if expected_stream != "" { fields[n] = {"Nats-Expected-Stream", expected_stream}; n += 1 }
-	return rpc(Pub_Ack, c, subject, payload, handler, data, timeout, fields[:n], expected_stream)
+	return rpc_until(Pub_Ack, c, subject, payload, handler, data, deadline, fields[:n], expected_stream)
 }
 
 @(private)
@@ -140,9 +163,17 @@ control :: proc($T: typeid, c: ^nats.Connection, subject: string, value: any,
 rpc :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []byte,
 	handler: proc(^nats.Connection, T, Error, rawptr), data: rawptr, timeout: time.Duration,
 	headers: []nats.Header = nil, expected_stream := "") -> (nats.Request_ID, nats.Error) {
+	if timeout <= 0 { return 0, .Invalid_Argument }
+	return rpc_until(T, c, subject, payload, handler, data, time.tick_add(time.tick_now(), timeout), headers, expected_stream)
+}
+
+@(private)
+rpc_until :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []byte,
+	handler: proc(^nats.Connection, T, Error, rawptr), data: rawptr, deadline: time.Tick,
+	headers: []nats.Header = nil, expected_stream := "") -> (nats.Request_ID, nats.Error) {
 	if handler == nil { return 0, .Invalid_Argument }
 	p := new_clone(RPC(T){handler, data, strings.clone(expected_stream)})
-	id, err := nats.request(c, subject, payload, proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
+	id, err := nats.request_until(c, subject, payload, deadline, proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
 		p := (^RPC(T))(data)^
 		free((^RPC(T))(data))
 		defer delete(p.expected_stream)
@@ -162,7 +193,7 @@ rpc :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []byte,
 		} else {
 			p.handler(c, value, nil, p.data)
 		}
-	}, p, timeout, headers)
+	}, p, headers)
 	if err != .None { delete(p.expected_stream); free(p) }
 	return id, err
 }
@@ -173,6 +204,7 @@ valid_response :: proc(value: $T, expected_stream: string) -> bool {
 	else when T == Stream_Info { return value.config.name != "" }
 	else when T == Consumer_Info { return value.stream_name != "" && value.name != "" }
 	else when T == Delete_Result { return value.success }
+	else when T == Stored_KV_Response { return value.message.subject != "" && value.message.seq != 0 }
 }
 
 @(private)

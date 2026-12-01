@@ -8,8 +8,8 @@ The client supports publish (including a reply subject), callback subscriptions
 (including wildcards and queue groups), unsubscribe, flush, server keepalives,
 authentication, TLS, headers, request/reply, and automatic reconnect with server
 discovery. The client supports TCP and binary WebSockets. The optional
-`jetstream` package adds confirmed publishes and durable pull consumers. It does
-not implement Key/Value, Object Store, or the NATS service framework.
+`jetstream` package adds confirmed publishes, durable pull consumers, and
+Key/Value. It does not implement Object Store or the NATS service framework.
 
 ## Using the client
 
@@ -217,6 +217,44 @@ stream's deduplication window. `ack` and `nak` only queue writes; use
 The MVP does not include push consumers, continuous consume, async publish,
 byte-limited pulls, stream/consumer updates, or JetStream domains.
 
+### Key/Value
+
+Use `bucket_create` or `bucket_open` to obtain a copyable `Bucket`, then pass it
+and your connection to `put`, `get`, `get_revision`, `create`, `update`,
+`delete_key`, or `purge`. Revisions are JetStream stream sequences. `create`
+requires an absent or deleted key; `update` requires the expected revision.
+`create` returns `.Key_Exists` only if its lookup sees a live value. If a
+conflicting revision disappears or changes before the retry, it returns
+`.Revision_Mismatch` instead.
+`delete_key` and `purge` can also take an expected revision. Both leave a marker,
+but only `purge` removes the key's prior revisions. `get` returns `.Key_Deleted`
+with the marker's revision, distinct from `.Key_Not_Found` and an empty value.
+`bucket_delete` permanently deletes the `KV_<name>` stream and its values.
+
+All operations take a timeout; `create` uses one deadline for its conditional
+publish, marker lookup and conditional retry. Writes return the acknowledged
+revision. A timeout or disconnect can leave a write's outcome unknown. Values,
+timestamps, and error descriptions in callbacks are borrowed; copy them to
+retain them. Start errors never invoke a callback. Core publish permission
+violations are reported through `nats.set_server_error_handler`; a request
+with no correlated reply still expires at its deadline.
+
+Buckets can use file or memory storage, 1–64 retained revisions per key, and a
+bucket TTL. Values are limited to 512 KiB by this client. An explicit
+`max_value_size` sets the broker's message limit (320 bytes to 512 KiB), which
+includes stored headers.
+Opening an existing bucket rejects input subject transforms and positive
+message limits below 320 bytes, the reserve for write headers.
+Odin-created buckets use bounded JSON reads. Opening buckets without a small
+message bound (including default Go buckets) requires `allow_direct` and uses
+Direct Get. In a cluster a Direct Get may read a replica; CAS still runs at the
+broker. Stored messages over the value limit are unsupported; a Direct Get
+reply that exceeds the core 1 MiB frame limit can close the connection.
+
+Keys are limited to 512 bytes and must be literal subjects without empty tokens.
+Watcher, key and history listing, per-key TTL, mirrors and sources are out of
+scope.
+
 ## Test and benchmark
 
 Tested on Linux x86-64 with Odin `dev-2026-10-nightly:84bc3fc`. The scripts start
@@ -234,6 +272,7 @@ bash tools/verify.sh core
 bash tools/verify.sh ws
 bash tools/verify.sh wss
 bash tools/verify.sh jetstream
+bash tools/verify.sh kv
 bash tools/verify.sh bench
 ```
 
@@ -243,6 +282,9 @@ NATS libraries and tests acceptance and rejection against a real broker.
 The JetStream suite also needs Go. It exercises batch completion, timeouts,
 redelivery, Odin/Go interoperability, and durable progress across a restart of
 the local broker with a temporary file store.
+
+The KV suite needs Go and tests both directions of interoperability, revision
+races, tombstones, limits, deadlines, and persistence across broker restart.
 
 The TLS suite needs the `openssl` CLI. It generates a temporary CA and server
 and client certificates, then tests INFO-first, TLS-first, mutual TLS, and

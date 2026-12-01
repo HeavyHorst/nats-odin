@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mode=${1:-test}
-case "$mode" in test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream) ;; *) echo "usage: bash tools/verify.sh [test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream]" >&2; exit 2 ;; esac
+case "$mode" in test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|kv) ;; *) echo "usage: bash tools/verify.sh [test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|kv]" >&2; exit 2 ;; esac
 port=${NATS_PORT:-4422}
 server=${NATS_SERVER:-nats-server}
 mkdir -p .amp/in
@@ -39,7 +39,7 @@ if [[ -n ${SERVER_CPUS:-} ]]; then server_prefix=(taskset -c "$SERVER_CPUS"); fi
 if [[ -n ${CLIENT_CPUS:-} ]]; then client_prefix=(taskset -c "$CLIENT_CPUS"); fi
 odin build tools/probe -o:speed -out:"$scratch/odin"
 endpoint="127.0.0.1:$port"
-if [[ $mode == jetstream ]]; then
+if [[ $mode == jetstream || $mode == kv ]]; then
     start_jetstream() {
         "$server" -a 127.0.0.1 -p "$port" -js -sd "$scratch/store" >"$scratch/server.log" 2>&1 &
         server_pid=$!
@@ -47,6 +47,32 @@ if [[ $mode == jetstream ]]; then
     }
     "$server" -v
     start_jetstream
+    if [[ $mode == kv ]]; then
+        (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" ./kv)
+        timeout 10 "$scratch/go" "$endpoint" setup
+        timeout 15 "$scratch/odin" kv "$endpoint" core
+        timeout 10 "$scratch/go" "$endpoint" exchange
+        kill "$server_pid"
+        wait "$server_pid"
+        server_pid=
+        start_jetstream
+        timeout 10 "$scratch/odin" kv "$endpoint" after-restart
+        kill "$server_pid"
+        wait "$server_pid"
+        server_pid=
+        cat >"$scratch/server.conf" <<'EOF'
+authorization {
+    users: [{user: probe, password: probe, permissions: {
+        publish: {deny: ["$JS.API.STREAM.INFO.KV_DENIED"]}
+    }}]
+}
+EOF
+        "$server" -a 127.0.0.1 -p "$port" -c "$scratch/server.conf" >"$scratch/server.log" 2>&1 &
+        server_pid=$!
+        wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
+        timeout 10 "$scratch/odin" kv "$endpoint" errors
+        exit
+    fi
     timeout 15 "$scratch/odin" jetstream "$endpoint" core
     (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" ./jetstream)
     timeout 10 "$scratch/go" "$endpoint"
