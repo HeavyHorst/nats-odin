@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+mode=${1:-test}
+case "$mode" in test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss) ;; *) echo "usage: bash tools/verify.sh [test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss]" >&2; exit 2 ;; esac
+port=${NATS_PORT:-4422}
+server=${NATS_SERVER:-nats-server}
+mkdir -p .amp/in
+scratch=$(mktemp -d .amp/in/verify.XXXXXX)
+server_pid=
+secondary_pid=
+probe_pid=
+proxy_pid=
+cleanup() {
+    if [[ -n $probe_pid ]]; then kill "$probe_pid" 2>/dev/null || true; wait "$probe_pid" 2>/dev/null || true; fi
+    if [[ -n $proxy_pid ]]; then kill "$proxy_pid" 2>/dev/null || true; wait "$proxy_pid" 2>/dev/null || true; fi
+    if [[ -n $server_pid ]]; then kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; fi
+    if [[ -n $secondary_pid ]]; then kill "$secondary_pid" 2>/dev/null || true; wait "$secondary_pid" 2>/dev/null || true; fi
+    rm -rf "$scratch"
+}
+trap cleanup EXIT
+
+wait_for_log() {
+    local message=$1 log=$2 pid=$3
+    for ((attempt = 0; attempt < 200; attempt++)); do
+        if grep -qF "$message" "$log"; then return; fi
+        if ! kill -0 "$pid" 2>/dev/null; then break; fi
+        sleep .025
+    done
+    cat "$log" >&2
+    echo "did not observe: $message" >&2
+    return 1
+}
+
+server_prefix=()
+client_prefix=()
+if [[ -n ${SERVER_CPUS:-} ]]; then server_prefix=(taskset -c "$SERVER_CPUS"); fi
+if [[ -n ${CLIENT_CPUS:-} ]]; then client_prefix=(taskset -c "$CLIENT_CPUS"); fi
+odin build tools/probe -o:speed -out:"$scratch/odin"
+endpoint="127.0.0.1:$port"
+if [[ $mode == permissions ]]; then
+    cat >"$scratch/server.conf" <<'EOF'
+authorization: {
+    users: [{user: limited, password: test, permissions: {
+        publish: {deny: ["denied.>"]}
+        subscribe: {deny: ["denied.>"]}
+    }}]
+}
+EOF
+    "$server" -a 127.0.0.1 -p "$port" -c "$scratch/server.conf" >"$scratch/server.log" 2>&1 &
+    server_pid=$!
+    wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
+    timeout 10 "$scratch/odin" permissions "$endpoint"
+    exit
+fi
+if [[ $mode == heartbeat ]]; then
+    "$server" -a 127.0.0.1 -p "$((port + 2))" >"$scratch/primary.log" 2>&1 &
+    server_pid=$!
+    "$server" -a 127.0.0.1 -p "$((port + 1))" >"$scratch/secondary.log" 2>&1 &
+    secondary_pid=$!
+    wait_for_log 'Server is ready' "$scratch/primary.log" "$server_pid"
+    wait_for_log 'Server is ready' "$scratch/secondary.log" "$secondary_pid"
+    python3 tools/heartbeat_proxy.py "$port" "$((port + 2))" "$scratch" >"$scratch/proxy.log" 2>&1 &
+    proxy_pid=$!
+    wait_for_log LISTENING "$scratch/proxy.log" "$proxy_pid"
+    result=0
+    timeout 10 "$scratch/odin" heartbeat "$endpoint" "$scratch" >"$scratch/probe.log" 2>&1 || result=$?
+    cat "$scratch/proxy.log" "$scratch/probe.log"
+    if [[ $result == 0 ]]; then grep -qF 'DROP:' "$scratch/proxy.log"; fi
+    exit "$result"
+fi
+verify_reconnect() {
+    "$server" -a 127.0.0.1 -p "$port" -c "$scratch/server.conf" >"$scratch/primary.log" 2>&1 &
+    server_pid=$!
+    "$server" -a 127.0.0.1 -p "$((port + 1))" -c "$scratch/server.conf" >"$scratch/secondary.log" 2>&1 &
+    secondary_pid=$!
+    wait_for_log 'Server is ready' "$scratch/primary.log" "$server_pid"
+    wait_for_log 'Server is ready' "$scratch/secondary.log" "$secondary_pid"
+    timeout 15 "$scratch/odin" reconnect "$endpoint" "$@" >"$scratch/reconnect.log" 2>&1 &
+    probe_pid=$!
+    wait_for_log PRIMARY_READY "$scratch/reconnect.log" "$probe_pid"
+    kill "$server_pid"
+    wait "$server_pid"
+    server_pid=
+    wait_for_log SECONDARY_READY "$scratch/reconnect.log" "$probe_pid"
+    kill "$secondary_pid"
+    wait "$secondary_pid"
+    secondary_pid=
+    local result=0
+    wait "$probe_pid" || result=$?
+    probe_pid=
+    cat "$scratch/reconnect.log"
+    return "$result"
+}
+
+if [[ $mode == tls || $mode == reconnect || $mode == wss ]]; then
+    umask 077
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 \
+        -subj /CN=Local-Test-CA -keyout "$scratch/ca.key" -out "$scratch/ca.pem" 2>"$scratch/openssl.log"
+    for identity in server client; do
+        openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+            -subj /CN=localhost -keyout "$scratch/$identity.key" -out "$scratch/$identity.csr" \
+            2>>"$scratch/openssl.log"
+        if [[ $identity == server ]]; then
+            printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' >"$scratch/ext"
+        else
+            printf 'extendedKeyUsage=clientAuth\n' >"$scratch/ext"
+        fi
+        openssl x509 -req -in "$scratch/$identity.csr" -CA "$scratch/ca.pem" -CAkey "$scratch/ca.key" \
+            -CAcreateserial -days 1 -extfile "$scratch/ext" -out "$scratch/$identity.pem" 2>>"$scratch/openssl.log"
+    done
+    if [[ $mode == wss ]]; then
+        printf 'websocket { listen: "127.0.0.1:%s", tls { cert_file: "%s/server.pem", key_file: "%s/server.key" } }\n' \
+            "$((port + 1))" "$scratch" "$scratch" >"$scratch/server.conf"
+        "$server" -a 127.0.0.1 -p "$port" -c "$scratch/server.conf" >"$scratch/server.log" 2>&1 &
+        server_pid=$!
+        wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
+        timeout 15 "$scratch/odin" core "$endpoint" "wss://127.0.0.1:$((port + 1))" "$scratch/ca.pem"
+        python3 tools/ws_close_peer.py "$((port + 2))" "$scratch/server.pem" "$scratch/server.key" >"$scratch/close.log" 2>&1 &
+        proxy_pid=$!
+        wait_for_log LISTENING "$scratch/close.log" "$proxy_pid"
+        timeout 10 "$scratch/odin" ws-close "$endpoint" "wss://127.0.0.1:$((port + 2))" "$scratch/ca.pem" || { cat "$scratch/close.log"; exit 1; }
+        wait "$proxy_pid" || { cat "$scratch/close.log"; exit 1; }
+        proxy_pid=
+        cat "$scratch/close.log"
+        kill "$server_pid"
+        wait "$server_pid"
+        server_pid=
+
+        # Both server certificates identify localhost, not the advertised IP.
+        openssl x509 -req -in "$scratch/server.csr" -CA "$scratch/ca.pem" -CAkey "$scratch/ca.key" \
+            -CAcreateserial -days 1 -extfile <(printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n') \
+            -out "$scratch/server.pem" 2>>"$scratch/openssl.log"
+        for offset in 1 3; do
+            printf 'websocket { listen: "127.0.0.1:%s", advertise: "127.0.0.1:%s", tls { cert_file: "%s/server.pem", key_file: "%s/server.key" } }\n' \
+                "$((port + offset))" "$((port + offset))" "$scratch" "$scratch" >"$scratch/ws-$offset.conf"
+        done
+        "$server" -a 127.0.0.1 -p "$port" -c "$scratch/ws-1.conf" -cluster "nats://127.0.0.1:$((port + 4))" \
+            -cluster_name wss -client_advertise "$endpoint" >"$scratch/primary.log" 2>&1 &
+        server_pid=$!
+        wait_for_log 'Server is ready' "$scratch/primary.log" "$server_pid"
+        timeout 15 "$scratch/odin" discovery "$endpoint" "wss://localhost:$((port + 1))" "$scratch/ca.pem" >"$scratch/discovery.log" 2>&1 &
+        probe_pid=$!
+        wait_for_log DISCOVERY_READY "$scratch/discovery.log" "$probe_pid"
+        "$server" -a 127.0.0.1 -p "$((port + 2))" -c "$scratch/ws-3.conf" -cluster "nats://127.0.0.1:$((port + 5))" \
+            -cluster_name wss -routes "nats://127.0.0.1:$((port + 4))" >"$scratch/secondary.log" 2>&1 &
+        secondary_pid=$!
+        wait_for_log 'Server is ready' "$scratch/secondary.log" "$secondary_pid"
+        wait_for_log DISCOVERY_LEARNED "$scratch/discovery.log" "$probe_pid"
+        kill "$server_pid"
+        wait "$server_pid"
+        server_pid=
+        result=0
+        wait "$probe_pid" || result=$?
+        probe_pid=
+        cat "$scratch/discovery.log"
+        exit "$result"
+    fi
+    if [[ $mode == reconnect ]]; then
+        printf 'ping_interval: "100ms"\nping_max: 1\n' >"$scratch/server.conf"
+        verify_reconnect
+        printf 'authorization: { token: "local-tls-test" }\ntls { cert_file: "%s/server.pem", key_file: "%s/server.key" }\n' \
+            "$scratch" "$scratch" >"$scratch/server.conf"
+        verify_reconnect "$scratch/ca.pem"
+        "$server" -a 127.0.0.1 -p "$port" -cluster "nats://127.0.0.1:$((port + 3))" \
+            -cluster_name discovery -client_advertise "$endpoint" >"$scratch/primary.log" 2>&1 &
+        server_pid=$!
+        wait_for_log 'Server is ready' "$scratch/primary.log" "$server_pid"
+        timeout 15 "$scratch/odin" discovery "$endpoint" >"$scratch/discovery.log" 2>&1 &
+        probe_pid=$!
+        wait_for_log DISCOVERY_READY "$scratch/discovery.log" "$probe_pid"
+        "$server" -a 127.0.0.1 -p "$((port + 1))" -cluster "nats://127.0.0.1:$((port + 4))" \
+            -cluster_name discovery -client_advertise "127.0.0.1:$((port + 1))" \
+            -routes "nats://127.0.0.1:$((port + 3))" >"$scratch/secondary.log" 2>&1 &
+        secondary_pid=$!
+        wait_for_log DISCOVERY_LEARNED "$scratch/discovery.log" "$probe_pid"
+        kill "$server_pid"
+        wait "$server_pid"
+        server_pid=
+        result=0
+        wait "$probe_pid" || result=$?
+        probe_pid=
+        cat "$scratch/discovery.log"
+        exit "$result"
+    fi
+    for tls_mode in info first mutual plain; do
+        {
+            printf 'ping_interval: "100ms"\nping_max: 1\nauthorization: { token: "local-tls-test" }\n'
+            if [[ $tls_mode != plain ]]; then
+                printf 'tls { cert_file: "%s/server.pem", key_file: "%s/server.key"\n' "$scratch" "$scratch"
+                if [[ $tls_mode == first ]]; then printf 'handshake_first: true\n'; fi
+                if [[ $tls_mode == mutual ]]; then printf 'verify: true\nca_file: "%s/ca.pem"\n' "$scratch"; fi
+                printf '}\n'
+            fi
+        } >"$scratch/server.conf"
+        "$server" -a 127.0.0.1 -p "$port" -c "$scratch/server.conf" >"$scratch/server.log" 2>&1 &
+        server_pid=$!
+        wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
+        timeout 15 "$scratch/odin" tls "$endpoint" "$tls_mode" "$scratch" || { cat "$scratch/server.log" >&2; exit 1; }
+        kill "$server_pid"
+        wait "$server_pid"
+        server_pid=
+    done
+    python3 tools/tls_info_peer.py "$port" "$scratch/server.pem" "$scratch/server.key" >"$scratch/info-peer.log" 2>&1 &
+    proxy_pid=$!
+    wait_for_log LISTENING "$scratch/info-peer.log" "$proxy_pid"
+    timeout 10 "$scratch/odin" tls-info-ldm "$endpoint" "$scratch/ca.pem" || { cat "$scratch/info-peer.log"; exit 1; }
+    wait "$proxy_pid" || { cat "$scratch/info-peer.log"; exit 1; }
+    proxy_pid=
+    exit
+fi
+if [[ $mode == auth ]]; then
+    (cd tools/go-bench && go run -mod=readonly ./fixtures "../../$scratch")
+    for auth_mode in user token nkey creds jwt; do
+        config=$auth_mode
+        if [[ $auth_mode == jwt ]]; then config=creds; fi
+        "$server" -a 127.0.0.1 -p "$port" -c "$scratch/$config.conf" >"$scratch/server.log" 2>&1 &
+        server_pid=$!
+        wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
+        timeout 15 "$scratch/odin" auth "$endpoint" "$auth_mode" "$scratch"
+        kill "$server_pid"
+        wait "$server_pid"
+        server_pid=
+    done
+    exit
+fi
+if [[ $mode == ws ]]; then
+    printf 'websocket { listen: "127.0.0.1:%s", no_tls: true }\n' "$((port + 1))" >"$scratch/server.conf"
+    server_config=(-c "$scratch/server.conf")
+elif [[ $mode == bench ]]; then
+    (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" .)
+    server_config=()
+else
+    printf 'ping_interval: "100ms"\nping_max: 1\n' >"$scratch/server.conf"
+    server_config=(-c "$scratch/server.conf")
+fi
+"${server_prefix[@]}" "$server" "${server_config[@]}" -a 127.0.0.1 -p "$port" >"$scratch/server.log" 2>&1 &
+server_pid=$!
+wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
+
+if [[ $mode == core ]]; then
+    timeout 15 "$scratch/odin" core "$endpoint"
+elif [[ $mode == ws ]]; then
+    timeout 15 "$scratch/odin" core "$endpoint" "ws://127.0.0.1:$((port + 1))"
+    python3 tools/ws_close_peer.py "$((port + 2))" >"$scratch/close.log" 2>&1 &
+    proxy_pid=$!
+    wait_for_log LISTENING "$scratch/close.log" "$proxy_pid"
+    timeout 10 "$scratch/odin" ws-close "$endpoint" "ws://127.0.0.1:$((port + 2))" || { cat "$scratch/close.log"; exit 1; }
+    wait "$proxy_pid" || { cat "$scratch/close.log"; exit 1; }
+    proxy_pid=
+    cat "$scratch/close.log"
+elif [[ $mode == bench ]]; then
+    echo 'client,payload_bytes,messages_per_sec,batch_mean_us'
+    timeout 30 "${client_prefix[@]}" "$scratch/odin" bench "$endpoint"
+    timeout 30 "${client_prefix[@]}" "$scratch/go" "$endpoint"
+else
+    timeout 15 "$scratch/odin" test "$endpoint"
+    timeout 15 "$scratch/odin" disconnect "$endpoint" >"$scratch/disconnect.log" 2>&1 &
+    probe_pid=$!
+    wait_for_log 'READY' "$scratch/disconnect.log" "$probe_pid"
+    kill "$server_pid"
+    wait "$server_pid"
+    server_pid=
+    result=0
+    wait "$probe_pid" || result=$?
+    probe_pid=
+    cat "$scratch/disconnect.log"
+    exit "$result"
+fi
