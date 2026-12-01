@@ -1,0 +1,251 @@
+# nats-odin
+
+A native Core NATS client for Odin's `core:nbio`. The client implements the
+[NATS wire protocol](https://docs.nats.io/reference/reference-protocols/nats-protocol);
+it does not depend on Go or create its own thread.
+
+The client supports publish (including a reply subject), callback subscriptions
+(including wildcards and queue groups), unsubscribe, flush, server keepalives,
+authentication, TLS, headers, request/reply, and automatic reconnect with server
+discovery. The client supports TCP and binary WebSockets. It does not implement
+JetStream, Key/Value, Object Store, or the NATS service framework.
+
+## Using the client
+
+Import the `nats` directory as an Odin package. See the
+[integration example](tools/probe/integration.odin) for a two-connection exchange.
+
+1. Acquire the thread's `nbio` event loop. Zero-initialize a `nats.Connection`
+   and call `nats.connect` with a `net.Endpoint`.
+2. Tick the event loop until the connection reaches `.Ready` or `.Closed`.
+   On `.Closed`, read `connection.error` for the terminal reason. The handshake
+   waits for a second `PONG` so the broker can send its effective payload limit
+   before the client enters `.Ready` or replays buffered publishes.
+3. Keep ticking to deliver messages and complete writes. `publish` copies the
+   caller's bytes. Received message fields are borrowed until the callback
+   returns. Callbacks run on the loop thread and may queue work, but must not
+   tick the loop recursively.
+4. Use `flush` to confirm the server processed earlier commands on that
+   connection. It does not acknowledge delivery to other subscribers. Up to 64
+   flushes may await replies. A timeout does not close the socket; the timed-out
+   slot is freed when its PONG arrives or the socket closes. Use `flush_until`
+   for an absolute monotonic deadline.
+5. Call `close` to abort outstanding work. Keep the connection at a stable
+   address until `.Closed`, and don't write its fields directly. Wait for that
+   state before reusing the connection or releasing the event loop.
+
+Receive and write buffers are reserved at connect. The client limits incoming
+payloads to 1 MiB, outgoing payloads to the server-advertised limit and available
+queue capacity, outstanding application writes to 2 MiB, and active subscriptions
+to 1,024 per connection. Queue saturation returns `.Backpressure`; drive the
+loop before retrying. The client reserves extra space for keepalive traffic.
+
+Both connection APIs send a client heartbeat every 30 seconds by default and
+wait up to 5 seconds for its `PONG`. If it does not arrive, the client drops the
+socket and reconnects if enabled. Pass `heartbeat = nats.Heartbeat_Options{...}`
+to change the interval and timeout; `interval = 0` disables client heartbeats.
+The event loop must keep ticking while the connection is idle.
+
+## Server pools and reconnect
+
+```odin
+err := nats.connect_urls(&connection, {"tls://nats-a.example.net", "tls://nats-b.example.net:4222"})
+```
+
+Use `nats://`, `tls://`, or a bare host, with an optional port (default 4222).
+For WebSockets, use `ws://` or `wss://` (default ports 80 and 443) with an
+optional path. Use one WebSocket scheme per pool; compression and HTTP proxy
+negotiation are not supported. The client uses [NRC's frame and masking
+primitives](nats/wswire/README.md) and parses binary payloads as they arrive,
+without buffering entire WebSocket frames.
+IPv6 literals use brackets. Set credentials with `auth = ...`, not URL userinfo.
+A `tls://` seed or explicit TLS options require TLS for the entire pool. By
+default each configured target's host is checked against its certificate. IPs
+discovered over a verified TLS connection inherit its DNS identity when it has
+one; they still dial the advertised IP. Set `server_name` to require a common
+identity instead. DNS and TLS setup are synchronous on the event-loop thread;
+use IP endpoints to avoid DNS during retries.
+
+`connect_urls` enables reconnect and discovery by default. The endpoint API
+does the same when given `servers = ...` or explicit `Reconnect_Options`.
+An endpoint-only `connect` with neither option retains its single-attempt
+behavior. The client tries seeds in order at startup. After losing a live
+connection it rotates through the pool, with up to 60 attempts per server by
+default and a 2-second delay plus jitter at the end of each round. Set
+`max_attempts = 0` to disable reconnect after reaching `.Ready`.
+
+The pool holds up to 32 targets. The client learns `connect_urls` from startup
+and asynchronous `INFO` messages, keeping configured seeds even when they are
+not advertised. With TLS, only encrypted advertisements are used; the initial
+cleartext `INFO` in INFO-first mode cannot add targets. Use discovery only with
+trusted brokers, or set `no_discovery = true` in `Reconnect_Options`.
+
+During recovery, new publishes are copied into a buffer capped just below
+1 MiB. A full buffer returns `.Backpressure`. Subscriptions are restored before
+buffered publishes are sent in order. `subscribe`, `unsubscribe`, and `flush`
+require `.Ready`. A flush outstanding on the lost socket fails; writes queued
+on that socket are not replayed because the broker may already have received
+them. Reconnect does not guarantee delivery across an outage.
+
+Register `set_lifecycle_handler` before connecting for connect, disconnect,
+reconnect, close, discovered-server, and lame-duck notifications. Use
+`force_reconnect` to rotate a live connection with reconnect enabled. `stats`,
+`buffered`, `server_info`, and `rtt` expose connection diagnostics. Reconnect
+options can randomize seed order, retry initial connection failures, and set a
+custom delay and an outage buffer limit.
+
+## Shutdown and receive queues
+
+`drain` stops new subscriptions and requests, asks the server to unsubscribe,
+and waits for previously sent messages. Their callbacks can still publish.
+Pending requests can complete before their reply subscription is removed;
+any that remain fail when the connection closes. Drain flushes writes before
+closing, subject to the overall drain timeout. Use
+`drain_subscription` to drain only one subscription without closing the
+connection. `auto_unsubscribe` limits total deliveries across reconnects.
+
+Use `subscribe_queue` for a bounded receive queue instead of a message
+callback. `next_message` takes a relative timeout and `next_message_until`
+takes a monotonic deadline. One reader can wait at a time. Read already-buffered
+messages after detaching, then call `destroy_receive_queue`. When a queue is
+full, the newest arrival is dropped and counted in `queue_stats`. The error
+handler reports `.Slow_Consumer`; subscription permission errors also reach a
+waiting queue reader as `.Permission_Violation`. `last_error` retains the most
+recent connection error without changing the terminal `Connection.error`.
+
+## Request/reply
+
+Use `nats.request` with a relative `timeout` (5 seconds by default), or
+`nats.request_until` with a monotonic `time.Tick` deadline. Both take a callback
+and return a request ID on success. `cancel_request` completes a pending request
+locally with `.Cancelled`; it does not cancel work on the responder. Calls and
+callbacks stay on the event-loop thread. Reply fields are borrowed during the
+callback.
+
+When a compatible broker reports that no subscriber can respond, the callback
+gets `.No_Responders` immediately. A subscriber that does not reply yields
+`.Timeout` instead. Neither error closes the connection. A lost connection
+fails pending requests with `.Disconnected`; requests are not replayed. Late
+or duplicate replies are ignored. Up to 1,024 requests share one inbox
+subscription per connection. On the responder side, publish to `message.reply`.
+
+`connect` and `flush` also take relative timeouts. `publish` alone only queues
+bytes; use `flush` to wait for server processing or `request` to wait for a reply.
+
+## Headers
+
+```odin
+err := nats.publish(&connection, "events.created", payload,
+    headers = {{"Content-Type", "application/json"}, {"X-Tag", "billing"}})
+```
+
+`publish`, `request`, and `request_until` accept `headers = ...`. Headers and
+body together count against the broker's payload limit. Sending headers to a
+broker that does not advertise header support returns `.Unsupported_Server`.
+
+Read the first matching field with `nats.header_value(message, "x-tag")`, or use
+`header_fields` and `next_header` to visit repeated fields in wire order.
+`message.headers` is the raw NATS header block. Like `message.data`, the header
+strings are borrowed until the callback returns.
+
+## Authentication
+
+Pass `auth = ...` to `nats.connect`. The supported values are `nats.User_Password`,
+`nats.Token`, `nats.NKey` (an encoded user seed), `nats.User_JWT` (a user JWT
+and its seed), and `nats.Credentials` (the contents of an `nsc` `.creds` file,
+not its path). With a server pool, keep auth strings and TLS option strings
+alive through `.Closed`; an ordinary single attempt only borrows auth through
+`.Ready` or `.Closed`. The client signs the server nonce with Odin's Ed25519 package;
+the seed is not sent to the server.
+
+Pass `client = nats.Client_Options{...}` to either connect function to set the
+client name, disable echo, or choose an inbox prefix. Credential and signature
+callbacks run for each handshake and can supply fresh credentials or sign an
+NKey/JWT challenge externally. Optional resolver and dialer callbacks run
+synchronously on the event-loop thread; a custom dialer must honor the supplied
+timeout and hand ownership of its connected socket to the client.
+
+Without TLS, the client does not authenticate the server or encrypt traffic.
+Passwords and tokens travel in plaintext. Use TLS outside loopback or another
+protected transport.
+
+## TLS
+
+Pass `tls = nats.TLS_Options{server_name = "nats.example.net"}` to `nats.connect`.
+The client verifies the server certificate against `server_name`, independently
+of the dial address. Use the certificate's DNS name or an IP address listed in
+its IP SAN. By default the client uses the system trust store; set `ca_file` to
+a PEM CA bundle for a private CA.
+
+The default NATS TLS mode reads the initial `INFO` in plaintext and then upgrades
+the connection. Set `handshake_first = true` if the broker expects TLS before
+`INFO`. The client requires TLS 1.2 or newer, sends `CONNECT` and its credentials
+only after verification, and never falls back to plaintext. For mutual TLS, set
+both `certificate_file` (PEM chain) and `private_key_file` (unencrypted PEM key).
+
+The package links against OpenSSL (`libssl` and `libcrypto`), even for plaintext
+connections. TLS uses OpenSSL for the handshake and encryption, but `nbio` still
+owns socket I/O. `connect` loads certificate files synchronously before dialing.
+`close` aborts the connection without a TLS `close_notify`; flush first if the
+server must process queued commands before closing.
+
+## Test and benchmark
+
+Tested on Linux x86-64 with Odin `dev-2026-10-nightly:84bc3fc`. The scripts start
+and stop a `nats-server` bound to loopback. Set `NATS_SERVER` if it is not on your
+`PATH` or `NATS_PORT` if port 4422 is busy.
+
+```sh
+bash tools/verify.sh test
+bash tools/verify.sh auth
+bash tools/verify.sh tls
+bash tools/verify.sh reconnect
+bash tools/verify.sh heartbeat
+bash tools/verify.sh permissions
+bash tools/verify.sh core
+bash tools/verify.sh ws
+bash tools/verify.sh wss
+bash tools/verify.sh bench
+```
+
+The auth suite needs Go. It generates temporary credentials using the upstream
+NATS libraries and tests acceptance and rejection against a real broker.
+
+The TLS suite needs the `openssl` CLI. It generates a temporary CA and server
+and client certificates, then tests INFO-first, TLS-first, mutual TLS, and
+rejection of invalid peers and plaintext fallback.
+
+The reconnect suite stops real loopback brokers to exercise failover over TCP
+and TLS and to check discovery with a two-node NATS cluster. It also needs the
+`openssl` CLI and uses the four ports following `NATS_PORT`.
+
+The heartbeat suite uses Python 3 to relay traffic to a local broker, then
+drops traffic without closing the socket. It checks that an idle client
+reconnects and that a heartbeat PONG cannot complete a pending flush.
+
+The benchmark needs Go and builds `nats.go` v1.47.0 as a separate executable.
+Both clients publish to their own subscription on one connection and wait for
+delivery and a server flush after each batch of 256. Each payload size has a
+warm-up batch and five measured rounds of 102,400 messages. Output is CSV;
+the last column is the mean batch duration for the round, not individual message
+latency. Set `SERVER_CPUS` and `CLIENT_CPUS` to pin the processes with `taskset`.
+These measurements describe local loopback, not maximum broker throughput.
+
+The optional parser property test uses the bindings in an NRC checkout and its
+libhegel 0.47.1. It generates binary payloads, receive chunk sizes, and valid or
+malformed message trailers. Set `HEGEL_LIBHEGEL_PATH` if the library is outside
+NRC's `.hegel` cache.
+
+```sh
+NRC_ROOT=/path/to/nrc bash tools/hegel/run.sh
+```
+
+The coverage-guided fuzzer compares whole-buffer and fragmented parsing of the
+same mutated wire input under AddressSanitizer. It needs `clang`, `llvm-link`,
+and the Clang libFuzzer runtime, at versions that can read Odin's LLVM IR.
+It runs for 30 seconds by default. Crash artifacts go to `.amp/in/fuzz-artifacts/`.
+
+```sh
+bash tools/fuzz/run.sh -runs=100000
+bash tools/fuzz/run.sh --replay path/to/crash-artifact
+```
