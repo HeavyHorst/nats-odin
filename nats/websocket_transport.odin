@@ -62,7 +62,7 @@ receive_transport :: proc(c: ^Connection, input: []byte) {
 			if closing {
 				if c.ws.phase == .Open { ws_await_close(c, .Disconnected) }
 				c.ws.phase = .Echo_Close
-			} else if len(pong) > cap(c.pending) - len(c.pending) - len(c.in_flight) { stop(c, .Backpressure); return }
+			} else if len(pong) > cap(c.pending) - len(c.pending) - len(c.in_flight) - c.reply_streams * REPLY_UNSUB_RESERVE { stop(c, .Backpressure); return }
 			append(&c.pending, ..pong)
 			start_send(c)
 			if closing { return }

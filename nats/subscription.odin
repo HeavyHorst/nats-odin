@@ -9,7 +9,7 @@ import "core:time"
 auto_unsubscribe :: proc(c: ^Connection, sid: Subscription_ID, max_messages: u64) -> Error {
 	if c.state != .Ready || c.drain_phase != .None { return .Invalid_State }
 	sub, ok := &c.subscriptions[sid]
-	if !ok || max_messages == 0 || max_messages > u64(max(int)) || sub.draining { return .Invalid_Argument }
+	if !ok || sub.reply_stream != nil || max_messages == 0 || max_messages > u64(max(int)) || sub.draining { return .Invalid_Argument }
 	if max_messages <= sub.delivered { return unsubscribe(c, sid) }
 	buf: [48]byte
 	if err := enqueue(c, fmt.bprintf(buf[:], "UNSUB %d %d\r\n", sid, max_messages - sub.session_start)); err != .None { return err }

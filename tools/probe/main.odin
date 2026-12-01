@@ -20,6 +20,7 @@ main :: proc() {
 	case "disconnect": disconnect(endpoint)
 	case "permissions": integration_permissions(endpoint)
 	case "core": integration_core(endpoint, os.args[3:])
+	case "jetstream": integration_jetstream(endpoint, os.args[3])
 	case "ws-close":
 		assert(len(os.args) == 4 || len(os.args) == 5)
 		tls: Maybe(nats.TLS_Options)

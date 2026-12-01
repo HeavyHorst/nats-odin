@@ -7,8 +7,9 @@ it does not depend on Go or create its own thread.
 The client supports publish (including a reply subject), callback subscriptions
 (including wildcards and queue groups), unsubscribe, flush, server keepalives,
 authentication, TLS, headers, request/reply, and automatic reconnect with server
-discovery. The client supports TCP and binary WebSockets. It does not implement
-JetStream, Key/Value, Object Store, or the NATS service framework.
+discovery. The client supports TCP and binary WebSockets. The optional
+`jetstream` package adds confirmed publishes and durable pull consumers. It does
+not implement Key/Value, Object Store, or the NATS service framework.
 
 ## Using the client
 
@@ -189,6 +190,33 @@ owns socket I/O. `connect` loads certificate files synchronously before dialing.
 `close` aborts the connection without a TLS `close_notify`; flush first if the
 server must process queued commands before closing.
 
+## JetStream
+
+Import `jetstream` alongside `nats` and use the same connection and event loop.
+The package supports stream and durable pull consumer creation, info and
+deletion; confirmed publish with optional message ID and expected stream; and
+explicit ACK, NAK, and confirmed ACK. It uses the default `$JS.API` prefix.
+
+Use `fetch` for one broker request for up to 1,024 messages, or `fetch_no_wait`
+for messages immediately available. `next` and `next_no_wait` use a batch of
+one. Each message callback borrows its payload, headers and ACK subject. Copy
+the ACK subject if you plan to acknowledge the message after the callback.
+There is no internal batch buffer. The completion callback runs exactly once
+after a successful start and reports how many messages were delivered, even if
+the pull expires, is cancelled, or loses its connection. `.Exhausted` is normal
+for incomplete No-Wait pulls; `.Failed` carries transport or broker details.
+Use `fetch_until` for an absolute monotonic deadline.
+
+`cancel_fetch` stops local delivery; the broker may already have sent messages
+that will be redelivered if they are not acknowledged. Reconnect neither
+replays an outstanding pull nor retries a publish that lost its PubAck. If the
+outcome of a publish is unknown, retry with the same message ID within the
+stream's deduplication window. `ack` and `nak` only queue writes; use
+`ack_confirmed` to wait for the broker's reply. Delivery is at-least-once.
+
+The MVP does not include push consumers, continuous consume, async publish,
+byte-limited pulls, stream/consumer updates, or JetStream domains.
+
 ## Test and benchmark
 
 Tested on Linux x86-64 with Odin `dev-2026-10-nightly:84bc3fc`. The scripts start
@@ -205,11 +233,16 @@ bash tools/verify.sh permissions
 bash tools/verify.sh core
 bash tools/verify.sh ws
 bash tools/verify.sh wss
+bash tools/verify.sh jetstream
 bash tools/verify.sh bench
 ```
 
 The auth suite needs Go. It generates temporary credentials using the upstream
 NATS libraries and tests acceptance and rejection against a real broker.
+
+The JetStream suite also needs Go. It exercises batch completion, timeouts,
+redelivery, Odin/Go interoperability, and durable progress across a restart of
+the local broker with a temporary file store.
 
 The TLS suite needs the `openssl` CLI. It generates a temporary CA and server
 and client certificates, then tests INFO-first, TLS-first, mutual TLS, and

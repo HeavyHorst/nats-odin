@@ -194,3 +194,43 @@ test_ws_aggregate_binary_frame :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, len(c.input) == 0 && c.statistics.in_messages == 3)
 }
+
+@(test)
+test_reply_stream_callback_lifetime :: proc(t: ^testing.T) {
+	assert(nbio.acquire_thread_event_loop() == nil)
+	defer nbio.release_thread_event_loop()
+	Case :: struct { sid: Subscription_ID, closing, returned: bool, completions: int, reason: Error }
+	for closing in ([2]bool{false, true}) {
+		c := Connection{state = .Ready, receiving = true, sending = true, max_payload = MAX_IN_PAYLOAD}
+		c.pending = make([dynamic]byte, 0, MAX_PENDING)
+		c.input = make([dynamic]byte, 0, 128)
+		c.subscriptions = make(map[Subscription_ID]Subscription)
+		data := Case{closing = closing}
+		data.sid, data.reason = request_replies_until(&c, "request", nil, time.tick_add(time.tick_now(), time.Second),
+			proc(c: ^Connection, msg: Message, ptr: rawptr) {
+				data := (^Case)(ptr)
+				assert(msg.subject == "original" && string(msg.data) == "x")
+				if data.closing { close(c) }
+				else { assert(end_reply_stream(c, data.sid, .Cancelled) == .None) }
+				assert(data.completions == 0)
+				data.returned = true
+			},
+			proc(_: ^Connection, reason: Error, ptr: rawptr) {
+				data := (^Case)(ptr)
+				assert(data.returned)
+				data.completions += 1
+				data.reason = reason
+			}, &data)
+		assert(data.reason == .None && data.sid == 1)
+		// Fill up to the application limit while retaining the UNSUB reservation.
+		resize(&c.pending, MAX_PENDING - REPLY_UNSUB_RESERVE)
+		append(&c.input, "MSG original 1 1\r\nx\r\nMSG original 1 1\r\ny\r\n")
+		parse_input(&c)
+		testing.expect(t, data.completions == 1 && data.reason == (.Disconnected if closing else .Cancelled))
+		if !closing { close(&c) }
+		c.receiving, c.sending = false, false
+		finish_close(&c)
+		testing.expect(t, c.state == .Closed && end_reply_stream(&c, data.sid, .Cancelled) == .Invalid_Argument)
+		assert(nbio.run() == nil)
+	}
+}

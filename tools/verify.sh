@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mode=${1:-test}
-case "$mode" in test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss) ;; *) echo "usage: bash tools/verify.sh [test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss]" >&2; exit 2 ;; esac
+case "$mode" in test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream) ;; *) echo "usage: bash tools/verify.sh [test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream]" >&2; exit 2 ;; esac
 port=${NATS_PORT:-4422}
 server=${NATS_SERVER:-nats-server}
 mkdir -p .amp/in
@@ -39,6 +39,32 @@ if [[ -n ${SERVER_CPUS:-} ]]; then server_prefix=(taskset -c "$SERVER_CPUS"); fi
 if [[ -n ${CLIENT_CPUS:-} ]]; then client_prefix=(taskset -c "$CLIENT_CPUS"); fi
 odin build tools/probe -o:speed -out:"$scratch/odin"
 endpoint="127.0.0.1:$port"
+if [[ $mode == jetstream ]]; then
+    start_jetstream() {
+        "$server" -a 127.0.0.1 -p "$port" -js -sd "$scratch/store" >"$scratch/server.log" 2>&1 &
+        server_pid=$!
+        wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
+    }
+    "$server" -v
+    start_jetstream
+    timeout 15 "$scratch/odin" jetstream "$endpoint" core
+    (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" ./jetstream)
+    timeout 10 "$scratch/go" "$endpoint"
+    timeout 10 "$scratch/odin" jetstream "$endpoint" go-reply
+    timeout 15 "$scratch/odin" jetstream "$endpoint" reconnect >"$scratch/probe.log" 2>&1 &
+    probe_pid=$!
+    wait_for_log PULL_WAITING "$scratch/probe.log" "$probe_pid"
+    kill "$server_pid"
+    wait "$server_pid"
+    server_pid=
+    start_jetstream
+    result=0
+    wait "$probe_pid" || result=$?
+    probe_pid=
+    cat "$scratch/probe.log"
+    if [[ $result != 0 ]]; then cat "$scratch/server.log" >&2; fi
+    exit "$result"
+fi
 if [[ $mode == permissions ]]; then
     cat >"$scratch/server.conf" <<'EOF'
 authorization: {

@@ -66,7 +66,8 @@ Connection :: struct {
 	read_buffer: [16 * 1024]byte,
 	input, pending, in_flight: [dynamic]byte,
 	subscriptions: map[Subscription_ID]Subscription,
-	next_sid: Subscription_ID,
+	next_sid: Subscription_ID, // Never reset on connect: stale handles must not alias new subscriptions.
+	reply_streams: int,
 }
 
 @(private) Subscription :: struct {
@@ -76,6 +77,7 @@ Connection :: struct {
 	draining: bool,
 	delivered, limit, session_start: u64,
 	queue: ^Receive_Queue,
+	reply_stream: ^Pending_Reply_Stream,
 }
 @(private) MAX_CONTROL :: 1024 // Outgoing NATS default control-line limit.
 @(private) MAX_IN_CONTROL :: 64 * 1024 // INFO can include a list of cluster endpoints.
@@ -128,7 +130,6 @@ connect_targets :: proc(c: ^Connection, targets: []Server_Target, timeout: time.
 	c.auth = auth
 	c.heartbeat = heartbeat
 	c.max_payload = 0
-	c.next_sid = 0
 	if use_pool {
 		c.pool = new(Server_Pool)
 		for target in ordered[:len(targets)] { add_target(c.pool, target) }
@@ -224,7 +225,8 @@ subscribe :: proc(c: ^Connection, subject: string, handler: Message_Handler, use
 
 unsubscribe :: proc(c: ^Connection, sid: Subscription_ID) -> Error {
 	if c.state != .Ready { return .Invalid_State }
-	if sid not_in c.subscriptions { return .Invalid_Argument }
+	sub, ok := c.subscriptions[sid]
+	if !ok || sub.reply_stream != nil { return .Invalid_Argument }
 	buf: [32]byte = ---
 	if err := enqueue(c, fmt.bprintf(buf[:], "UNSUB %d\r\n", sid)); err != .None { return err }
 	remove_subscription(c, sid)
@@ -265,6 +267,13 @@ stop :: proc(c: ^Connection, why: Error) {
 	if was_ready && why != .None { emit_lifecycle(c, .Disconnected, why) }
 	fail_flushes(c, .Disconnected if why == .None else why)
 	fail_requests(c)
+	for c.reply_streams != 0 {
+		for _, sub in c.subscriptions {
+			if sub.reply_stream == nil { continue }
+			finish_reply_stream(sub.reply_stream, .Disconnected)
+			break
+		}
+	}
 	finish_close(c)
 }
 
@@ -408,7 +417,8 @@ enqueue :: proc(c: ^Connection, line: string, payload: []byte = nil, trailer := 
 	if ws_stopping(c) { return .Disconnected }
 	assert(limit <= cap(c.pending))
 	framed := c.ws != nil && c.ws.phase == .Open
-	if len(line) + len(prefix) + len(payload) + len(trailer) + (14 if framed else 0) > limit - len(c.pending) - len(c.in_flight) {
+	if len(line) + len(prefix) + len(payload) + len(trailer) + (WS_MAX_FRAME_HEADER if framed else 0) >
+	   limit - len(c.pending) - len(c.in_flight) - c.reply_streams * REPLY_UNSUB_RESERVE {
 		return .Backpressure
 	}
 	start := len(c.pending)
