@@ -69,6 +69,7 @@ Consumer_Config :: struct {
 Consumer_Info :: struct {
 	stream_name, name: string,
 	num_ack_pending, num_pending, num_redelivered: u64,
+	config: Consumer_Config,
 }
 Pub_Ack :: struct {
 	stream: string,
@@ -252,18 +253,36 @@ stream_get_message :: proc(c: ^nats.Connection, stream: string, handler: Stored_
 }
 
 consumer_create :: proc(c: ^nats.Connection, stream: string, config: Consumer_Config, handler: Consumer_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
+	return consumer_configure(c, stream, config, handler, data, timeout, "create", route)
+}
+
+// Create or replace the supported durable pull-consumer configuration in one
+// broker request. This is not a field patch.
+consumer_create_or_update :: proc(c: ^nats.Connection, stream: string, config: Consumer_Config, handler: Consumer_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
+	return consumer_configure(c, stream, config, handler, data, timeout, "", route)
+}
+
+@(private)
+consumer_configure :: proc(c: ^nats.Connection, stream: string, config: Consumer_Config, handler: Consumer_Handler, data: rawptr, timeout: time.Duration, action: string, route: Route) -> (nats.Request_ID, nats.Error) {
 	if !valid_name(stream) || !valid_name(config.name) || config.ack_wait < 0 || config.max_deliver < -1 ||
 	   (config.filter_subject != "" && !valid_filter(config.filter_subject)) { return 0, .Invalid_Argument }
 	wire: struct {
-		stream_name, action: string,
+		stream_name: string,
+		action: string `json:",omitempty"`,
 		config: struct {
 			name, durable_name, ack_policy: string,
 			filter_subject: string `json:",omitempty"`,
 			ack_wait: i64 `json:",omitempty"`,
 			max_deliver: int `json:",omitempty"`,
 		},
-	} = {stream, "create", {config.name, config.name, "explicit", config.filter_subject, i64(config.ack_wait), config.max_deliver}}
-	subject := api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.CREATE.%s.%s", stream, config.name)
+	} = {stream, action, {config.name, config.name, "explicit", config.filter_subject, i64(config.ack_wait), config.max_deliver}}
+	buf: Routed_Subject_Buffer
+	subject: string
+	if action == "" && config.filter_subject != "" && !strings.contains_any(config.filter_subject, "*>") {
+		subject = api_subject(&buf, route, "CONSUMER.CREATE.%s.%s.%s", stream, config.name, config.filter_subject)
+	} else {
+		subject = api_subject(&buf, route, "CONSUMER.CREATE.%s.%s", stream, config.name)
+	}
 	return control(Consumer_Info, c, subject, wire, handler, data, timeout)
 }
 

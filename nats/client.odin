@@ -79,7 +79,7 @@ Connection :: struct {
 	queue: ^Receive_Queue,
 	reply_stream: ^Pending_Reply_Stream,
 }
-@(private) MAX_CONTROL :: 1024 // Outgoing NATS default control-line limit.
+@(private) MAX_CONTROL :: 1024 // Local token and subscription command limit.
 @(private) MAX_IN_CONTROL :: 64 * 1024 // INFO can include a list of cluster endpoints.
 @(private) MAX_IN_PAYLOAD :: 1024 * 1024
 @(private) MAX_PENDING :: 2 * 1024 * 1024
@@ -171,6 +171,8 @@ publish :: proc(c: ^Connection, subject: string, data: []byte, reply := "", head
 		if err != .None { return err }
 	}
 	size := len(block) + len(data)
+	// Both subject tokens are individually bounded by MAX_CONTROL. Even with
+	// both length fields, the largest command fits the broker's default 4096.
 	buf: [2 * MAX_CONTROL + 64]byte = ---
 	line: string
 	if block != "" {
@@ -180,7 +182,6 @@ publish :: proc(c: ^Connection, subject: string, data: []byte, reply := "", head
 		line = fmt.bprintf(buf[:], "PUB %s %d\r\n", subject, size) if reply == "" else
 			fmt.bprintf(buf[:], "PUB %s %s %d\r\n", subject, reply, size)
 	}
-	if len(line) > MAX_CONTROL { return .Invalid_Argument }
 	if recovering {
 		pending := &c.pool.pending
 		if len(line) + size + 2 > cap(pending^) - len(pending^) { return .Backpressure }
@@ -428,8 +429,14 @@ enqueue :: proc(c: ^Connection, line: string, payload: []byte = nil, trailer := 
 	append(&c.pending, trailer)
 	c.wipe_pending |= sensitive
 	if framed { frame_pending(c, start) }
+	was_ready := c.state == .Ready
 	start_send(c)
-	return c.error if c.state == .Closing else .None
+	// TLS writes can tear down the connection inline. A callback may cancel
+	// reconnect and clear c.error, but the queued command still failed.
+	if c.state == .Closing || c.state == .Closed || c.state == .Reconnecting || (was_ready && c.state != .Ready) {
+		return c.error if c.error != .None else .Disconnected
+	}
+	return .None
 }
 
 @(private)

@@ -168,6 +168,7 @@ integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
 		return
 	}
 	assert(mode == "core")
+	integration_jetstream_publish_group(&c)
 	r: JS_Result
 	_, err := js.stream_info(&c, JS_Stream, js_stream_result, &r)
 	assert(err == .None)
@@ -176,6 +177,7 @@ integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
 	_, err = js.stream_create(&c, {name = JS_Stream, subjects = {JS_Subject}}, js_stream_result, &r)
 	assert(err == .None)
 	js_wait(&r)
+	integration_jetstream_consumer_upsert(&c)
 	r = {}
 	_, err = js.consumer_create(&c, JS_Stream, {name = JS_Consumer, filter_subject = "jet.*"}, js_consumer_result, &r)
 	assert(err == .None)
@@ -235,4 +237,110 @@ integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
 	assert(js.cancel_fetch(&c, redelivery.id) == .Invalid_Argument)
 	js_send(&c, "from odin", 6)
 	fmt.println("PASS: full, partial, empty and concurrent pulls; deadline, cancellation, redelivery, headers and PubAck dedup")
+}
+
+integration_jetstream_publish_group :: proc(c: ^nats.Connection) {
+	Stream :: "PUBLISH_GROUP"
+	Subject :: "publish.group"
+	Missing :: "publish.group.unhandled"
+	r: JS_Result
+	_, err := js.stream_create(c, {name = Stream, subjects = {Subject}, storage = .Memory}, proc(_: ^nats.Connection, _: js.Stream_Info, e: js.Error, data: rawptr) {
+		js_result(data, e)
+	}, &r)
+	assert(err == .None)
+	js_wait(&r)
+	State :: struct {
+		group: js.Publish_Group,
+		cancel: nats.Request_ID,
+		acked, cancelled, failed, done: bool,
+	}
+	s: State
+	s.group, err = js.publish_group_open(c, 2)
+	assert(err == .None)
+	unexpected := proc(_: ^nats.Connection, _: js.Pub_Ack, _: js.Error, _: rawptr) { panic("rejected publish called back") }
+	_, err = js.publish_group_send(&s.group, Subject, nil, unexpected, timeout = 0)
+	assert(err == .Invalid_Argument && js.publish_group_pending(&s.group) == 0)
+	// Hold a real Core reply open so the cancellation target cannot race an ACK.
+	sid, sub_err := nats.subscribe(c, Missing, proc(_: ^nats.Connection, _: nats.Message, _: rawptr) {})
+	assert(sub_err == .None)
+	_, err = js.publish_group_send(&s.group, Missing, nil, proc(_: ^nats.Connection, _: js.Pub_Ack, e: js.Error, data: rawptr) {
+		s := (^State)(data)
+		assert(e == js.Error(nats.Error.Timeout) && !s.failed)
+		s.failed = true
+	}, &s, timeout = 100 * time.Millisecond)
+	assert(err == .None && nbio.run_until(&s.failed) == nil && s.failed)
+	assert(js.publish_group_pending(&s.group) == 0)
+	_, err = js.publish_group_send(&s.group, Subject, {42}, proc(c: ^nats.Connection, ack: js.Pub_Ack, e: js.Error, data: rawptr) {
+		s := (^State)(data)
+		assert(e == nil && ack.stream == Stream && ack.sequence == 1 && !s.acked)
+		assert(js.publish_group_pending(&s.group) == 1)
+		assert(nats.cancel_request(c, s.cancel) == .None && s.cancelled)
+		assert(!s.done, "completion must also wait for the outer callback")
+		s.acked = true
+	}, &s, expected_stream = Stream)
+	assert(err == .None)
+	s.cancel, err = js.publish_group_send(&s.group, Missing, nil, proc(_: ^nats.Connection, _: js.Pub_Ack, e: js.Error, data: rawptr) {
+		s := (^State)(data)
+		assert(e == js.Error(nats.Error.Cancelled) && !s.cancelled && js.publish_group_pending(&s.group) == 0)
+		assert(js.publish_group_finish(&s.group, proc(_: ^nats.Connection, data: rawptr) {
+			s := (^State)(data)
+			assert(s.acked && s.cancelled && s.failed && !s.done && js.publish_group_pending(&s.group) == 0)
+			s.done = true
+		}, s) == .None)
+		assert(!s.done)
+		s.cancelled = true
+	}, &s)
+	assert(err == .None && js.publish_group_pending(&s.group) == 2)
+	id, full := js.publish_group_send(&s.group, Subject, {99}, unexpected)
+	assert(id == 0 && full == .Backpressure)
+	assert(nbio.run_until(&s.done) == nil && s.done)
+	_, err = js.publish_group_send(&s.group, Subject, nil, unexpected)
+	assert(err == .Invalid_State)
+	assert(js.publish_group_finish(&s.group, proc(_: ^nats.Connection, _: rawptr) { panic("group completed twice") }) == .Invalid_State)
+	assert(nats.unsubscribe(c, sid) == .None)
+	r = {}
+	_, err = js.stream_info(c, Stream, proc(_: ^nats.Connection, v: js.Stream_Info, e: js.Error, data: rawptr) {
+		assert(e == nil && v.state.messages == 1 && v.state.last_seq == 1)
+		js_result(data, e)
+	}, &r)
+	assert(err == .None)
+	js_wait(&r)
+	r = {}
+	_, err = js.stream_delete(c, Stream, js_delete_result, &r)
+	assert(err == .None)
+	js_wait(&r)
+	fmt.println("PASS: grouped PubAck, backpressure without sending, timeout and completion after nested cancellation")
+}
+
+integration_jetstream_consumer_upsert :: proc(c: ^nats.Connection) {
+	Other_Consumer :: "UPSERT_PROBE"
+	r: JS_Result
+	Upsert_Subject :: "$JS.API.CONSUMER.CREATE." + JS_Stream + "." + Other_Consumer + "." + JS_Subject
+	observed := 0
+	sid, sub_err := nats.subscribe(c, Upsert_Subject, proc(_: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		assert(msg.subject == Upsert_Subject && msg.reply != "")
+		(^int)(data)^ += 1
+	}, &observed)
+	assert(sub_err == .None)
+	for wait in ([2]time.Duration{2 * time.Second, 7 * time.Second}) {
+		r = {}
+		before := nats.stats(c).out_messages
+		_, err := js.consumer_create_or_update(c, JS_Stream, {name = Other_Consumer, filter_subject = JS_Subject, ack_wait = wait}, proc(_: ^nats.Connection, info: js.Consumer_Info, err: js.Error, data: rawptr) {
+			if err == nil {
+				assert(info.stream_name == JS_Stream && info.name == Other_Consumer && info.config.filter_subject == JS_Subject)
+				(^JS_Result)(data).count = u64(info.config.ack_wait / time.Second)
+			}
+			js_result(data, err)
+		}, &r)
+		assert(err == .None)
+		js_wait(&r)
+		assert(r.count == u64(wait / time.Second) && nats.stats(c).out_messages == before + 1)
+	}
+	flush(c)
+	assert(observed == 2 && nats.unsubscribe(c, sid) == .None)
+	r = {}
+	_, err := js.consumer_delete(c, JS_Stream, Other_Consumer, js_delete_result, &r)
+	assert(err == .None)
+	js_wait(&r)
+	fmt.println("PASS: filtered consumer create and update each use one request")
 }

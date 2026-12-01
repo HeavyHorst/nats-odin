@@ -10,8 +10,8 @@ Route :: distinct Route_State
 @(private) ROUTE_MAX_PREFIX :: 128
 @(private) Route_State :: struct { bytes: [ROUTE_MAX_PREFIX]byte, length: int, domain: bool }
 @(private) DEFAULT_API_PREFIX :: "$JS.API"
-// The longest subject is the routed KV publish; API suffixes are shorter.
-@(private) Routed_Subject_Buffer :: [ROUTE_MAX_PREFIX + 1 + KV_MAX_BUCKET + KV_MAX_KEY + 5]byte
+// Allow a filtered consumer endpoint with two names and a full filter.
+@(private) Routed_Subject_Buffer :: [ROUTE_MAX_PREFIX + len(".CONSUMER.CREATE...") + 2 * 128 + 512]byte
 
 route_prefix :: proc(prefix: string) -> (Route, nats.Error) {
 	text := strings.trim_suffix(prefix, ".")

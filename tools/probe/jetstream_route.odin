@@ -86,6 +86,7 @@ integration_jetstream_route :: proc(endpoint: net.Endpoint, owner_addr, mode: st
 	route_bucket_listing(&c, remote)
 	if !domain {
 		route_long_kv(&c, &owner)
+		route_long_consumer_upsert(endpoint, &owner)
 		read_only, read_err := js.route_prefix("fromRead")
 		assert(read_err == .None)
 		r = {}
@@ -209,6 +210,50 @@ route_long_kv :: proc(c, owner: ^nats.Connection) {
 	assert(js.bucket_open(owner, name, kv_opened, &r) == .None)
 	kv_wait(&r)
 	assert(kv_check(owner, r.bucket, key, {75}) == 1)
+}
+
+route_long_consumer_upsert :: proc(endpoint: net.Endpoint, owner: ^nats.Connection) {
+	prefix, inbox, stream, consumer: [128]byte
+	filter: [512]byte
+	for &b in prefix { b = '0' } // Matches the service import in verify-route.sh.
+	for &b in inbox { b = 'i' }
+	for &b in stream { b = 'S' }
+	for &b in consumer { b = 'C' }
+	for &b in filter { b = 'f' }
+	name, reader, subject := string(stream[:]), string(consumer[:]), string(filter[:])
+	route, route_err := js.route_prefix(string(prefix[:]))
+	assert(route_err == .None)
+	r: JS_Result
+	_, err := js.stream_create(owner, {name = name, subjects = {subject}, storage = .Memory}, proc(_: ^nats.Connection, _: js.Stream_Info, e: js.Error, data: rawptr) {
+		js_result(data, e)
+	}, &r)
+	assert(err == .None)
+	js_wait(&r)
+
+	c: nats.Connection
+	assert(nats.connect(&c, endpoint, auth = nats.User_Password{"i", "test-i"}, client = {inbox_prefix = string(inbox[:])}) == .None)
+	wait_for_ready(&c)
+	defer close(&c)
+
+	Check :: struct { result: JS_Result, stream, reader, filter: string }
+	check := Check{stream = name, reader = reader, filter = subject}
+	endpoint_subject := fmt.tprintf("%s.CONSUMER.CREATE.%s.%s.%s", string(prefix[:]), name, reader, subject)
+	seen := false
+	_, sub_err := nats.subscribe(&c, endpoint_subject, proc(_: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		assert(len(msg.subject) + len(msg.reply) > 1024 && !(^bool)(data)^)
+		(^bool)(data)^ = true
+	}, &seen)
+	assert(sub_err == .None)
+	_, err = js.consumer_create_or_update(&c, name, {name = reader, filter_subject = subject}, proc(_: ^nats.Connection, info: js.Consumer_Info, e: js.Error, data: rawptr) {
+		r := (^Check)(data)
+		if e == nil { assert(info.stream_name == r.stream && info.name == r.reader && info.config.filter_subject == r.filter) }
+		js_result(&r.result, e)
+	}, &check, route = route)
+	assert(err == .None, fmt.tprintf("long upsert start: %v", err))
+	js_wait(&check.result)
+	flush(&c)
+	assert(seen, "upsert must retain its complete filter suffix")
+	fmt.println("PASS: long filtered upsert over an API import with a long reply inbox")
 }
 
 route_pull :: proc(c, owner: ^nats.Connection, route: js.Route, imported, ack_v2: bool) {

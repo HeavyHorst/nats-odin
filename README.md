@@ -197,6 +197,24 @@ The package supports stream and durable pull consumer creation, info and
 deletion; confirmed publish with optional message ID and expected stream; and
 explicit ACK, NAK, and confirmed ACK. It uses the default `$JS.API` prefix.
 
+`consumer_create_or_update` applies the same replacement configuration to a
+durable pull consumer whether or not it exists. With a literal filter such as
+`orders.eu`, it uses `CONSUMER.CREATE.<stream>.<consumer>.orders.eu` under the
+selected API prefix, so publish permissions can be scoped to that filter.
+Wildcard or absent filters still use the endpoint without the filter suffix.
+Long API subjects and reply inboxes can produce a `PUB` line over 1,024 bytes.
+This fits the broker default of 4,096 bytes. If you lower `max_control_line`,
+allow enough room for the whole line or the broker can reject it and close
+the connection.
+
+Use `publish` for one asynchronous, confirmed publish. To limit how many ACKs
+are outstanding, open a group with `publish_group_open`, then use
+`publish_group_send`. A full group returns `.Backpressure` without sending;
+`publish_group_pending` reports the number still awaiting a result. Call
+`publish_group_finish` after the last submission to seal the group and get one
+completion callback after all per-message callbacks, including failures. Keep
+the group at a stable address on the connection's event loop until completion.
+
 ### Domains and API prefixes
 
 Use `js.route_domain("HUB")` for `$JS.HUB.API`, or

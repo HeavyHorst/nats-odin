@@ -6,6 +6,54 @@ import "core:fmt"
 import "core:testing"
 import "core:time"
 
+when ODIN_TEST {
+	// The caller holds the TLS pump while it starts the requests to be failed.
+	// The next send after releasing it fails synchronously in SSL_write.
+	test_setup_tls_write_failure :: proc(c: ^Connection, receiving := false) {
+		ctx := SSL_CTX_new(TLS_client_method())
+		assert(ctx != nil)
+		defer SSL_CTX_free(ctx)
+		session := SSL_new(ctx) // No SSL connect state is set.
+		assert(session != nil)
+		internal, network: rawptr
+		assert(BIO_new_bio_pair(&internal, 4096, &network, 4096) == 1)
+		SSL_set_bio(session, internal, internal)
+		c^ = Connection{state = .Ready, receiving = receiving, max_payload = 1024,
+			pool = new_clone(Server_Pool{count = 1, ready_once = true, options = {max_attempts = 1}}),
+			tls = new_clone(TLS_Transport{session = session, network = network, established = true, pumping = true}),
+			pending = make([dynamic]byte, 0, MAX_PENDING)}
+	}
+}
+
+@(test)
+test_tls_send_failure_does_not_register_request :: proc(t: ^testing.T) {
+	assert(nbio.acquire_thread_event_loop() == nil)
+	defer nbio.release_thread_event_loop()
+	for receiving in ([2]bool{true, false}) {
+		c: Connection
+		when ODIN_TEST { test_setup_tls_write_failure(&c, receiving) }
+		calls := 0
+		_, first := request(&c, "held", nil, proc(c: ^Connection, _: Message, err: Error, data: rawptr) {
+			assert(err == .Disconnected && c.pool.retry && c.error == .TLS)
+			close(c) // Cancels retry and clears the terminal error inline.
+			(^int)(data)^ += 1
+		}, &calls)
+		assert(first == .None)
+		c.tls.pumping = false
+		id, err := request(&c, "held", nil, proc(_: ^Connection, _: Message, _: Error, _: rawptr) {
+			panic("failed request start dispatched a result")
+		})
+		testing.expect(t, id == 0 && err == .Disconnected)
+		testing.expect(t, calls == 1 && len(c.requests) == 0)
+		testing.expect(t, c.state == (.Closing if receiving else .Closed))
+		c.receiving = false
+		finish_close(&c)
+		testing.expect(t, c.state == .Closed && c.error == .None)
+		assert(nbio.run() == nil) // Drain the cancelled timer's completion.
+		testing.expect(t, calls == 1)
+	}
+}
+
 @(test)
 test_timer_after_tick_pause :: proc(t: ^testing.T) {
 	if !testing.expect(t, nbio.acquire_thread_event_loop() == nil) { return }
