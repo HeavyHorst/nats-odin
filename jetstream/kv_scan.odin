@@ -44,6 +44,8 @@ kv_watch :: proc(c: ^nats.Connection, bucket: Bucket, on_entry: KV_Scan_Handler,
 		on_snapshot = on_snapshot, on_done = on_done, data = data}, timeout)
 }
 
+// Calls on_key at most once per key per listing. This is not a snapshot:
+// concurrent writes or expiration can change which keys appear.
 kv_list_keys :: proc(c: ^nats.Connection, bucket: Bucket, on_key: KV_Key_Handler,
 	on_done: KV_Scan_Done, data: rawptr = nil, filters: []string = nil, timeout := DEFAULT_TIMEOUT) -> (KV_Scan_ID, nats.Error) {
 	if on_key == nil { return 0, .Invalid_Argument }
@@ -97,6 +99,7 @@ kv_stop :: proc(c: ^nats.Connection, id: KV_Scan_ID) -> nats.Error {
 	on_done: KV_Scan_Done,
 	data: rawptr,
 	stream, prefix: string,
+	listed_keys: map[string]struct{},
 	config: KV_Scan_Config,
 	deadline: time.Tick,
 	timeout: time.Duration,
@@ -260,8 +263,13 @@ on_kv_scan_entry :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
 	if p.failure != nil { _ = cancel_fetch(c, p.pull); return }
 	p.sequence, p.revision = meta.sequence, meta.revision
 	if !p.options.ignore_deletes || op == .Put {
-		if p.mode == .Keys { p.on_key(c, key, p.data) }
-		else { p.on_entry(c, {key, msg.data, meta.revision, i64(meta.timestamp), op}, p.data) }
+		if p.mode == .Keys {
+			if key not_in p.listed_keys {
+				if p.listed_keys == nil { p.listed_keys = make(map[string]struct{}, p.allocator) }
+				p.listed_keys[strings.clone(key, p.allocator)] = {}
+				p.on_key(c, key, p.data)
+			}
+		} else { p.on_entry(c, {key, msg.data, meta.revision, i64(meta.timestamp), op}, p.data) }
 	}
 	if p.stopped || p.caught_up || c.state != .Ready { return }
 	if p.sequence >= p.initial || meta.pending == 0 {
@@ -355,6 +363,8 @@ finish_kv_scan :: proc(p: ^KV_Scan, err: Error) {
 
 @(private)
 free_kv_scan :: proc(p: ^KV_Scan) {
+	for key in p.listed_keys { delete(key, p.allocator) }
+	delete(p.listed_keys)
 	delete(p.config.name, p.allocator)
 	delete(p.config.filter_subject, p.allocator)
 	for filter in p.config.filter_subjects { delete(filter, p.allocator) }

@@ -40,13 +40,22 @@ kv_topology_paths :: proc(c: ^nats.Connection) {
 	assert(slice.equal(scan.revisions[:], []u64{3, 4, 5}) && slice.equal(scan.ops[:], []js.KV_Operation{.Put, .Delete, .Put}))
 
 	r = {}
+	assert(js.bucket_create(c, {name = "TOPO_SECOND", storage = .Memory}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	second := r.bucket
+	kv_scan_put(c, second, "selected.excluded", 7)
+	kv_scan_put(c, second, "extra.initial", 8)
+	r = {}
 	assert(js.bucket_create(c, {name = "TOPO_SOURCE", storage = .Memory, history = 4,
-		sources = {js.KV_Origin{bucket = "TOPO_ORIGIN", start_revision = 2, filter = "selected.*"}}}, kv_opened, &r) == .None)
+		sources = {js.KV_Origin{bucket = "TOPO_ORIGIN", start_revision = 2, filter = "selected.*"},
+			js.KV_Origin{bucket = "TOPO_SECOND", filter = "extra.>"}}}, kv_opened, &r) == .None)
 	kv_wait(&r)
 	dest := r.bucket
 	kv_wait_visible(c, dest, "selected.new", {4})
+	kv_wait_visible(c, dest, "extra.initial", {8})
 	kv_check(c, dest, "selected.old", err = js.KV_Error.Key_Not_Found)
 	kv_check(c, dest, "unselected", err = js.KV_Error.Key_Not_Found)
+	kv_check(c, dest, "selected.excluded", err = js.KV_Error.Key_Not_Found)
 	kv_scan_put(c, dest, "local", 5)
 	kv_check(c, dest, "local", {5})
 	kv_check(c, origin, "local", err = js.KV_Error.Key_Not_Found)
@@ -54,8 +63,10 @@ kv_topology_paths :: proc(c: ^nats.Connection) {
 	assert(js.bucket_update(c, {name = "TOPO_SOURCE", storage = .Memory, history = 4}, kv_opened, &r) == .None)
 	kv_wait(&r)
 	kv_scan_put(c, origin, "selected.later", 6)
+	kv_scan_put(c, second, "extra.later.deep", 9)
 	kv_wait_visible(c, r.bucket, "selected.later", {6})
-	fmt.println("PASS: local KV mirror reads, history and origin CAS; filtered source rewrites keys and survives update")
+	kv_wait_visible(c, r.bucket, "extra.later.deep", {9})
+	fmt.println("PASS: local KV mirror reads, history and origin CAS; two filtered sources survive update")
 	kv_topology_rejections(c)
 
 	listed: KV_Bulk_Result

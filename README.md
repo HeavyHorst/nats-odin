@@ -290,14 +290,15 @@ ready signal. `ignore_deletes` and `headers_only` can reduce what is delivered.
 Watch and `kv_list_keys` accept bucket-relative wildcard filters; omit filters
 for all keys. Duplicate and overlapping filters are rejected.
 
-`kv_list_keys` streams names without reading values and excludes deleted keys.
+`kv_list_keys` streams names without reading values. It excludes delete markers
+and emits each key at most once per listing.
 `kv_history` streams retained revisions for one literal key, including delete and
 purge markers; a confirmed empty history is `.Key_Not_Found`. Both use a single
 deadline for setup and delivery across all batches. It does not interrupt a
 callback already running: the final callback may return after the deadline and
 the scan can still succeed. Catch-up is not a transactional snapshot:
 concurrent writes or expiration can change which entries appear before the
-boundary, and a listing may repeat a key if it changes during the scan.
+boundary.
 
 Entry data is borrowed during the callback; timestamps are Unix nanoseconds.
 Call `kv_stop` on the same connection and event-loop thread to finish with

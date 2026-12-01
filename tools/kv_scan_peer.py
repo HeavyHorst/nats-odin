@@ -49,18 +49,25 @@ def serve(conn, scenario):
             elif subject.startswith("$JS.API.CONSUMER.CREATE.KV_SCRIPT."):
                 config = json.loads(payload)["config"]
                 assert config.get("inactive_threshold", 0) == 0 and config.get("max_batch", 0) == 0, config
-                config.update(inactive_threshold=5_000_000_000, max_batch=16)
+                config.update(inactive_threshold=5_000_000_000, max_batch=2 if scenario == "keys-repeat" else 16)
                 response = {"stream_name": "KV_SCRIPT", "name": config["name"], "config": config,
-                            "num_pending": 1, "delivered": {"consumer_seq": 0}}
+                            "num_pending": 4 if scenario == "keys-repeat" else 1, "delivered": {"consumer_seq": 0}}
             elif subject.startswith("$JS.API.CONSUMER.MSG.NEXT.KV_SCRIPT."):
                 pulls += 1
                 request = json.loads(payload)
-                assert request["batch"] == 16
+                assert request["batch"] == (2 if scenario == "keys-repeat" else 16)
                 consumer = subject.rsplit(".", 1)[1]
 
-                def delivery(seq, pending):
+                def delivery(seq, pending, key="key"):
                     metadata = f"$JS.ACK.KV_SCRIPT.{consumer}.1.{seq}.{seq}.1767225600000000000.{pending}"
-                    return frame("$KV.SCRIPT.key", sid, bytes([seq]), metadata)
+                    return frame(f"$KV.SCRIPT.{key}", sid, bytes([seq]), metadata)
+
+                if scenario == "keys-repeat":
+                    assert request.get("no_wait") is True and pulls in (1, 2)
+                    # A write to key becomes visible on the next pull while the scan is catching up.
+                    conn.sendall(delivery(1, 3) + delivery(2, 2, "other") if pulls == 1 else
+                                 delivery(3, 1) + delivery(4, 0, "last"))
+                    continue
 
                 if pulls == 1:
                     assert request.get("no_wait") is True
@@ -80,13 +87,13 @@ def serve(conn, scenario):
             else:
                 raise AssertionError(subject)
             conn.sendall(frame(inbox, sid, json.dumps(response).encode()))
-    assert deleted and pulls == (2 if scenario in ("watch", "legacy") else 1), (scenario, pulls, deleted)
+    assert deleted and pulls == (2 if scenario in ("watch", "legacy", "keys-repeat") else 1), (scenario, pulls, deleted)
 
 
 with socket.create_server(("127.0.0.1", int(sys.argv[1]))) as server:
     server.settimeout(5)
     print("LISTENING", flush=True)
-    for scenario in ("watch", "legacy", "bad-count", "keys", "history", "timeout"):
+    for scenario in ("watch", "legacy", "bad-count", "keys", "history", "timeout", "keys-repeat"):
         conn, _ = server.accept()
         with conn:
             conn.settimeout(5)

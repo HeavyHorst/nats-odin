@@ -614,7 +614,7 @@ kv_scan_paths :: proc(c, writer: ^nats.Connection, go_bucket: js.Bucket, endpoin
 }
 
 kv_scripted_scans :: proc(endpoint: net.Endpoint) {
-	for mode in ([6]string{"watch", "legacy", "bad-count", "keys", "history", "timeout"}) {
+	for mode in ([7]string{"watch", "legacy", "bad-count", "keys", "history", "timeout", "keys-repeat"}) {
 		c: nats.Connection
 		connect(&c, endpoint)
 		bucket: KV_Result
@@ -643,11 +643,12 @@ kv_scripted_scans :: proc(endpoint: net.Endpoint) {
 				kv_scan_wait(&r, nats.Error.Timeout)
 				assert(r.snapshot && r.snapshot_count == 1 && slice.equal(r.values[:], []int{1}))
 			}
-		case "keys":
+		case "keys", "keys-repeat":
 			_, err = js.kv_list_keys(&c, bucket.bucket, kv_scan_key, kv_scan_done, &r)
 			assert(err == .None)
 			kv_scan_wait(&r)
-			assert(slice.equal(r.keys[:], []string{"key"}))
+			want := []string{"key", "other", "last"} if mode == "keys-repeat" else []string{"key"}
+			assert(slice.equal(r.keys[:], want), fmt.tprintf("%s: got %v, wanted %v", mode, r.keys, want))
 		case "history":
 			_, err = js.kv_history(&c, bucket.bucket, "key", kv_scan_entry, kv_scan_done, &r)
 			assert(err == .None)
@@ -658,7 +659,7 @@ kv_scripted_scans :: proc(endpoint: net.Endpoint) {
 		close(&c)
 		kv_scan_reset(&r)
 	}
-	fmt.println("PASS: KV same-pull live tail, finite scan boundary and no renewal after local timeout")
+	fmt.println("PASS: KV pull boundaries, key uniqueness across batches and no renewal after local timeout")
 }
 
 kv_race :: proc(left, right: ^KV_Result, failure: js.KV_Error, alternate: Maybe(js.KV_Error) = nil) -> (byte, u64) {
