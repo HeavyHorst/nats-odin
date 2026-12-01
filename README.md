@@ -251,8 +251,33 @@ outcome of a publish is unknown, retry with the same message ID within the
 stream's deduplication window. `ack` and `nak` only queue writes; use
 `ack_confirmed` to wait for the broker's reply. Delivery is at-least-once.
 
-The MVP does not include push consumers, async publish,
-byte-limited pulls or consumer updates.
+The MVP does not include byte-limited pulls.
+
+For durable push delivery, call `push_start` with a dedicated Core delivery
+subject and the same `Consumer_Config` you use to create the consumer. Start
+the binding before creating a new consumer. Keep the `Push_Binding` at a
+stable address until `push_stop` succeeds or the connection closes. Stopping
+the binding does not delete the consumer. Use the JetStream ACK helpers for
+data messages; the binding handles control frames separately.
+
+Set `idle_heartbeat` to at least 100 ms to monitor the binding. While
+connected, two intervals with neither data nor a heartbeat or flow-control
+frame report `.Timeout` once per outage without stopping the subscription.
+Activity or reconnect resets the watchdog. With `flow_control` enabled, the
+binding sends empty replies to broker flow-control requests, including the
+reply subject repeated in a stalled heartbeat. If you restrict publish
+permissions, allow the broker's `$JS.FC.>` reply subjects.
+
+Set `deliver_group` to share a push consumer among competing workers. Each
+worker binds with the same delivery subject and group. As with Go's JetStream
+queue subscriptions, leave `idle_heartbeat` and `flow_control` unset for groups.
+`push_start` does not check the binding against the broker. For an existing
+durable, pass the `Consumer_Info.config` returned by `consumer_info`. A worker
+with the wrong group can receive an extra copy once the correct group is active.
+Preserve `deliver_group` on update and upsert, and create a new durable to switch
+groups. NATS Server 2.15.3 can accept a group change but keep waiting for
+subscribers in the old group.
+
 
 ### Key/Value
 

@@ -5,6 +5,7 @@ import "../../nats"
 import "core:fmt"
 import "core:nbio"
 import "core:net"
+import "core:strings"
 import "core:time"
 
 JS_Stream :: "ODIN"
@@ -168,6 +169,8 @@ integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
 		return
 	}
 	assert(mode == "core")
+	integration_jetstream_push(&c)
+	integration_jetstream_push_reconnect(endpoint)
 	integration_jetstream_publish_group(&c)
 	r: JS_Result
 	_, err := js.stream_info(&c, JS_Stream, js_stream_result, &r)
@@ -237,6 +240,191 @@ integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
 	assert(js.cancel_fetch(&c, redelivery.id) == .Invalid_Argument)
 	js_send(&c, "from odin", 6)
 	fmt.println("PASS: full, partial, empty and concurrent pulls; deadline, cancellation, redelivery, headers and PubAck dedup")
+}
+
+integration_jetstream_push :: proc(c: ^nats.Connection) {
+	Stream :: "PUSH_PROBE"
+	Reader :: "PUSH_READER"
+	Subject :: "probe.push.source"
+	Deliver :: "probe.push.delivery"
+	r: JS_Result
+	_, err := js.stream_create(c, {name = Stream, subjects = {Subject}, storage = .Memory}, proc(_: ^nats.Connection, _: js.Stream_Info, e: js.Error, data: rawptr) { js_result(data, e) }, &r)
+	assert(err == .None)
+	js_wait(&r)
+	State :: struct { acked, timeouts: int }
+	s: State
+	binding: js.Push_Binding
+	config := js.Consumer_Config{name = Reader, deliver_subject = Deliver, flow_control = true, idle_heartbeat = 100 * time.Millisecond}
+	assert(js.push_start(&binding, c, config, proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		assert(len(msg.data) == 600 * 1024 && msg.data[0] == 42 && msg.data[len(msg.data)-1] == 99)
+		_, ack_err := js.ack_confirmed(c, msg.reply, proc(_: ^nats.Connection, err: js.Error, data: rawptr) {
+			assert(err == nil)
+			(^State)(data).acked += 1
+		}, data)
+		assert(ack_err == .None)
+	}, proc(_: ^nats.Connection, err: nats.Error, data: rawptr) {
+		assert(err == .Timeout)
+		(^State)(data).timeouts += 1
+	}, &s) == .None)
+	flow_replied := false
+	sid, sub_err := nats.subscribe(c, "$JS.FC.>", proc(_: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		assert(len(msg.data) == 0 && msg.headers == "" && msg.reply == "")
+		(^bool)(data)^ = true
+	}, &flow_replied)
+	assert(sub_err == .None)
+	info := proc(_: ^nats.Connection, value: js.Consumer_Info, e: js.Error, data: rawptr) {
+		assert(e == nil && value.name == Reader && value.config.deliver_subject == Deliver)
+		assert(value.config.flow_control && value.config.idle_heartbeat == 100 * time.Millisecond)
+		js_result(data, e)
+	}
+	r = {}
+	_, err = js.consumer_create(c, Stream, {name = Reader, deliver_subject = "probe.*"}, info, &r)
+	assert(err == .Invalid_Argument && !r.done)
+	_, err = js.consumer_create(c, Stream, {name = Reader, idle_heartbeat = config.idle_heartbeat}, info, &r)
+	assert(err == .Invalid_Argument && !r.done)
+	_, err = js.consumer_create(c, Stream, config, info, &r)
+	assert(err == .None)
+	js_wait(&r)
+	// Cross the broker's initial flow-control window.
+	payload := make([]byte, 600 * 1024)
+	defer delete(payload)
+	payload[0], payload[len(payload)-1] = 42, 99
+	for i in 1..=4 {
+		payload[1] = byte(i - 1)
+		r = {}
+		_, err = js.publish(c, Subject, payload, proc(_: ^nats.Connection, ack: js.Pub_Ack, e: js.Error, data: rawptr) {
+			assert(e == nil && ack.stream == Stream)
+			(^JS_Result)(data).sequence = ack.sequence
+			js_result(data, e)
+		}, &r)
+		assert(err == .None)
+		js_wait(&r)
+		assert(r.sequence == u64(i))
+	}
+	started := time.tick_now()
+	for time.tick_since(started) < 450 * time.Millisecond { assert(nbio.tick(time.Millisecond) == nil) }
+	assert(s.acked == 4 && flow_replied && s.timeouts == 0)
+	assert(nats.unsubscribe(c, sid) == .None)
+
+	queue := js.Consumer_Config{name = "QUEUE_READER", deliver_subject = "probe.push.queue", deliver_group = "workers"}
+	queued: [5]int
+	worker: [2]js.Push_Binding
+	receive := proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		id := int(msg.data[1])
+		assert(id >= 0 && id < 5)
+		(^[5]int)(data)[id] += 1
+		assert(js.ack(c, msg.reply) == .None)
+	}
+	invalid := queue
+	invalid.idle_heartbeat = config.idle_heartbeat
+	assert(js.push_start(&worker[0], c, invalid, receive, nil, &queued) == .Invalid_Argument)
+	for &member in worker { assert(js.push_start(&member, c, queue, receive, nil, &queued) == .None) }
+	queue_info := proc(_: ^nats.Connection, value: js.Consumer_Info, e: js.Error, data: rawptr) {
+		assert(e == nil && value.config.deliver_group == "workers")
+		js_result(data, e)
+	}
+	r = {}
+	_, err = js.consumer_create(c, Stream, invalid, queue_info, &r)
+	assert(err == .Invalid_Argument && !r.done)
+	_, err = js.consumer_create(c, Stream, queue, queue_info, &r)
+	assert(err == .None)
+	js_wait(&r)
+	Updated_Ack_Wait :: 7 * time.Second
+	queue.ack_wait = Updated_Ack_Wait
+	r = {}
+	_, err = js.consumer_update(c, Stream, queue, queue_info, &r)
+	assert(err == .None)
+	js_wait(&r)
+	r = {}
+	_, err = js.consumer_info(c, Stream, queue.name, proc(_: ^nats.Connection, value: js.Consumer_Info, e: js.Error, data: rawptr) {
+		assert(e == nil && value.config.ack_wait == Updated_Ack_Wait && value.config.deliver_group == "workers")
+		js_result(data, e)
+	}, &r)
+	assert(err == .None)
+	js_wait(&r)
+	payload[1] = 4
+	r = {}
+	_, err = js.publish(c, Subject, payload, proc(_: ^nats.Connection, ack: js.Pub_Ack, e: js.Error, data: rawptr) {
+		assert(e == nil && ack.stream == Stream && ack.sequence == 5)
+		js_result(data, e)
+	}, &r)
+	assert(err == .None)
+	js_wait(&r)
+	started = time.tick_now()
+	for time.tick_since(started) < 250 * time.Millisecond { assert(nbio.tick(time.Millisecond) == nil) }
+	assert(queued == ([5]int{1, 1, 1, 1, 1}), "each message must reach one group member, including after update")
+	for &member in worker { assert(js.push_stop(&member) == .None) }
+
+	r = {}
+	_, err = js.stream_delete(c, Stream, js_delete_result, &r)
+	assert(err == .None)
+	js_wait(&r)
+	started = time.tick_now()
+	for time.tick_since(started) < 450 * time.Millisecond { assert(nbio.tick(time.Millisecond) == nil) }
+	assert(s.timeouts == 1)
+	assert(js.push_stop(&binding) == .None)
+	fmt.println("PASS: push delivery, queue competition, confirmed ACK, flow-control reply and idle heartbeat timeout")
+}
+
+integration_jetstream_push_reconnect :: proc(endpoint: net.Endpoint) {
+	Budget :: 400 * time.Millisecond
+	State :: struct { binding: js.Push_Binding, fired: int, reconnected: bool, ready_at: time.Tick }
+	s: State
+	c: nats.Connection
+	nats.set_lifecycle_handler(&c, proc(_: ^nats.Connection, event: nats.Lifecycle_Event, _: nats.Error, data: rawptr) {
+		if event != .Reconnected { return }
+		s := (^State)(data)
+		assert(!s.reconnected)
+		s.reconnected = true
+		s.ready_at = time.tick_now()
+		// Hold the event loop until the new session's budget has elapsed, so the
+		// first watchdog check to see Ready cannot depend on timer phase.
+		time.sleep(Budget + 25 * time.Millisecond)
+	}, &s)
+	assert(nats.connect(&c, endpoint, reconnect = nats.Reconnect_Options{max_attempts = 2,
+		delay = proc(_: int, _: rawptr) -> time.Duration { return 20 * time.Millisecond }}) == .None)
+	wait_for_ready(&c)
+	defer close(&c)
+	assert(js.push_start(&s.binding, &c, {deliver_subject = "probe.push.silent", idle_heartbeat = Budget / 2},
+		proc(_: ^nats.Connection, _: nats.Message, _: rawptr) { panic("silent delivery subject received data") },
+		proc(c: ^nats.Connection, err: nats.Error, data: rawptr) {
+			s := (^State)(data)
+			assert(s.reconnected && c.state == .Ready && err == .Timeout)
+			assert(time.tick_since(s.ready_at) >= Budget)
+			s.fired += 1
+			assert(js.push_stop(&s.binding) == .None)
+		}, &s) == .None)
+	assert(nats.force_reconnect(&c) == .None)
+	started := time.tick_now()
+	for !s.reconnected && time.tick_since(started) < 2 * time.Second { assert(nbio.tick(time.Millisecond) == nil) }
+	assert(s.reconnected)
+	started = time.tick_now()
+	for s.fired == 0 && time.tick_since(started) < Budget / 2 { assert(nbio.tick(time.Millisecond) == nil) }
+	assert(s.fired == 1, "the overdue watchdog must not start a second heartbeat budget")
+	started = time.tick_now()
+	for time.tick_since(started) < Budget + 50 * time.Millisecond { assert(nbio.tick(time.Millisecond) == nil) }
+	assert(s.fired == 1)
+	fmt.println("PASS: push watchdog measures from reconnect Ready and can stop from its timeout callback")
+}
+
+integration_jetstream_push_script :: proc(endpoint: net.Endpoint) {
+	c: nats.Connection
+	connect(&c, endpoint)
+	binding: js.Push_Binding
+	received := 0
+	assert(js.push_start(&binding, &c, {deliver_subject = "probe.push.wire", idle_heartbeat = 100 * time.Millisecond, flow_control = true},
+		proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+			assert(len(msg.data) == 0 && strings.has_prefix(msg.reply, "$JS.ACK."))
+			count := (^int)(data)
+			count^ += 1
+			assert(count^ <= 2)
+			if count^ == 2 { assert(nats.drain(c, 2 * time.Second) == .None) }
+		}, proc(_: ^nats.Connection, _: nats.Error, _: rawptr) { panic("heartbeat timed out during drain") }, &received) == .None)
+	started := time.tick_now()
+	for c.state != .Closed && time.tick_since(started) < 3 * time.Second { assert(nbio.tick(time.Millisecond) == nil) }
+	assert(c.state == .Closed && c.error == .None && received == 2)
+	assert(js.push_stop(&binding) == .None, "terminal close must clear the binding")
+	fmt.println("PASS: distinct direct and stalled flow-control replies, status data, slow drain and terminal cleanup")
 }
 
 integration_jetstream_publish_group :: proc(c: ^nats.Connection) {

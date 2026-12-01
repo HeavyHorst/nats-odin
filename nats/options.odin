@@ -23,6 +23,10 @@ Statistics :: struct { in_messages, in_bytes, out_messages, out_bytes, reconnect
 Server_Info :: struct { id, name, version, cluster: string, client_id: u64, endpoint: net.Endpoint }
 
 stats :: proc(c: ^Connection) -> Statistics { return c.statistics }
+// Monotonic start of the current delivery session, if still accepting delivery.
+delivery_session :: proc(c: ^Connection) -> (time.Tick, bool) {
+	return c.ready_at, c.state == .Ready && c.drain_phase == .None && !ws_stopping(c)
+}
 last_error :: proc(c: ^Connection) -> Error { return c.last_error }
 // Strings are borrowed until the next connection attempt or close.
 server_info :: proc(c: ^Connection) -> Server_Info { return c.server }

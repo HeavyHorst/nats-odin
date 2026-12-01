@@ -45,6 +45,8 @@ def run(conn, shutdown):
         assert receive(2) == b"PING\r\n"
         conn.sendall(frame(2, b"PONG\r\n"))
         # The probe's flush proves it reached Ready with the updated limit.
+        if shutdown == "timeout":
+            assert receive(2).startswith(b"SUB probe.push.ws ")
         assert receive(2) == b"PING\r\n"
         conn.sendall(frame(2, b'INFO {"ldm":true}\r\nPONG\r\n'))
         error = frame(2, b"-ERR 'User Authentication Expired'\r\n") if shutdown != "close" else b""

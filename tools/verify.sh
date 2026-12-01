@@ -120,7 +120,14 @@ EOF
     probe_pid=
     cat "$scratch/probe.log"
     if [[ $result != 0 ]]; then cat "$scratch/server.log" >&2; fi
-    exit "$result"
+    if [[ $result != 0 ]]; then exit "$result"; fi
+    python3 tools/jetstream_pull_peer.py "$((port + 1))" push >"$scratch/push.log" 2>&1 &
+    proxy_pid=$!
+    wait_for_log LISTENING "$scratch/push.log" "$proxy_pid"
+    timeout 10 "$scratch/odin" jetstream-push-script "127.0.0.1:$((port + 1))" || { cat "$scratch/push.log" >&2; exit 1; }
+    wait "$proxy_pid" || { cat "$scratch/push.log" >&2; exit 1; }
+    proxy_pid=
+    exit
 fi
 if [[ $mode == permissions ]]; then
     cat >"$scratch/server.conf" <<'EOF'

@@ -37,6 +37,7 @@ Connection :: struct {
 	socket_open, receiving, sending, dialing: bool,
 	deadline: ^nbio.Operation,
 	deadline_at: time.Tick,
+	ready_at: time.Tick,
 	server_error_handler: Server_Error_Handler,
 	server_error_data: rawptr,
 	heartbeat_timer: ^nbio.Operation,
@@ -53,6 +54,7 @@ Connection :: struct {
 	drain_deadline: time.Tick,
 	lifecycle: Lifecycle_Handler,
 	lifecycle_data: rawptr,
+	waiters: ^Connection_Waiter,
 	options: Client_Options,
 	statistics: Statistics,
 	server: Server_Info,
@@ -310,6 +312,7 @@ finish_close :: proc(c: ^Connection) {
 			return
 		}
 	}
+	notify_connection_waiters(c, false)
 	c.auth = nil
 	c.options = {}
 	clear_server_info(c)

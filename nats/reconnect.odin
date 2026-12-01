@@ -142,6 +142,7 @@ connected :: proc(c: ^Connection) {
 	}
 	clear_deadline(c)
 	c.state = .Ready
+	c.ready_at = time.tick_now()
 	c.error = .None
 	if recovered { c.statistics.reconnects += 1 }
 	schedule_heartbeat(c)
@@ -154,6 +155,7 @@ connected :: proc(c: ^Connection) {
 		if len(c.pending) > 0 { start_send(c) }
 	}
 	if c.state == .Ready { emit_lifecycle(c, .Reconnected if recovered else .Connected) }
+	if recovered && c.state == .Ready { notify_connection_waiters(c, true) }
 	if c.state == .Ready && discovered { emit_lifecycle(c, .Discovered_Servers) }
 	if c.state == .Ready && c.lame_duck { emit_lifecycle(c, .Lame_Duck) }
 }
