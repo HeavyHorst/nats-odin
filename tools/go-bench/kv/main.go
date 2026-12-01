@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -33,6 +34,10 @@ func main() {
 			},
 		}))
 		kv := must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "GO_KV", History: 4}))
+		stream := must(js.Stream(ctx, "KV_GO_KV"))
+		cfg := stream.CachedInfo().Config
+		cfg.ConsumerLimits.InactiveThreshold = 10 * time.Second
+		must(js.UpdateStream(ctx, cfg))
 		if rev := must(kv.Put(ctx, "from.go", []byte{0, 255, 13, 10})); rev != 1 {
 			log.Fatalf("Go put revision: %d", rev)
 		}
@@ -47,7 +52,39 @@ func main() {
 		if len(entry.Value()) != 0 || entry.Revision() != 6 {
 			log.Fatalf("Odin update: %q at revision %d", entry.Value(), entry.Revision())
 		}
+		scan := must(js.Stream(ctx, "KV_SCAN"))
+		if n := scan.CachedInfo().State.Consumers; n != 0 {
+			log.Fatalf("Odin left %d consumers in the scan bucket after completion and stop", n)
+		}
 		o := must(js.KeyValue(ctx, "ODIN_KV"))
+		watch := must(o.WatchAll(ctx))
+		defer watch.Stop()
+		want := map[string]jetstream.KeyValueOp{
+			"persist": jetstream.KeyValuePut, "delete-for-go": jetstream.KeyValueDelete, "purge-for-go": jetstream.KeyValuePurge,
+		}
+	watchSnapshot:
+		for {
+			select {
+			case update, open := <-watch.Updates():
+				if !open {
+					log.Fatal("Go watcher closed before catch-up")
+				}
+				if update == nil {
+					break watchSnapshot
+				}
+				if op, found := want[update.Key()]; found {
+					if update.Operation() != op {
+						log.Fatalf("Go watcher saw %q as %v, want %v", update.Key(), update.Operation(), op)
+					}
+					delete(want, update.Key())
+				}
+			case <-ctx.Done():
+				log.Fatal(ctx.Err())
+			}
+		}
+		if len(want) != 0 {
+			log.Fatalf("Go watcher missed Odin changes: %v", want)
+		}
 		entry = must(o.Get(ctx, "persist"))
 		if !bytes.Equal(entry.Value(), []byte{10, 0, 255}) {
 			log.Fatalf("Odin put: %v", entry.Value())
@@ -64,7 +101,7 @@ func main() {
 		if err := o.Purge(ctx, "go-purge"); err != nil {
 			log.Fatal(err)
 		}
-		fmt.Println("PASS: nats.go opened, read and updated Odin KV and observed Odin tombstones")
+		fmt.Println("PASS: nats.go opened, watched, read and updated Odin KV and observed Odin tombstones")
 	default:
 		log.Fatal("unknown probe mode")
 	}
@@ -89,7 +126,9 @@ func storeMalformedHeaders(endpoint string) {
 		if line := must(r.ReadString('\n')); !strings.HasPrefix(line, "MSG _fixture 1 ") {
 			log.Fatalf("expected PubAck, got %q", line)
 		}
-		if ack := must(r.ReadString('\n')); strings.TrimSpace(ack) != fmt.Sprintf(`{"stream":"KV_GO_KV","seq":%d}`, seq) {
+		ack := must(r.ReadString('\n'))
+		var result jetstream.PubAck
+		if err := json.Unmarshal([]byte(ack), &result); err != nil || result.Stream != "KV_GO_KV" || result.Sequence != uint64(seq) {
 			log.Fatalf("unexpected PubAck: %s", ack)
 		}
 	}

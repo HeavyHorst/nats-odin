@@ -249,11 +249,31 @@ Odin-created buckets use bounded JSON reads. Opening buckets without a small
 message bound (including default Go buckets) requires `allow_direct` and uses
 Direct Get. In a cluster a Direct Get may read a replica; CAS still runs at the
 broker. Stored messages over the value limit are unsupported; a Direct Get
-reply that exceeds the core 1 MiB frame limit can close the connection.
+reply or Watch delivery that exceeds the core 1 MiB frame limit can close the connection.
 
 Keys are limited to 512 bytes and must be literal subjects without empty tokens.
-Watcher, key and history listing, per-key TTL, mirrors and sources are out of
-scope.
+`kv_watch` delivers the latest revision per matching key, signals catch-up via
+`on_snapshot`, and continues with live changes. Use `include_history` to include
+earlier revisions, or `updates_only` to receive only new revisions after the
+ready signal. `ignore_deletes` and `headers_only` can reduce what is delivered.
+Watch and `kv_list_keys` accept bucket-relative wildcard filters; omit filters
+for all keys. Duplicate and overlapping filters are rejected.
+
+`kv_list_keys` streams names without reading values and excludes deleted keys.
+`kv_history` streams retained revisions for one literal key, including delete and
+purge markers; a confirmed empty history is `.Key_Not_Found`. Both use a single
+deadline for setup and delivery across all batches. It does not interrupt a
+callback already running: the final callback may return after the deadline and
+the scan can still succeed. Catch-up is not a transactional snapshot:
+concurrent writes or expiration can change which entries appear before the
+boundary, and a listing may repeat a key if it changes during the scan.
+
+Entry data is borrowed during the callback; timestamps are Unix nanoseconds.
+Call `kv_stop` on the same connection and event-loop thread to finish with
+`.Cancelled`. Disconnects and ambiguous pull timeouts end the watch with an
+error; watches do not resume automatically. The client attempts to delete its
+temporary broker consumer on completion, with broker inactivity expiry as a
+fallback. Per-key TTL, mirrors and sources remain out of scope.
 
 ## Test and benchmark
 

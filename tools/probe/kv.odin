@@ -6,6 +6,8 @@ import "core:fmt"
 import "core:nbio"
 import "core:net"
 import "core:slice"
+import "core:strconv"
+import "core:strings"
 import "core:time"
 
 KV_Result :: struct {
@@ -57,6 +59,7 @@ kv_check :: proc(c: ^nats.Connection, bucket: js.Bucket, key: string, expect: []
 
 integration_kv :: proc(endpoint: net.Endpoint, mode: string) {
 	if mode == "errors" { kv_error_paths(endpoint); return }
+	if mode == "scan-script" { kv_scripted_scans(endpoint); return }
 	c: nats.Connection
 	connect(&c, endpoint)
 	defer close(&c)
@@ -200,6 +203,274 @@ integration_kv :: proc(endpoint: net.Endpoint, mode: string) {
 	kv_wait(&r)
 	kv_check(&c, b, "bound", large[:js.KV_MAX_VALUE])
 	fmt.println("PASS: Go KV read/write, CAS races, tombstone races, revision isolation, purge, history, TTL and size limits")
+	kv_scan_paths(&c, &d, g, endpoint)
+}
+
+KV_Scan_Probe :: struct {
+	id: js.KV_Scan_ID,
+	keys: [dynamic]string,
+	ops: [dynamic]js.KV_Operation,
+	revisions: [dynamic]u64,
+	values: [dynamic]int,
+	snapshot, done, in_callback, stop_snapshot: bool,
+	close_callback: bool,
+	slow_scan: bool,
+	snapshot_count, stop_count: int,
+	err: js.Error,
+}
+
+kv_scan_entry :: proc(c: ^nats.Connection, entry: js.KV_Scan_Entry, data: rawptr) {
+	r := (^KV_Scan_Probe)(data)
+	assert(!r.done && entry.created_unix_ns > 0 && entry.revision > 0)
+	r.in_callback = true
+	kv_scan_key(c, entry.key, data)
+	append(&r.ops, entry.operation)
+	append(&r.revisions, entry.revision)
+	append(&r.values, int(entry.value[0]) if len(entry.value) != 0 else -1)
+	if r.close_callback { nats.close(c); assert(!r.done) }
+	if len(r.keys) == r.stop_count { assert(js.kv_stop(c, r.id) == .None && !r.done) }
+	r.in_callback = false
+}
+
+kv_scan_key :: proc(_: ^nats.Connection, key: string, data: rawptr) {
+	r := (^KV_Scan_Probe)(data)
+	assert(!r.done)
+	append(&r.keys, strings.clone(key))
+	if r.slow_scan && (len(r.keys) == 1 || len(r.keys) == 17) { time.sleep(170 * time.Millisecond) }
+}
+
+kv_scan_snapshot :: proc(c: ^nats.Connection, data: rawptr) {
+	r := (^KV_Scan_Probe)(data)
+	assert(!r.done && !r.snapshot)
+	r.in_callback, r.snapshot, r.snapshot_count = true, true, len(r.keys)
+	if r.close_callback { nats.close(c); assert(!r.done) }
+	if r.stop_snapshot { assert(js.kv_stop(c, r.id) == .None && !r.done) }
+	r.in_callback = false
+}
+
+kv_scan_done :: proc(_: ^nats.Connection, err: js.Error, data: rawptr) {
+	r := (^KV_Scan_Probe)(data)
+	assert(!r.done && !r.in_callback)
+	if api, ok := err.(js.API_Error); ok { panic(fmt.tprintf("unexpected scan API error: %v", api)) }
+	if status, ok := err.(js.Status); ok { panic(fmt.tprintf("unexpected scan status: %v", status)) }
+	r.done, r.err = true, err
+}
+
+kv_scan_reset :: proc(r: ^KV_Scan_Probe) {
+	for key in r.keys { delete(key) }
+	delete(r.keys)
+	delete(r.ops)
+	delete(r.revisions)
+	delete(r.values)
+	r^ = {}
+}
+
+kv_scan_wait :: proc(r: ^KV_Scan_Probe, expected: js.Error = nil) {
+	assert(nbio.run_until(&r.done) == nil && r.done)
+	assert(r.err == expected, fmt.tprintf("scan: got %v, expected %v", r.err, expected))
+}
+
+kv_scan_put :: proc(c: ^nats.Connection, b: js.Bucket, key: string, value: byte) {
+	r: KV_Result
+	assert(js.put(c, b, key, {value}, kv_written, &r) == .None)
+	kv_wait(&r)
+}
+
+kv_scan_paths :: proc(c, writer: ^nats.Connection, go_bucket: js.Bucket, endpoint: net.Endpoint) {
+	bucket: KV_Result
+	assert(js.bucket_create(c, {name = "SCAN", history = 4}, kv_opened, &bucket) == .None)
+	kv_wait(&bucket)
+	b := bucket.bucket
+	r: KV_Scan_Probe
+	defer kv_scan_reset(&r)
+	id: js.KV_Scan_ID
+	err: nats.Error
+
+	// Stop from setup notification, and stop before the create response is dispatched.
+	r.stop_snapshot = true
+	r.id, err = js.kv_watch(c, b, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r)
+	assert(err == .None)
+	kv_scan_wait(&r, nats.Error.Cancelled)
+	assert(r.snapshot && r.snapshot_count == 0)
+	id = r.id
+	kv_scan_reset(&r)
+	r.id, err = js.kv_watch(c, b, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r)
+	assert(err == .None && js.kv_stop(c, id) == .Invalid_Argument && js.kv_stop(writer, r.id) == .Invalid_Argument)
+	assert(js.kv_stop(c, r.id) == .None)
+	kv_scan_wait(&r, nats.Error.Cancelled)
+	assert(!r.snapshot && len(r.keys) == 0)
+	flush(c)
+	kv_scan_reset(&r)
+
+	// Watch a Go-created bucket, but filter out unrelated records.
+	r.stop_count = 1
+	r.id, err = js.kv_watch(c, go_bucket, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r, filters = {"deleted"})
+	assert(err == .None)
+	kv_scan_wait(&r, nats.Error.Cancelled)
+	assert(!r.snapshot && slice.equal(r.keys[:], []string{"deleted"}) && r.ops[0] == .Delete)
+	kv_scan_reset(&r)
+
+	kv_scan_put(writer, b, "versions", 1)
+	kv_scan_put(writer, b, "versions", 2)
+	mutation: KV_Result
+	assert(js.delete_key(writer, b, "versions", kv_written, &mutation) == .None)
+	kv_wait(&mutation)
+	for i in 0..<35 { kv_scan_put(writer, b, fmt.tprintf("key.%02d", i), byte(i)) }
+
+	_, err = js.kv_list_keys(c, b, kv_scan_key, kv_scan_done, &r, filters = {"key.>", "key.*"})
+	assert(err == .Invalid_Argument && !r.done)
+	_, err = js.kv_list_keys(c, b, kv_scan_key, kv_scan_done, &r, filters = {"versions", "key.*"})
+	assert(err == .None)
+	kv_scan_wait(&r)
+	assert(len(r.keys) == 35)
+	seen: [35]bool
+	for key in r.keys {
+		i, ok := strconv.parse_int(key[4:], 10)
+		assert(strings.has_prefix(key, "key.") && ok && i >= 0 && i < len(seen) && !seen[i])
+		seen[i] = true
+	}
+	kv_scan_reset(&r)
+	r.slow_scan = true
+	_, err = js.kv_list_keys(c, b, kv_scan_key, kv_scan_done, &r, filters = {"key.*"}, timeout = 300 * time.Millisecond)
+	assert(err == .None)
+	kv_scan_wait(&r, nats.Error.Timeout)
+	assert(len(r.keys) == 17) // The second delay is in the next broker-capped batch.
+	kv_scan_reset(&r)
+	r.slow_scan = true
+	_, err = js.kv_list_keys(c, b, kv_scan_key, kv_scan_done, &r, filters = {"key.00"}, timeout = 100 * time.Millisecond)
+	assert(err == .None)
+	kv_scan_wait(&r)
+	assert(slice.equal(r.keys[:], []string{"key.00"})) // The final callback was dispatched in time.
+	kv_scan_reset(&r)
+	_, err = js.kv_list_keys(c, b, kv_scan_key, kv_scan_done, &r, filters = {"versions"})
+	assert(err == .None)
+	kv_scan_wait(&r)
+	assert(len(r.keys) == 0)
+	kv_scan_reset(&r)
+
+	_, err = js.kv_history(c, b, "versions", kv_scan_entry, kv_scan_done, &r)
+	assert(err == .None)
+	kv_scan_wait(&r)
+	assert(slice.equal(r.values[:], []int{1, 2, -1}) && r.ops[2] == .Delete && r.revisions[0] < r.revisions[1] && r.revisions[1] < r.revisions[2])
+	kv_scan_reset(&r)
+	mutation = {}
+	assert(js.purge(writer, b, "versions", kv_written, &mutation) == .None)
+	kv_wait(&mutation)
+	_, err = js.kv_history(c, b, "versions", kv_scan_entry, kv_scan_done, &r)
+	assert(err == .None)
+	kv_scan_wait(&r)
+	assert(len(r.keys) == 1 && r.ops[0] == .Purge && r.revisions[0] == mutation.revision)
+	kv_scan_reset(&r)
+	_, err = js.kv_history(c, b, "missing", kv_scan_entry, kv_scan_done, &r)
+	assert(err == .None)
+	kv_scan_wait(&r, js.KV_Error.Key_Not_Found)
+	kv_scan_reset(&r)
+	long_key_bytes: [js.KV_MAX_KEY]byte
+	for &b in long_key_bytes { b = 'a' }
+	long_key := string(long_key_bytes[:])
+	kv_scan_put(writer, b, long_key, 7)
+	_, err = js.kv_history(c, b, long_key, kv_scan_entry, kv_scan_done, &r)
+	assert(err == .None)
+	kv_scan_wait(&r)
+	assert(len(r.keys) == 1 && r.keys[0] == long_key && r.values[0] == 7)
+	kv_scan_reset(&r)
+
+	r.stop_snapshot = true
+	r.id, err = js.kv_watch(c, b, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r, filters = {"versions"},
+		options = {include_history = true, ignore_deletes = true, headers_only = true})
+	assert(err == .None)
+	kv_scan_wait(&r, nats.Error.Cancelled)
+	assert(r.snapshot && r.snapshot_count == 0)
+	kv_scan_reset(&r)
+
+	for updates_only in ([2]bool{false, true}) {
+		r.stop_count = 2 if updates_only else 3
+		r.id, err = js.kv_watch(c, b, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r, filters = {"versions"}, options = {updates_only = updates_only})
+		assert(err == .None && nbio.run_until(&r.snapshot) == nil)
+		assert(!r.done && r.snapshot_count == (0 if updates_only else 1))
+		until := time.tick_add(time.tick_now(), 1200 * time.Millisecond)
+		for time.tick_diff(time.tick_now(), until) > 0 { assert(nbio.tick(50 * time.Millisecond) == nil) }
+		assert(!r.done)
+		kv_scan_put(writer, b, "versions", 3)
+		kv_scan_put(writer, b, "versions", 4)
+		kv_scan_wait(&r, nats.Error.Cancelled)
+		assert(slice.equal(r.values[r.snapshot_count:], []int{3, 4}))
+		kv_scan_reset(&r)
+	}
+	r.id, err = js.kv_watch(c, b, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r, options = {updates_only = true})
+	assert(err == .None && nbio.run_until(&r.snapshot) == nil && !r.done)
+	assert(js.kv_stop(c, r.id) == .None)
+	kv_scan_wait(&r, nats.Error.Cancelled)
+	kv_scan_reset(&r)
+
+	// The watch callback reports disconnect once and retires the ID.
+	r.id, err = js.kv_watch(writer, go_bucket, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r, options = {updates_only = true})
+	assert(err == .None && nbio.run_until(&r.snapshot) == nil && !r.done)
+	close(writer)
+	kv_scan_wait(&r, nats.Error.Disconnected)
+	assert(js.kv_stop(writer, r.id) == .Invalid_Argument && len(r.keys) == 0)
+	flush(c)
+	for updates_only in ([2]bool{false, true}) {
+		kv_scan_reset(&r)
+		r.close_callback = true
+		watcher: nats.Connection
+		connect(&watcher, endpoint)
+		r.id, err = js.kv_watch(&watcher, go_bucket, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r,
+			filters = {"deleted"}, options = {updates_only = updates_only})
+		assert(err == .None)
+		kv_scan_wait(&r, nats.Error.Disconnected)
+		assert(r.snapshot == updates_only && len(r.keys) == (0 if updates_only else 1))
+		close(&watcher)
+	}
+	fmt.println("PASS: KV watch catch-up and idle renewal, filtered multibatch listing, history, stop and Go bucket interoperability")
+}
+
+kv_scripted_scans :: proc(endpoint: net.Endpoint) {
+	for mode in ([6]string{"watch", "legacy", "bad-count", "keys", "history", "timeout"}) {
+		c: nats.Connection
+		connect(&c, endpoint)
+		bucket: KV_Result
+		assert(js.bucket_open(&c, "SCRIPT", kv_opened, &bucket) == .None)
+		kv_wait(&bucket)
+		r: KV_Scan_Probe
+		err: nats.Error
+		switch mode {
+		case "watch", "legacy", "bad-count", "timeout":
+			if mode == "watch" || mode == "legacy" { r.stop_count = 3 }
+			r.id, err = js.kv_watch(&c, bucket.bucket, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r)
+			assert(err == .None)
+			if mode != "timeout" {
+				for !r.done && len(r.keys) < 2 { assert(nbio.tick(50 * time.Millisecond) == nil) }
+				assert(!r.done && r.snapshot && r.snapshot_count == 1 && slice.equal(r.values[:], []int{1, 2}))
+				// The peer releases the end status only once this PING reaches it.
+				flush(&c)
+				if mode == "bad-count" {
+					kv_scan_wait(&r, nats.Error.Timeout)
+					assert(slice.equal(r.values[:], []int{1, 2}))
+				} else {
+					kv_scan_wait(&r, nats.Error.Cancelled)
+					assert(slice.equal(r.values[:], []int{1, 2, 3}))
+				}
+			} else {
+				kv_scan_wait(&r, nats.Error.Timeout)
+				assert(r.snapshot && r.snapshot_count == 1 && slice.equal(r.values[:], []int{1}))
+			}
+		case "keys":
+			_, err = js.kv_list_keys(&c, bucket.bucket, kv_scan_key, kv_scan_done, &r)
+			assert(err == .None)
+			kv_scan_wait(&r)
+			assert(slice.equal(r.keys[:], []string{"key"}))
+		case "history":
+			_, err = js.kv_history(&c, bucket.bucket, "key", kv_scan_entry, kv_scan_done, &r)
+			assert(err == .None)
+			kv_scan_wait(&r)
+			assert(slice.equal(r.values[:], []int{1}))
+		}
+		flush(&c) // Let the peer verify cleanup and the exact pull count.
+		close(&c)
+		kv_scan_reset(&r)
+	}
+	fmt.println("PASS: KV same-pull live tail, finite scan boundary and no renewal after local timeout")
 }
 
 kv_race :: proc(left, right: ^KV_Result, failure: js.KV_Error, alternate: Maybe(js.KV_Error) = nil) -> (byte, u64) {

@@ -16,7 +16,7 @@ Fetch_Done :: #type proc(c: ^nats.Connection, result: Fetch_Result, data: rawptr
 @(private) Pull :: struct {
 	sid: nats.Subscription_ID,
 	batch: int,
-	no_wait: bool,
+	no_wait, confirmed_end: bool,
 	on_message: Fetch_Handler,
 	on_done: Fetch_Done,
 	data: rawptr,
@@ -39,15 +39,23 @@ fetch_no_wait :: proc(c: ^nats.Connection, stream, consumer: string, batch: int,
 
 fetch_until :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, deadline: time.Tick,
 	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr = nil, no_wait := false) -> (Fetch_ID, nats.Error) {
+	return fetch_batch(c, stream, consumer, batch, deadline, on_message, on_done, data, no_wait)
+}
+
+@(private)
+fetch_batch :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, deadline: time.Tick,
+	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr, no_wait: bool, broker_expiry: time.Duration = 0,
+	confirmed_end := false) -> (Fetch_ID, nats.Error) {
 	if !valid_name(stream) || !valid_name(consumer) || batch <= 0 || batch > MAX_BATCH || on_message == nil || on_done == nil { return 0, .Invalid_Argument }
 	remaining := time.tick_diff(time.tick_now(), deadline)
 	if remaining <= 0 { return 0, .Timeout }
+	expiry := remaining if broker_expiry == 0 else broker_expiry
 	buf: [320]byte
 	subject := fmt.bprintf(buf[:], "$JS.API.CONSUMER.MSG.NEXT.%s.%s", stream, consumer)
 	payload_buf: [80]byte
 	payload := fmt.bprintf(payload_buf[:], `%s%d,"no_wait":true%s`, `{"batch":`, batch, "}") if no_wait else
-		fmt.bprintf(payload_buf[:], `%s%d,"expires":%d%s`, `{"batch":`, batch, i64(remaining), "}")
-	p := new_clone(Pull{batch = batch, no_wait = no_wait, on_message = on_message, on_done = on_done, data = data})
+		fmt.bprintf(payload_buf[:], `%s%d,"expires":%d%s`, `{"batch":`, batch, i64(expiry), "}")
+	p := new_clone(Pull{batch = batch, no_wait = no_wait, confirmed_end = confirmed_end, on_message = on_message, on_done = on_done, data = data})
 	sid, err := nats.request_replies_until(c, subject, transmute([]byte)payload, deadline, on_pull_message, on_pull_done, p)
 	if err != .None { free(p); return 0, err }
 	p.sid = sid
@@ -74,16 +82,22 @@ on_pull_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
 	if status, found := wire_status(msg); msg.reply == "" && found {
 		switch {
 		case status.code == 100: return // Informational frame, not a delivery.
-		case p.no_wait && (status.code == 404 && status.description == "No Messages" || status.code == 408 && status.description == "Request Timeout"):
+		case p.no_wait && status.code == 404 && status.description == "No Messages":
 			p.result.end = .Exhausted
-		case status.code == 408 && status.description == "Request Timeout": p.result.error = nats.Error.Timeout
+		case status.code == 408 && status.description == "Request Timeout":
+			// Older brokers end a partial No-Wait batch with 408 and its unfilled count.
+			pending, _ := nats.header_value(msg, "Nats-Pending-Messages")
+			buf: [20]byte
+			legacy_end := p.result.received > 0 && pending == fmt.bprintf(buf[:], "%d", p.batch - p.result.received)
+			if p.no_wait && (!p.confirmed_end || legacy_end) || p.confirmed_end && !p.no_wait { p.result.end = .Exhausted }
+			else { p.result.error = nats.Error.Timeout }
 		case status.code == 503: p.result.error = nats.Error.No_Responders
 		case: p.result.error = status
 		}
 		_ = nats.end_reply_stream(c, p.sid, .None)
 		return
 	}
-	if !valid_ack(msg.reply) {
+	if !p.confirmed_end && !valid_ack(msg.reply) {
 		p.result.error = Client_Error.Invalid_Response
 		_ = nats.end_reply_stream(c, p.sid, .None)
 		return
@@ -104,23 +118,37 @@ on_pull_done :: proc(c: ^nats.Connection, err: nats.Error, data: rawptr) {
 
 @(private)
 valid_ack :: proc(subject: string) -> bool {
+	_, ok := pull_metadata(subject)
+	return ok
+}
+
+@(private) Pull_Metadata :: struct {
+	stream, consumer: string,
+	deliveries, revision, sequence, timestamp, pending: u64,
+}
+
+@(private)
+pull_metadata :: proc(subject: string) -> (meta: Pull_Metadata, ok: bool) {
 	prefix :: "$JS.ACK."
-	if !strings.has_prefix(subject, prefix) || strings.has_suffix(subject, ".") { return false }
+	if !strings.has_prefix(subject, prefix) || strings.has_suffix(subject, ".") { return }
 	rest := subject[len(prefix):]
 	tokens: [10]string
 	n := 0
 	for token in strings.split_by_byte_iterator(&rest, '.') {
-		if n == len(tokens) || !valid_name(token) { return false }
+		if n == len(tokens) || !valid_name(token) { return }
 		tokens[n] = token
 		n += 1
 	}
-	if n != 7 && n != 9 && n != 10 { return false }
+	if n != 7 && n != 9 && n != 10 { return }
 	start := 2 if n == 7 else 4
-	for token in tokens[start:start+5] {
-		for b in transmute([]byte)token { if b < '0' || b > '9' { return false } }
-		if _, ok := strconv.parse_u64(token, 10); !ok { return false }
+	values: [5]u64
+	for token, i in tokens[start:start+5] {
+		for b in transmute([]byte)token { if b < '0' || b > '9' { return } }
+		value, parsed := strconv.parse_u64(token, 10)
+		if !parsed { return }
+		values[i] = value
 	}
-	return true
+	return {tokens[start-2], tokens[start-1], values[0], values[1], values[2], values[3], values[4]}, true
 }
 
 ack :: proc(c: ^nats.Connection, ack_subject: string) -> nats.Error {

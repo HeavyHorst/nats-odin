@@ -183,20 +183,22 @@ on_kv_stored :: proc(c: ^nats.Connection, response: Stored_KV_Response, err: Err
 	fields, fields_err := base64.decode(m.hdrs)
 	defer delete(fields)
 	msg := nats.Message{data = value, headers = string(fields)}
-	invalid := value_err != nil || fields_err != nil
-	if !invalid && len(fields) != 0 {
-		invalid = !strings.has_prefix(msg.headers, "NATS/1.0\r\n")
-		cursor := nats.header_fields(msg)
-		for !invalid && cursor != "\r\n" {
-			_, ok := next_kv_header(&cursor)
-			invalid = !ok
-		}
-	}
-	if invalid {
+	if value_err != nil || fields_err != nil || !valid_kv_headers(msg) {
 		p.handler(c, {}, Client_Error.Invalid_Response, p.data)
 		return
 	}
 	finish_kv_read(c, p, m.subject, m.seq, m.time, msg)
+}
+
+@(private)
+valid_kv_headers :: proc(msg: nats.Message) -> bool {
+	if msg.headers == "" { return true }
+	if !strings.has_prefix(msg.headers, "NATS/1.0\r\n") { return false }
+	cursor := nats.header_fields(msg)
+	for cursor != "\r\n" {
+		if _, ok := next_kv_header(&cursor); !ok { return false }
+	}
+	return true
 }
 
 @(private)
@@ -260,21 +262,28 @@ finish_kv_read :: proc(c: ^nats.Connection, p: ^KV_Read, subject: string, revisi
 		return
 	}
 	if len(msg.data) > KV_MAX_VALUE { p.handler(c, {}, nats.Error.Payload_Too_Large, p.data); return }
-	entry := KV_Entry{msg.data, revision, created, .Put}
+	operation, valid := kv_operation(msg)
+	if !valid { p.handler(c, {}, Client_Error.Invalid_Response, p.data); return }
+	entry := KV_Entry{msg.data, revision, created, operation}
+	if operation != .Put { p.handler(c, entry, KV_Error.Key_Deleted, p.data) }
+	else { p.handler(c, entry, nil, p.data) }
+}
+
+@(private)
+kv_operation :: proc(msg: nats.Message) -> (KV_Operation, bool) {
 	if marker, found := nats.header_value(msg, "KV-Operation"); found {
 		switch marker {
-		case "DEL": entry.operation = .Delete
-		case "PURGE": entry.operation = .Purge
-		case: p.handler(c, {}, Client_Error.Invalid_Response, p.data); return
+		case "DEL": return .Delete, true
+		case "PURGE": return .Purge, true
+		case: return .Put, false
 		}
 	} else if reason, has_reason := nats.header_value(msg, "Nats-Marker-Reason"); has_reason {
 		switch reason {
-		case "MaxAge", "Purge": entry.operation = .Purge
-		case "Remove": entry.operation = .Delete
+		case "MaxAge", "Purge": return .Purge, true
+		case "Remove": return .Delete, true
 		}
 	}
-	if entry.operation != .Put { p.handler(c, entry, KV_Error.Key_Deleted, p.data) }
-	else { p.handler(c, entry, nil, p.data) }
+	return .Put, true
 }
 
 put :: proc(c: ^nats.Connection, bucket: Bucket, key: string, value: []byte, handler: KV_Write_Handler,

@@ -40,8 +40,13 @@ if [[ -n ${CLIENT_CPUS:-} ]]; then client_prefix=(taskset -c "$CLIENT_CPUS"); fi
 odin build tools/probe -o:speed -out:"$scratch/odin"
 endpoint="127.0.0.1:$port"
 if [[ $mode == jetstream || $mode == kv ]]; then
+    jetstream_config=()
+    if [[ $mode == kv ]]; then
+        echo 'jetstream { limits { max_request_batch: 16 } }' >"$scratch/kv.conf"
+        jetstream_config=(-c "$scratch/kv.conf")
+    fi
     start_jetstream() {
-        "$server" -a 127.0.0.1 -p "$port" -js -sd "$scratch/store" >"$scratch/server.log" 2>&1 &
+        "$server" -a 127.0.0.1 -p "$port" -js -sd "$scratch/store" "${jetstream_config[@]}" >"$scratch/server.log" 2>&1 &
         server_pid=$!
         wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
     }
@@ -71,6 +76,12 @@ EOF
         server_pid=$!
         wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
         timeout 10 "$scratch/odin" kv "$endpoint" errors
+        python3 tools/kv_scan_peer.py "$((port + 1))" >"$scratch/peer.log" 2>&1 &
+        proxy_pid=$!
+        wait_for_log LISTENING "$scratch/peer.log" "$proxy_pid"
+        timeout 10 "$scratch/odin" kv "127.0.0.1:$((port + 1))" scan-script || { cat "$scratch/peer.log" >&2; exit 1; }
+        wait "$proxy_pid" || { cat "$scratch/peer.log" >&2; exit 1; }
+        proxy_pid=
         exit
     fi
     timeout 15 "$scratch/odin" jetstream "$endpoint" core

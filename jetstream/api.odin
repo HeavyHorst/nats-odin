@@ -203,6 +203,7 @@ valid_response :: proc(value: $T, expected_stream: string) -> bool {
 	when T == Pub_Ack { return value.stream != "" && value.sequence != 0 && (expected_stream == "" || value.stream == expected_stream) }
 	else when T == Stream_Info { return value.config.name != "" }
 	else when T == Consumer_Info { return value.stream_name != "" && value.name != "" }
+	else when T == KV_Scan_Info { return value.stream_name != "" && value.name != "" }
 	else when T == Delete_Result { return value.success }
 	else when T == Stored_KV_Response { return value.message.subject != "" && value.message.seq != 0 }
 }
