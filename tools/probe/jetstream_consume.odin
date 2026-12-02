@@ -11,7 +11,8 @@ import "core:time"
 JS_Consume_Stream :: "CONSUME_PROBE"
 JS_Consume_Consumer :: "CONTINUOUS"
 JS_Consume_Subject :: "jet.consume"
-JS_Consume_Expiry :: 100 * time.Millisecond
+JS_Consume_Expiry :: 300 * time.Millisecond
+JS_Consume_Heartbeat :: 80 * time.Millisecond
 JS_Consume_Timeout :: 3 * time.Second
 
 JS_Consume_Probe :: struct {
@@ -100,7 +101,7 @@ integration_jetstream_consume :: proc(c: ^nats.Connection) {
 	{
 		context.allocator = mem.tracking_allocator(&tracker)
 		p.id, err = js.consume(c, JS_Consume_Stream, JS_Consume_Consumer, 2, js_consume_message, js_consume_done, &p,
-			expires = JS_Consume_Expiry, timeout = JS_Consume_Timeout)
+			expires = JS_Consume_Expiry, timeout = JS_Consume_Timeout, idle_heartbeat = JS_Consume_Heartbeat)
 	}
 	assert(p.id != 0 && err == .None && js.consume_stop(&wrong, p.id) == .Invalid_Argument)
 	started := time.tick_now()
@@ -121,7 +122,7 @@ integration_jetstream_consume :: proc(c: ^nats.Connection) {
 	// cannot be treated as a successful idle round and start another pull.
 	late: JS_Consume_Probe
 	late.id, err = js.consume(c, JS_Consume_Stream, JS_Consume_Consumer, 2, js_consume_message, js_consume_done, &late,
-		expires = JS_Consume_Expiry, timeout = 250 * time.Millisecond)
+		expires = 100 * time.Millisecond, timeout = 250 * time.Millisecond, idle_heartbeat = 30 * time.Millisecond)
 	assert(late.id != 0 && err == .None)
 	flush(c)
 	time.sleep(300 * time.Millisecond)
@@ -162,7 +163,7 @@ integration_jetstream_messages_reconnect :: proc(writer: ^nats.Connection, endpo
 		assert(js.ack(c, msg.reply) == .None)
 		p.state.received += 1
 		assert(js.messages_next(&p.state.it, p.next, p.state, expires = JS_Consume_Expiry) == .None)
-	}, &first, expires = JS_Consume_Expiry) == .None)
+	}, &first, expires = JS_Consume_Expiry, idle_heartbeat = JS_Consume_Heartbeat) == .None)
 	assert(js.messages_next(&s.it, on_second, &s) == .Invalid_State)
 	flush(&c)
 	assert(nats.force_reconnect(&c) == .None)
@@ -223,7 +224,7 @@ integration_jetstream_messages_ws_reconnect :: proc(url: string, tls: Maybe(nats
 		assert(!called^ && err == nil && string(msg.data) == "x" && nats.stats(c).reconnects == 1,
 			fmt.tprintf("expected delivery after WebSocket reconnect, got %v", err))
 		called^ = true
-	}, &called, expires = 150 * time.Millisecond, timeout = 500 * time.Millisecond) == .None)
+	}, &called, expires = 650 * time.Millisecond, timeout = 800 * time.Millisecond, idle_heartbeat = 250 * time.Millisecond) == .None)
 	assert(nbio.run_until(&called) == nil && called)
 	flush(&c)
 	close(&c)
@@ -245,7 +246,7 @@ integration_jetstream_consume_ws_shutdown :: proc(url: string, tls: Maybe(nats.T
 			assert(calls^ == 0 && ok && status.code == 409 && status.description == "Server Shutdown")
 			assert(c.state == .Ready && nats.stats(c).reconnects == 0)
 			calls^ += 1
-		}, &completions)
+		}, &completions, idle_heartbeat = 250 * time.Millisecond)
 	assert(err == .None)
 	started := time.tick_now()
 	for nats.stats(&c).reconnects == 0 && time.tick_since(started) < 3 * time.Second { assert(nbio.tick(time.Millisecond) == nil) }
@@ -286,7 +287,7 @@ integration_jetstream_consume_disconnect :: proc(endpoint: net.Endpoint) {
 		assert(s.retries == 1 && s.completions == 0 && err == js.Error(nats.Error.Disconnected))
 		s.completions += 1
 		assert(js.messages_stop(&s.it) == .None)
-	}, &s, expires = 5 * time.Second, timeout = 8 * time.Second) == .None)
+	}, &s, expires = 5 * time.Second, timeout = 8 * time.Second, idle_heartbeat = 2 * time.Second) == .None)
 	flush(&retrying)
 	fmt.println("CONSUME_WAITING")
 	assert(nbio.run_until(&p.done) == nil && p.done && p.completions == 1 && p.err == .Disconnected && p.received == 0)

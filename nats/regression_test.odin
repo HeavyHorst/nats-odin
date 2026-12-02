@@ -312,3 +312,37 @@ test_ws_close_reply_deadlines_survive_reentrant_close :: proc(t: ^testing.T) {
 	testing.expect(t, c.state == .Closed && nbio.num_waiting() == 0)
 	for result in results { testing.expect_value(t, result, Result{1, .Timeout}) }
 }
+
+@(test)
+test_reply_stream_idle_cutoff_and_drain :: proc(t: ^testing.T) {
+	assert(nbio.acquire_thread_event_loop() == nil)
+	defer nbio.release_thread_event_loop()
+	for expected in ([?]Error{.Reply_Idle_Timeout, .Timeout, .Cancelled}) {
+		c := Connection{state = .Ready, receiving = true, sending = true, max_payload = MAX_IN_PAYLOAD}
+		c.pending = make([dynamic]byte, 0, MAX_PENDING)
+		Result :: struct { calls, delivered: int, reason: Error }
+		r: Result
+		sid, err := request_replies_until(&c, "request", nil, time.tick_add(time.tick_now(), time.Second),
+			proc(c: ^Connection, _: Message, data: rawptr) {
+				result := (^Result)(data)
+				result.delivered += 1
+				assert(end_reply_stream(c, 1, .Cancelled) == .None && result.calls == 0)
+			}, proc(_: ^Connection, reason: Error, data: rawptr) {
+				result := (^Result)(data)
+				result.calls += 1
+				result.reason = reason
+			}, &r, idle_timeout = 100 * time.Millisecond)
+		assert(err == .None && sid == 1)
+		p := c.subscriptions[sid].reply_stream
+		p.idle_at = time.tick_now()
+		if expected == .Timeout { p.deadline = p.idle_at }
+		if expected == .Cancelled { assert(drain(&c) == .None) }
+		// Dispatch a frame before running the expired timer. Only drain still delivers it.
+		on_stream_reply(&c, {subject = "reply"}, p)
+		close(&c)
+		c.receiving, c.sending = false, false
+		finish_close(&c)
+		assert(nbio.run() == nil && nbio.num_waiting() == 0)
+		testing.expect_value(t, r, Result{1, 1 if expected == .Cancelled else 0, expected})
+	}
+}

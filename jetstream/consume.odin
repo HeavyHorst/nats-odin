@@ -18,18 +18,19 @@ Consume_Done :: #type proc(c: ^nats.Connection, err: Error, data: rawptr)
 // consumption resumes with a fresh pull if Core reconnects, or completes with
 // Disconnected if the connection closes. A local round timeout or terminal
 // broker status (such as 409 Server Shutdown) ends consumption without retry.
+// A missing opt-in idle heartbeat also ends consumption without retry.
 // Start errors are returned without callbacks. After a successful start,
 // on_done runs exactly once, with nats.Error.Cancelled on an explicit stop.
 // Any description in the callback's error is borrowed for that call.
 consume :: proc(c: ^nats.Connection, stream, consumer: string, batch: int,
 	on_message: Fetch_Handler, on_done: Consume_Done, data: rawptr = nil,
-	expires := time.Second, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (Consume_ID, nats.Error) {
+	expires := time.Second, timeout := DEFAULT_TIMEOUT, route: Route = {}, idle_heartbeat: time.Duration = 0) -> (Consume_ID, nats.Error) {
 	if c == nil || !valid_name(stream) || !valid_name(consumer) || batch <= 0 || batch > MAX_BATCH ||
 		on_message == nil || on_done == nil || expires <= 0 || timeout <= expires { return 0, .Invalid_Argument }
 	if c.state != .Ready { return 0, .Invalid_State }
 	if consume_serial == max(Consume_ID) { return 0, .Backpressure }
 	p := new_clone(Consume_State{c = c, stream = strings.clone(stream), consumer = strings.clone(consumer),
-		batch = batch, expires = expires, timeout = timeout, on_message = on_message, on_done = on_done,
+		batch = batch, expires = expires, timeout = timeout, idle_heartbeat = idle_heartbeat, on_message = on_message, on_done = on_done,
 		data = data, allocator = context.allocator, route = route})
 	if err := start_consume_round(p); err != .None { free_consume(p); return 0, err }
 	consume_serial += 1
@@ -63,7 +64,7 @@ consume_stop :: proc(c: ^nats.Connection, id: Consume_ID) -> nats.Error {
 	stream, consumer: string,
 	route: Route,
 	batch: int,
-	expires, timeout: time.Duration,
+	expires, timeout, idle_heartbeat: time.Duration,
 	on_message: Fetch_Handler,
 	on_done: Consume_Done,
 	data: rawptr,
@@ -82,7 +83,7 @@ start_consume_round :: proc(p: ^Consume_State) -> nats.Error {
 	p.phase = .Starting
 	deadline := time.tick_add(time.tick_now(), p.timeout)
 	pull, err := fetch_batch(p.c, p.stream, p.consumer, p.batch, deadline, on_consume_message, on_consume_round_done,
-		p, no_wait = false, broker_expiry = p.expires, confirmed_end = true, route = p.route)
+		p, no_wait = false, broker_expiry = p.expires, confirmed_end = true, route = p.route, idle_heartbeat = p.idle_heartbeat)
 	p.pull = pull
 	if err == .None { p.phase = .Pulling }
 	return err
@@ -99,6 +100,7 @@ on_consume_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr)
 		_ = cancel_fetch(c, p.pull)
 		return
 	}
+	if p.idle_heartbeat > 0 { nats.set_reply_stream_idle(c, nats.Subscription_ID(p.pull), true) }
 	p.on_message(c, msg, p.data)
 }
 

@@ -247,6 +247,13 @@ the pull expires, is cancelled, or loses its connection. `.Exhausted` is normal
 for incomplete No-Wait pulls; `.Failed` carries transport or broker details.
 Use `fetch_until` for an absolute monotonic deadline.
 
+For a waiting pull, set `idle_heartbeat` to detect inactivity even when Core
+is still connected. The interval must be strictly less than half the broker's
+round expiry; zero (the default) disables the check. Two intervals without an
+idle heartbeat or valid delivery end the round with `Client_Error.No_Heartbeat`.
+The hard local deadline still applies. The broker can also drop heartbeat-enabled
+requests when `MaxWaiting` is full, so this error does not diagnose the cause.
+
 `cancel_fetch` stops local delivery; the broker may already have sent messages
 that will be redelivered if they are not acknowledged. Reconnect neither
 replays an outstanding `fetch` nor retries a publish that lost its PubAck. If the
@@ -261,6 +268,9 @@ It renews after confirmed broker expiry. If transport loss interrupts a pull,
 it issues a fresh pull when Core reconnects. A local round timeout, terminal
 close, or terminal broker status (such as `409 Server Shutdown`, which may
 arrive before transport loss during a graceful restart) ends consumption.
+`consume` and `messages_next` also accept `idle_heartbeat`. Unlike Go's
+`Consume`, Odin reports `No_Heartbeat` without sending a replacement pull or
+forcing a reconnect. A later explicit `messages_next` can reuse the iterator.
 Acknowledge messages as with `fetch`; call `consume_stop` to stop local delivery
 without deleting the consumer, including while waiting for reconnect.
 

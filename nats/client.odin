@@ -17,6 +17,7 @@ Error :: enum {
 	Protocol, Server_Error, Unsupported_Server, Payload_Too_Large, Backpressure, Authentication,
 	TLS,
 	No_Responders, Cancelled, Permission_Violation, Max_Subscriptions, Slow_Consumer, Authentication_Expired,
+	Reply_Idle_Timeout,
 }
 Subscription_ID :: distinct u64
 Message :: struct {

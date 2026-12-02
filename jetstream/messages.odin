@@ -21,7 +21,7 @@ Messages :: struct {
 // terminal broker status is returned as an error, not retried. timeout is per
 // pull round, not an overall deadline. No messages are prefetched between calls.
 messages_next :: proc(it: ^Messages, handler: Messages_Handler, data: rawptr = nil,
-	expires := time.Second, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	expires := time.Second, timeout := DEFAULT_TIMEOUT, idle_heartbeat: time.Duration = 0) -> nats.Error {
 	if it.pending != 0 { return .Invalid_State }
 	if handler == nil { return .Invalid_Argument }
 	Pending :: struct {
@@ -46,7 +46,7 @@ messages_next :: proc(it: ^Messages, handler: Messages_Handler, data: rawptr = n
 		if p.delivered { return }
 		p.it.pending = 0
 		p.handler(c, {}, err, p.data)
-	}, p, expires, timeout, it.route)
+	}, p, expires, timeout, it.route, idle_heartbeat)
 	if err != .None { free(p); return err }
 	it.pending = id
 	return .None

@@ -12,7 +12,7 @@ import "core:time"
 Error :: union { nats.Error, API_Error, Status, Client_Error, KV_Error }
 API_Error :: struct { code, err_code: int, description: string }
 Status :: struct { code: int, description: string }
-Client_Error :: enum { Invalid_Response, Message_TTL_Not_Supported, Not_Push_Durable, Push_Group_Mismatch, Push_Already_Bound }
+Client_Error :: enum { Invalid_Response, Message_TTL_Not_Supported, Not_Push_Durable, Push_Group_Mismatch, Push_Already_Bound, No_Heartbeat }
 DEFAULT_TIMEOUT :: 5 * time.Second
 
 Storage :: enum { File, Memory }

@@ -14,6 +14,8 @@ import "core:time"
 	connection: ^Connection,
 	sid: Subscription_ID,
 	deadline: time.Tick,
+	idle_at: time.Tick,
+	idle_timeout: time.Duration,
 	timer: ^nbio.Operation,
 	on_message: Message_Handler,
 	on_done: Flush_Handler,
@@ -26,10 +28,11 @@ import "core:time"
 // Send a request whose replies are routed by subscription ID, not by message
 // subject. The subscription exists only on this socket. Call end_reply_stream
 // to complete it early; otherwise it ends at deadline or disconnect.
+// An optional idle timeout is refreshed explicitly with set_reply_stream_idle.
 request_replies_until :: proc(c: ^Connection, subject: string, payload: []byte, deadline: time.Tick,
-	on_message: Message_Handler, on_done: Flush_Handler, data: rawptr = nil) -> (Subscription_ID, Error) {
+	on_message: Message_Handler, on_done: Flush_Handler, data: rawptr = nil, idle_timeout: time.Duration = 0) -> (Subscription_ID, Error) {
 	if c.state != .Ready || c.drain_phase != .None { return 0, .Invalid_State }
-	if on_message == nil || on_done == nil || !valid_subject(subject, false) { return 0, .Invalid_Argument }
+	if on_message == nil || on_done == nil || idle_timeout < 0 || !valid_subject(subject, false) { return 0, .Invalid_Argument }
 	if len(payload) > c.max_payload { return 0, .Payload_Too_Large }
 	if time.tick_diff(time.tick_now(), deadline) <= 0 { return 0, .Timeout }
 	if c.reply_streams == MAX_REPLY_STREAMS || len(c.subscriptions) == MAX_SUBSCRIPTIONS || c.next_sid == max(Subscription_ID) {
@@ -54,10 +57,22 @@ request_replies_until :: proc(c: ^Connection, subject: string, payload: []byte, 
 	c.statistics.out_messages += 1
 	c.statistics.out_bytes += u64(len(payload))
 	p := new_clone(Pending_Reply_Stream{connection = c, sid = sid, deadline = deadline, on_message = on_message,
-		on_done = on_done, data = data, allocator = context.allocator})
+		on_done = on_done, data = data, allocator = context.allocator, idle_timeout = idle_timeout})
 	c.subscriptions[sid] = {handler = on_stream_reply, user_data = p, reply_stream = p}
-	p.timer = nbio.timeout_poly(timer_delay(max(time.Nanosecond, time.tick_diff(time.tick_now(), deadline))), p, on_reply_stream_timeout)
+	now := time.tick_now()
+	if idle_timeout > 0 { p.idle_at = time.tick_add(now, idle_timeout) }
+	arm_reply_stream_timer(p, now)
 	return sid, .None
+}
+
+// Refresh (true) or disable (false) an existing reply stream's idle deadline.
+// The timer may wake at the previous deadline and recheck the current one.
+set_reply_stream_idle :: proc(c: ^Connection, sid: Subscription_ID, active: bool) {
+	sub, ok := c.subscriptions[sid]
+	if !ok || sub.reply_stream == nil { return }
+	p := sub.reply_stream
+	if !active { p.idle_timeout = 0 }
+	else if p.idle_timeout > 0 { p.idle_at = time.tick_add(time.tick_now(), p.idle_timeout) }
 }
 
 end_reply_stream :: proc(c: ^Connection, sid: Subscription_ID, reason: Error) -> Error {
@@ -71,7 +86,7 @@ end_reply_stream :: proc(c: ^Connection, sid: Subscription_ID, reason: Error) ->
 @(private)
 on_stream_reply :: proc(c: ^Connection, msg: Message, data: rawptr) {
 	p := (^Pending_Reply_Stream)(data)
-	if time.tick_diff(time.tick_now(), p.deadline) <= 0 { finish_reply_stream(p, .Timeout); return }
+	if err := reply_stream_timeout(p, time.tick_now()); err != .None { finish_reply_stream(p, err); return }
 	p.dispatching = true
 	p.on_message(c, msg, p.data)
 	p.dispatching = false
@@ -81,11 +96,26 @@ on_stream_reply :: proc(c: ^Connection, msg: Message, data: rawptr) {
 @(private)
 on_reply_stream_timeout :: proc(_: ^nbio.Operation, p: ^Pending_Reply_Stream) {
 	p.timer = nil
-	if remaining := time.tick_diff(time.tick_now(), p.deadline); remaining > 0 {
-		p.timer = nbio.timeout_poly(timer_delay(remaining), p, on_reply_stream_timeout)
-		return
+	now := time.tick_now()
+	if err := reply_stream_timeout(p, now); err != .None { finish_reply_stream(p, err) }
+	else { arm_reply_stream_timer(p, now) }
+}
+
+@(private)
+reply_stream_timeout :: proc(p: ^Pending_Reply_Stream, now: time.Tick) -> Error {
+	if time.tick_diff(now, p.deadline) <= 0 { return .Timeout }
+	if p.idle_timeout > 0 && time.tick_diff(now, p.idle_at) <= 0 {
+		if _, active := delivery_session(p.connection); active { return .Reply_Idle_Timeout }
+		p.idle_timeout = 0
 	}
-	finish_reply_stream(p, .Timeout)
+	return .None
+}
+
+@(private)
+arm_reply_stream_timer :: proc(p: ^Pending_Reply_Stream, now: time.Tick) {
+	remaining := time.tick_diff(now, p.deadline)
+	if p.idle_timeout > 0 { remaining = min(remaining, time.tick_diff(now, p.idle_at)) }
+	p.timer = nbio.timeout_poly(timer_delay(max(time.Nanosecond, remaining)), p, on_reply_stream_timeout)
 }
 
 @(private)

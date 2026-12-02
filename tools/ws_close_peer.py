@@ -1,6 +1,7 @@
 """Loopback peer for WebSocket control-frame and NATS handshake ordering."""
 import base64
 import hashlib
+import json
 import socket
 import ssl
 import sys
@@ -57,6 +58,7 @@ def run(conn, shutdown):
             assert sub.startswith(b"SUB _INBOX.") and not end
             assert pub.split() == [b"PUB", b"$JS.API.CONSUMER.MSG.NEXT.CONSUME_PROBE.CONTINUOUS",
                                    inbox, str(len(body)).encode()]
+            assert json.loads(body)["idle_heartbeat"] == 250_000_000
             if shutdown == "pull-close":
                 conn.sendall(frame(2, b"-ERR 'User Authentication Expired'\r\n"))
                 # Do not send Close: the client handshake timer must outlast the pull deadline.
