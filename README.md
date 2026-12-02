@@ -129,6 +129,9 @@ gets `.No_Responders` immediately. A subscriber that does not reply yields
 fails pending requests with `.Disconnected`; requests are not replayed. Late
 or duplicate replies are ignored. Up to 1,024 requests share one inbox
 subscription per connection. On the responder side, publish to `message.reply`.
+The first request (including one made through JetStream) creates the shared
+inbox and request bookkeeping with the current allocator. Keep that allocator
+valid until the connection reaches `.Closed`, even if the request is cancelled.
 
 `connect` and `flush` also take relative timeouts. `publish` alone only queues
 bytes; use `flush` to wait for server processing or `request` to wait for a reply.
@@ -271,9 +274,16 @@ permissions, allow the broker's `$JS.FC.>` reply subjects.
 Set `deliver_group` to share a push consumer among competing workers. Each
 worker binds with the same delivery subject and group. As with Go's JetStream
 queue subscriptions, leave `idle_heartbeat` and `flow_control` unset for groups.
-`push_start` does not check the binding against the broker. For an existing
-durable, pass the `Consumer_Info.config` returned by `consumer_info`. A worker
-with the wrong group can receive an extra copy once the correct group is active.
+For an existing durable, use `push_bind` with its stream, consumer name and
+expected group (empty for an ungrouped consumer). It looks up the durable and
+uses the broker's delivery subject and heartbeat settings. A mismatch is
+reported via the bind callback without subscribing. The check is not atomic
+with subscription; serialize config changes and ungrouped binds. Success means
+the client queued `SUB`, not that the broker accepted it. Subscription permission
+errors are reported through `nats.set_server_error_handler`. Reconnect replays
+the subscription without rechecking the durable or whether another worker bound
+to it while offline. `push_start` remains unchecked for subscribing before
+consumer creation.
 Preserve `deliver_group` on update and upsert, and create a new durable to switch
 groups. NATS Server 2.15.3 can accept a group change but keep waiting for
 subscribers in the old group.

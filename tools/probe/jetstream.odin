@@ -3,6 +3,7 @@ package main
 import js "../../jetstream"
 import "../../nats"
 import "core:fmt"
+import "core:mem"
 import "core:nbio"
 import "core:net"
 import "core:strings"
@@ -251,21 +252,23 @@ integration_jetstream_push :: proc(c: ^nats.Connection) {
 	_, err := js.stream_create(c, {name = Stream, subjects = {Subject}, storage = .Memory}, proc(_: ^nats.Connection, _: js.Stream_Info, e: js.Error, data: rawptr) { js_result(data, e) }, &r)
 	assert(err == .None)
 	js_wait(&r)
-	State :: struct { acked, timeouts: int }
+	State :: struct { acked, timeouts: int, bound: bool }
 	s: State
 	binding: js.Push_Binding
 	config := js.Consumer_Config{name = Reader, deliver_subject = Deliver, flow_control = true, idle_heartbeat = 100 * time.Millisecond}
-	assert(js.push_start(&binding, c, config, proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+	on_message := proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		assert((^State)(data).bound)
 		assert(len(msg.data) == 600 * 1024 && msg.data[0] == 42 && msg.data[len(msg.data)-1] == 99)
 		_, ack_err := js.ack_confirmed(c, msg.reply, proc(_: ^nats.Connection, err: js.Error, data: rawptr) {
 			assert(err == nil)
 			(^State)(data).acked += 1
 		}, data)
 		assert(ack_err == .None)
-	}, proc(_: ^nats.Connection, err: nats.Error, data: rawptr) {
+	}
+	on_timeout := proc(_: ^nats.Connection, err: nats.Error, data: rawptr) {
 		assert(err == .Timeout)
 		(^State)(data).timeouts += 1
-	}, &s) == .None)
+	}
 	flow_replied := false
 	sid, sub_err := nats.subscribe(c, "$JS.FC.>", proc(_: ^nats.Connection, msg: nats.Message, data: rawptr) {
 		assert(len(msg.data) == 0 && msg.headers == "" && msg.reply == "")
@@ -285,6 +288,13 @@ integration_jetstream_push :: proc(c: ^nats.Connection) {
 	_, err = js.consumer_create(c, Stream, config, info, &r)
 	assert(err == .None)
 	js_wait(&r)
+	_, err = js.push_bind(&binding, c, Stream, Reader, "", on_message, on_timeout,
+		proc(_: ^nats.Connection, e: js.Error, data: rawptr) {
+			s := (^State)(data)
+			assert(e == nil && !s.bound)
+			s.bound = true
+		}, &s)
+	assert(err == .None && nbio.run_until(&s.bound) == nil && s.bound)
 	// Cross the broker's initial flow-control window.
 	payload := make([]byte, 600 * 1024)
 	defer delete(payload)
@@ -306,19 +316,54 @@ integration_jetstream_push :: proc(c: ^nats.Connection) {
 	assert(s.acked == 4 && flow_replied && s.timeouts == 0)
 	assert(nats.unsubscribe(c, sid) == .None)
 
+	probe: js.Push_Binding
+	no_delivery := proc(_: ^nats.Connection, _: nats.Message, _: rawptr) { panic("rejected bind received data") }
+	r = {}
+	_, err = js.push_bind(&probe, c, Stream, Reader, "", no_delivery, nil,
+		proc(_: ^nats.Connection, e: js.Error, data: rawptr) {
+			assert(e == js.Error(js.Client_Error.Push_Already_Bound))
+			js_result(data, nil)
+		}, &r)
+	assert(err == .None)
+	js_wait(&r)
+	// The request inbox was warmed above. Only per-bind allocations belong to this tracker.
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	Cancel_Probe :: struct { tracker: ^mem.Tracking_Allocator, calls: int }
+	cancelled := Cancel_Probe{tracker = &tracker}
+	cancel_id: nats.Request_ID
+	{
+		context.allocator = mem.tracking_allocator(&tracker)
+		cancel_id, err = js.push_bind(&probe, c, Stream, Reader, "", no_delivery, nil,
+			proc(_: ^nats.Connection, e: js.Error, data: rawptr) {
+				p := (^Cancel_Probe)(data)
+				p.calls += 1
+				assert(e == js.Error(nats.Error.Cancelled))
+				assert(len(p.tracker.allocation_map) == 0, "bind allocations must be released before callback")
+			}, &cancelled)
+	}
+	assert(cancelled.calls == 0)
+	assert(err == .None && len(tracker.allocation_map) > 0 && nats.cancel_request(c, cancel_id) == .None)
+	assert(cancelled.calls == 1)
+	assert(js.push_stop(&probe) == .None)
+
 	queue := js.Consumer_Config{name = "QUEUE_READER", deliver_subject = "probe.push.queue", deliver_group = "workers"}
 	queued: [5]int
 	worker: [2]js.Push_Binding
+	Worker_State :: struct { queued: ^[5]int, bound: bool }
+	workers := [2]Worker_State{{queued = &queued}, {queued = &queued}}
 	receive := proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		w := (^Worker_State)(data)
+		assert(w.bound)
 		id := int(msg.data[1])
 		assert(id >= 0 && id < 5)
-		(^[5]int)(data)[id] += 1
+		w.queued[id] += 1
 		assert(js.ack(c, msg.reply) == .None)
 	}
 	invalid := queue
 	invalid.idle_heartbeat = config.idle_heartbeat
-	assert(js.push_start(&worker[0], c, invalid, receive, nil, &queued) == .Invalid_Argument)
-	for &member in worker { assert(js.push_start(&member, c, queue, receive, nil, &queued) == .None) }
+	assert(js.push_start(&worker[0], c, invalid, receive, nil, &workers[0]) == .Invalid_Argument)
 	queue_info := proc(_: ^nats.Connection, value: js.Consumer_Info, e: js.Error, data: rawptr) {
 		assert(e == nil && value.config.deliver_group == "workers")
 		js_result(data, e)
@@ -329,6 +374,27 @@ integration_jetstream_push :: proc(c: ^nats.Connection) {
 	_, err = js.consumer_create(c, Stream, queue, queue_info, &r)
 	assert(err == .None)
 	js_wait(&r)
+	for group in ([2]string{"wrong-workers", ""}) {
+		r = {}
+		_, err = js.push_bind(&worker[0], c, Stream, queue.name, group, no_delivery, nil,
+			proc(_: ^nats.Connection, e: js.Error, data: rawptr) {
+				assert(e == js.Error(js.Client_Error.Push_Group_Mismatch))
+				js_result(data, nil)
+			}, &r)
+		assert(err == .None)
+		js_wait(&r)
+	}
+	for &member, i in worker {
+		id, start_err := js.push_bind(&member, c, Stream, queue.name, queue.deliver_group, receive, nil,
+			proc(_: ^nats.Connection, e: js.Error, data: rawptr) {
+				w := (^Worker_State)(data)
+				assert(e == nil && !w.bound)
+				w.bound = true
+			}, &workers[i])
+		assert(id != 0 && start_err == .None)
+		assert(js.push_start(&member, c, queue, receive, nil, &workers[i]) == .Invalid_State)
+		assert(nbio.run_until(&workers[i].bound) == nil && workers[i].bound)
+	}
 	Updated_Ack_Wait :: 7 * time.Second
 	queue.ack_wait = Updated_Ack_Wait
 	r = {}
@@ -362,6 +428,7 @@ integration_jetstream_push :: proc(c: ^nats.Connection) {
 	started = time.tick_now()
 	for time.tick_since(started) < 450 * time.Millisecond { assert(nbio.tick(time.Millisecond) == nil) }
 	assert(s.timeouts == 1)
+	assert(cancelled.calls == 1, "the cancelled bind must not complete again while processing broker traffic")
 	assert(js.push_stop(&binding) == .None)
 	fmt.println("PASS: push delivery, queue competition, confirmed ACK, flow-control reply and idle heartbeat timeout")
 }

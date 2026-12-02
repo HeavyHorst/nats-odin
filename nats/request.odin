@@ -3,6 +3,7 @@ package nats
 import "core:crypto"
 import "core:encoding/hex"
 import "core:fmt"
+import "core:mem"
 import "core:nbio"
 import "core:strings"
 import "core:time"
@@ -18,15 +19,18 @@ Request_Handler :: #type proc(c: ^Connection, message: Message, err: Error, user
 	user_data: rawptr,
 	timer: ^nbio.Operation,
 	deadline: time.Tick,
+	allocator: mem.Allocator,
 }
 
 // Wait for one reply, up to timeout. The callback borrows the reply for its duration.
+// The allocator used to initialize the shared inbox must remain valid through .Closed.
 request :: proc(c: ^Connection, subject: string, data: []byte, handler: Request_Handler, user_data: rawptr = nil, timeout := 5 * time.Second, headers: []Header = nil) -> (Request_ID, Error) {
 	if timeout <= 0 { return 0, .Invalid_Argument }
 	return request_until(c, subject, data, time.tick_add(time.tick_now(), timeout), handler, user_data, headers)
 }
 
 // An expired deadline returns .Timeout without sending anything or running the callback.
+// The allocator used to initialize the shared inbox must remain valid through .Closed.
 request_until :: proc(c: ^Connection, subject: string, data: []byte, deadline: time.Tick, handler: Request_Handler, user_data: rawptr = nil, headers: []Header = nil) -> (Request_ID, Error) {
 	if c.state != .Ready || c.drain_phase != .None { return 0, .Invalid_State }
 	if handler == nil || !valid_subject(subject, false) { return 0, .Invalid_Argument }
@@ -56,7 +60,8 @@ request_until :: proc(c: ^Connection, subject: string, data: []byte, deadline: t
 	reply := fmt.bprintf(buf[:], "%s%d", c.inbox, id)
 	if err := publish(c, subject, data, reply, headers); err != .None { return 0, err }
 	c.request_id = id
-	pending := new_clone(Pending_Request{connection = c, id = id, handler = handler, user_data = user_data, deadline = deadline})
+	pending := new_clone(Pending_Request{connection = c, id = id, handler = handler, user_data = user_data,
+		deadline = deadline, allocator = context.allocator})
 	c.requests[id] = pending
 	pending.timer = nbio.timeout_poly(timer_delay(max(time.Nanosecond, time.tick_diff(time.tick_now(), deadline))), pending, on_request_timeout)
 	return id, .None
@@ -104,7 +109,7 @@ complete_request :: proc(pending: ^Pending_Request, msg: Message, err: Error) {
 	delete_key(&c.requests, pending.id)
 	if pending.timer != nil { nbio.remove(pending.timer) }
 	handler, user_data := pending.handler, pending.user_data
-	free(pending)
+	free(pending, pending.allocator)
 	handler(c, msg, err, user_data)
 }
 

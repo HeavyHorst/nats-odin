@@ -12,7 +12,7 @@ import "core:time"
 Error :: union { nats.Error, API_Error, Status, Client_Error, KV_Error }
 API_Error :: struct { code, err_code: int, description: string }
 Status :: struct { code: int, description: string }
-Client_Error :: enum { Invalid_Response, Message_TTL_Not_Supported }
+Client_Error :: enum { Invalid_Response, Message_TTL_Not_Supported, Not_Push_Durable, Push_Group_Mismatch, Push_Already_Bound }
 DEFAULT_TIMEOUT :: 5 * time.Second
 
 Storage :: enum { File, Memory }
@@ -69,11 +69,13 @@ Consumer_Config :: struct {
 	deliver_group: string, // Optional Core queue for push delivery; preserve on update.
 	flow_control: bool,
 	idle_heartbeat: time.Duration,
+	durable_name: string, // Broker readback; creation uses name.
 }
 Consumer_Info :: struct {
 	stream_name, name: string,
 	num_ack_pending, num_pending, num_redelivered: u64,
 	config: Consumer_Config,
+	push_bound: bool,
 }
 Pub_Ack :: struct {
 	stream: string,
