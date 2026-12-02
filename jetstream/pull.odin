@@ -310,15 +310,35 @@ pull_metadata :: proc(subject: string) -> (meta: Pull_Metadata, ok: bool) {
 }
 
 ack :: proc(c: ^nats.Connection, ack_subject: string) -> nats.Error {
-	if !valid_ack(ack_subject) { return .Invalid_Argument }
-	if c.state != .Ready { return .Invalid_State }
-	return nats.publish(c, ack_subject, transmute([]byte)string("+ACK"))
+	return publish_ack(c, ack_subject, "+ACK")
 }
 
 nak :: proc(c: ^nats.Connection, ack_subject: string) -> nats.Error {
+	return publish_ack(c, ack_subject, "-NAK")
+}
+
+// Schedules redelivery after a positive delay instead of immediately.
+nak_with_delay :: proc(c: ^nats.Connection, ack_subject: string, delay: time.Duration) -> nats.Error {
+	if delay <= 0 { return .Invalid_Argument }
+	buf: [48]byte
+	return publish_ack(c, ack_subject, fmt.bprintf(buf[:], `%s%d}`, `-NAK {"delay":`, i64(delay)))
+}
+
+// Resets the broker's acknowledgement timer without settling the message.
+in_progress :: proc(c: ^nats.Connection, ack_subject: string) -> nats.Error {
+	return publish_ack(c, ack_subject, "+WPI")
+}
+
+// Tells this consumer to stop redelivering the message.
+term :: proc(c: ^nats.Connection, ack_subject: string) -> nats.Error {
+	return publish_ack(c, ack_subject, "+TERM")
+}
+
+@(private)
+publish_ack :: proc(c: ^nats.Connection, ack_subject, payload: string) -> nats.Error {
 	if !valid_ack(ack_subject) { return .Invalid_Argument }
 	if c.state != .Ready { return .Invalid_State }
-	return nats.publish(c, ack_subject, transmute([]byte)string("-NAK"))
+	return nats.publish(c, ack_subject, transmute([]byte)payload)
 }
 
 Ack_Handler :: #type proc(c: ^nats.Connection, err: Error, data: rawptr)
@@ -326,11 +346,11 @@ Ack_Handler :: #type proc(c: ^nats.Connection, err: Error, data: rawptr)
 ack_confirmed :: proc(c: ^nats.Connection, ack_subject: string, handler: Ack_Handler, data: rawptr = nil,
 	timeout := DEFAULT_TIMEOUT) -> (nats.Request_ID, nats.Error) {
 	if !valid_ack(ack_subject) || handler == nil { return 0, .Invalid_Argument }
-	Pending_Ack :: struct { handler: Ack_Handler, data: rawptr }
-	p := new_clone(Pending_Ack{handler, data})
+	Pending_Ack :: struct { handler: Ack_Handler, data: rawptr, allocator: mem.Allocator }
+	p := new_clone(Pending_Ack{handler, data, context.allocator})
 	id, err := nats.request(c, ack_subject, transmute([]byte)string("+ACK"), proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
 		p := (^Pending_Ack)(data)^
-		free((^Pending_Ack)(data))
+		free((^Pending_Ack)(data), p.allocator)
 		if err != .None { p.handler(c, err, p.data); return }
 		if status, found := wire_status(msg); found { p.handler(c, status, p.data); return }
 		if len(msg.data) != 0 || msg.headers != "" || msg.reply != "" { p.handler(c, Client_Error.Invalid_Response, p.data); return }

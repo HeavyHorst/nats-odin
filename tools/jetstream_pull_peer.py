@@ -12,6 +12,9 @@ def serve(conn, version):
     conn.sendall(f'INFO {{"version":"{version}","max_payload":1048576,"headers":true}}\r\n'.encode())
     subs = {}
     seen = []
+    ack_payloads = [b"+ACK", b"-NAK", b'-NAK {"delay":37000001}',
+                    b'-NAK {"delay":2100000000}', b"+WPI", b"+TERM"]
+    ack_calls = 0
     with conn.makefile("rb") as stream:
         for line in stream:
             command, *args = line.decode().split()
@@ -29,6 +32,21 @@ def serve(conn, version):
             subject, *reply, size = args
             payload = stream.read(int(size))
             assert stream.read(2) == b"\r\n"
+            if subject == "probe.ack.prime" or subject == "$JS.ACK.PULL_PROBE.WIRE.1.1.1.1.0":
+                assert version == "2.11.9"
+                if subject == "probe.ack.prime":
+                    assert ack_calls == len(ack_payloads) and not payload
+                elif ack_calls < len(ack_payloads):
+                    assert not reply and payload == ack_payloads[ack_calls], (ack_calls, payload)
+                    ack_calls += 1
+                    continue
+                else:
+                    assert ack_calls < len(ack_payloads) + 2 and payload == b"+ACK"
+                    ack_calls += 1
+                inbox, = reply
+                wildcard, = (key for key in subs if key.endswith("*") and inbox.startswith(key[:-1]))
+                conn.sendall(f"MSG {inbox} {subs[wildcard]} 0\r\n\r\n".encode())
+                continue
             if subject.startswith("$JS.ACK."):
                 assert not reply and payload == b"+ACK"
                 continue
@@ -145,6 +163,7 @@ def serve(conn, version):
                 conn.shutdown(socket.SHUT_WR)
             else:
                 raise AssertionError(consumer)
+    assert ack_calls == (0 if version == "2.11.8" else len(ack_payloads) + 2), ack_calls
     assert seen == (["OLD"] if version == "2.11.8" else [
         "SILENT", "SILENT_CAPPED", "WRONG_STREAM", "WRONG_CONSUMER", "LEGACY_ACK", "ITERATOR", "ITERATOR",
         "COMPLETE", "PARTIAL", "EXACT", "MISSING", "DUPLICATE", "SIGNED", "OVERFLOW", "TOO_BIG", "WRONG_ZERO",

@@ -266,8 +266,9 @@ does not diagnose the cause.
 that will be redelivered if they are not acknowledged. Reconnect neither
 replays an outstanding `fetch` nor retries a publish that lost its PubAck. If the
 outcome of a publish is unknown, retry with the same message ID within the
-stream's deduplication window. `ack` and `nak` only queue writes; use
-`ack_confirmed` to wait for the broker's reply. Delivery is at-least-once.
+stream's deduplication window. `ack`, `nak`, `nak_with_delay`, `in_progress`
+and `term` only queue writes; use `ack_confirmed` to wait for the broker's
+reply. Delivery is at-least-once.
 
 Use `consume` for continuous callback delivery from an existing pull consumer.
 It renews after confirmed broker expiry. If transport loss interrupts a pull,
