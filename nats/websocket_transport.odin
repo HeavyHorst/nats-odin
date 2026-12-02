@@ -57,10 +57,13 @@ receive_transport :: proc(c: ^Connection, input: []byte) {
 		case .Ping, .Close:
 			// Enqueue control frames raw, without wrapping them in a binary frame.
 			closing := frame.opcode == .Close
+			if closing && c.ws.phase == .Open {
+				ws_await_close(c, .Disconnected)
+				if c.state == .Closing || c.ws == nil { return }
+			}
 			pong, encode_err := ws_encode_frame(c.ws.outgoing, frame.payload, .Close if closing else .Pong)
 			assert(encode_err == .None)
 			if closing {
-				if c.ws.phase == .Open { ws_await_close(c, .Disconnected) }
 				c.ws.phase = .Echo_Close
 			} else if len(pong) > cap(c.pending) - len(c.pending) - len(c.in_flight) - c.reply_streams * REPLY_UNSUB_RESERVE { stop(c, .Backpressure); return }
 			append(&c.pending, ..pong)
@@ -79,6 +82,7 @@ ws_stopping :: proc(c: ^Connection) -> bool {
 @(private)
 ws_await_close :: proc(c: ^Connection, reason: Error) {
 	assert(c.ws.phase == .Open && reason != .None)
+	cutoff := time.tick_now()
 	c.ws.phase, c.ws.close_reason = .Await_Close, reason
 	// Preserve any partially sent frame, but do not send queued application data.
 	if c.wipe_pending { crypto.zero_explicit(raw_data(c.pending), len(c.pending)) }
@@ -86,8 +90,11 @@ ws_await_close :: proc(c: ^Connection, reason: Error) {
 	clear(&c.pending)
 	clear_deadline(c)
 	clear_heartbeat_timer(c)
-	c.deadline_at = time.tick_add(time.tick_now(), time.Second)
+	c.deadline_at = time.tick_add(cutoff, time.Second)
 	c.deadline = nbio.timeout_poly(timer_delay(time.Second), c, on_timeout)
+	// No more NATS deliveries can arrive on this socket. A pull whose local
+	// deadline already expired still times out; otherwise the transport won.
+	fail_reply_streams(c, cutoff)
 }
 
 @(private)

@@ -14,8 +14,10 @@ Consume_Done :: #type proc(c: ^nats.Connection, err: Error, data: rawptr)
 //
 // expires is the broker's limit for each round. timeout is that round's local
 // deadline, measured from submission on a monotonic clock, and must be longer
-// than expires. A confirmed broker expiry renews the pull; a local timeout or
-// lost connection ends consumption. Core reconnect does not restart it.
+// than expires. A confirmed broker expiry renews the pull. On transport loss,
+// consumption resumes with a fresh pull if Core reconnects, or completes with
+// Disconnected if the connection closes. A local round timeout or terminal
+// broker status (such as 409 Server Shutdown) ends consumption without retry.
 // Start errors are returned without callbacks. After a successful start,
 // on_done runs exactly once, with nats.Error.Cancelled on an explicit stop.
 // Any description in the callback's error is borrowed for that call.
@@ -42,9 +44,19 @@ consume :: proc(c: ^nats.Connection, stream, consumer: string, batch: int,
 consume_stop :: proc(c: ^nats.Connection, id: Consume_ID) -> nats.Error {
 	p, found := consumes[id]
 	if !found || p.c != c { return .Invalid_Argument }
-	return cancel_fetch(c, p.pull)
+	switch p.phase {
+	case .Pulling: return cancel_fetch(c, p.pull)
+	case .Waiting:
+		nats.remove_connection_waiter(c, &p.waiter)
+		finish_consume(p, nats.Error.Cancelled)
+	case .Starting:
+		if p.stopped { return .Invalid_Argument }
+		p.stopped = true
+	}
+	return .None
 }
 
+@(private) Consume_Phase :: enum { Starting, Pulling, Waiting }
 @(private) Consume_State :: struct {
 	c: ^nats.Connection,
 	id: Consume_ID,
@@ -57,7 +69,9 @@ consume_stop :: proc(c: ^nats.Connection, id: Consume_ID) -> nats.Error {
 	data: rawptr,
 	allocator: runtime.Allocator,
 	pull: Fetch_ID,
-	invalid_response: bool,
+	phase: Consume_Phase,
+	waiter: nats.Connection_Waiter,
+	invalid_response, stopped: bool,
 }
 
 @(private, thread_local) consumes: map[Consume_ID]^Consume_State
@@ -65,10 +79,12 @@ consume_stop :: proc(c: ^nats.Connection, id: Consume_ID) -> nats.Error {
 
 @(private)
 start_consume_round :: proc(p: ^Consume_State) -> nats.Error {
+	p.phase = .Starting
 	deadline := time.tick_add(time.tick_now(), p.timeout)
 	pull, err := fetch_batch(p.c, p.stream, p.consumer, p.batch, deadline, on_consume_message, on_consume_round_done,
 		p, no_wait = false, broker_expiry = p.expires, confirmed_end = true, route = p.route)
 	p.pull = pull
+	if err == .None { p.phase = .Pulling }
 	return err
 }
 
@@ -95,13 +111,39 @@ on_consume_round_done :: proc(c: ^nats.Connection, result: Fetch_Result, data: r
 	if err == nil {
 		// The completed round was removed before starting its replacement.
 		// For a waiting pull with no byte limit, Exhausted means broker expiry.
-		start_err := start_consume_round(p)
-		if start_err == .None { return }
-		err = start_err
+		if _, active := nats.delivery_session(c); active {
+			err = start_consume_round(p)
+			if p.stopped {
+				if err == nats.Error.None { _ = cancel_fetch(c, p.pull) }
+				else { finish_consume(p, nats.Error.Cancelled) }
+				return
+			}
+			if err == nats.Error.None { return }
+		} else { err = nats.Error.Disconnected }
 	}
+	_, active := nats.delivery_session(c)
+	if err == nats.Error.Disconnected && !active && c.state != .Closed {
+		p.phase = .Waiting
+		p.waiter = {data = p, handler = proc(c: ^nats.Connection, ready: bool, data: rawptr) {
+			p := (^Consume_State)(data)
+			if !ready { finish_consume(p, nats.Error.Disconnected); return }
+			err := start_consume_round(p)
+			if p.stopped {
+				if err == .None { _ = cancel_fetch(c, p.pull) }
+				else { finish_consume(p, nats.Error.Cancelled) }
+			} else if err != .None { finish_consume(p, err) }
+		}}
+		nats.add_connection_waiter(c, &p.waiter)
+		return
+	}
+	finish_consume(p, err)
+}
+
+@(private)
+finish_consume :: proc(p: ^Consume_State, err: Error) {
 	runtime.delete_key(&consumes, p.id)
 	if len(consumes) == 0 { delete(consumes); consumes = nil }
-	on_done, user_data := p.on_done, p.data
+	c, on_done, user_data := p.c, p.on_done, p.data
 	free_consume(p)
 	on_done(c, err, user_data)
 }

@@ -121,6 +121,15 @@ EOF
     cat "$scratch/probe.log"
     if [[ $result != 0 ]]; then cat "$scratch/server.log" >&2; fi
     if [[ $result != 0 ]]; then exit "$result"; fi
+    timeout 15 "$scratch/odin" jetstream-consume-disconnect "$endpoint" >"$scratch/probe.log" 2>&1 &
+    probe_pid=$!
+    wait_for_log CONSUME_WAITING "$scratch/probe.log" "$probe_pid"
+    kill -KILL "$server_pid"
+    wait "$server_pid" 2>/dev/null || true
+    server_pid=
+    wait "$probe_pid" || { cat "$scratch/probe.log" >&2; exit 1; }
+    probe_pid=
+    cat "$scratch/probe.log"
     python3 tools/jetstream_pull_peer.py "$((port + 1))" push >"$scratch/push.log" 2>&1 &
     proxy_pid=$!
     wait_for_log LISTENING "$scratch/push.log" "$proxy_pid"

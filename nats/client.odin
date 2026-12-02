@@ -270,13 +270,7 @@ stop :: proc(c: ^Connection, why: Error) {
 	if was_ready && why != .None { emit_lifecycle(c, .Disconnected, why) }
 	fail_flushes(c, .Disconnected if why == .None else why)
 	fail_requests(c)
-	for c.reply_streams != 0 {
-		for _, sub in c.subscriptions {
-			if sub.reply_stream == nil { continue }
-			finish_reply_stream(sub.reply_stream, .Disconnected)
-			break
-		}
-	}
+	fail_reply_streams(c)
 	finish_close(c)
 }
 

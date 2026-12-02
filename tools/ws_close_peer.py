@@ -37,10 +37,48 @@ def run(conn, shutdown):
         initial_ldm = shutdown == "close"
         ldm = b',"ldm":true'
         conn.sendall(frame(9, b"before INFO") +
-                     frame(2, b'INFO {"max_payload":1048576' + (ldm if initial_ldm else b'') + b'}\r\n'))
+                     frame(2, b'INFO {"max_payload":1048576,"headers":true' + (ldm if initial_ldm else b'') + b'}\r\n'))
         assert receive(10) == b"before INFO"
         connect = receive(2)
         assert connect.endswith(b"PING\r\n") and b'"auth_token":"loopback"' in connect
+        if shutdown.startswith("pull-"):
+            conn.sendall(frame(2, b"PONG\r\n"))
+            assert receive(2) == b"PING\r\n"
+            conn.sendall(frame(2, b"PONG\r\n"))
+            if shutdown == "pull-after-409":
+                # The flush must be the only command after Ready: no replay or fresh pull.
+                assert receive(2) == b"PING\r\n"
+                conn.sendall(frame(2, b"PONG\r\n"))
+                assert stream.read(1) == b""
+                print("PASS: no pull after 409 and reconnect", flush=True)
+                return
+            sub, pub, body, end = receive(2).split(b"\r\n")
+            _, inbox, sid = sub.split()
+            assert sub.startswith(b"SUB _INBOX.") and not end
+            assert pub.split() == [b"PUB", b"$JS.API.CONSUMER.MSG.NEXT.CONSUME_PROBE.CONTINUOUS",
+                                   inbox, str(len(body)).encode()]
+            if shutdown == "pull-close":
+                conn.sendall(frame(2, b"-ERR 'User Authentication Expired'\r\n"))
+                # Do not send Close: the client handshake timer must outlast the pull deadline.
+                assert stream.read(1) == b""
+            elif shutdown == "pull-409":
+                hdr = b"NATS/1.0 409 Server Shutdown\r\n\r\n"
+                size = str(len(hdr)).encode()
+                conn.sendall(frame(2, b"HMSG " + inbox + b" " + sid + b" " + size + b" " + size + b"\r\n" + hdr + b"\r\n"))
+                assert receive(2) == b"UNSUB " + sid + b"\r\n"
+                close_payload = b"\x03\xe8"
+                conn.sendall(frame(8, close_payload))
+                assert receive(8) == close_payload
+                assert stream.read(1) == b""
+            else:
+                ack = b"$JS.ACK.CONSUME_PROBE.CONTINUOUS.1.1.1.1767225600000000000.0"
+                conn.sendall(frame(2, b"MSG jet.consume " + sid + b" " + ack + b" 1\r\nx\r\n"))
+                assert receive(2) == b"UNSUB " + sid + b"\r\n"
+                assert receive(2) == b"PING\r\n"
+                conn.sendall(frame(2, b"PONG\r\n"))
+                assert stream.read(1) == b""
+            print(f"PASS: {shutdown}: expected pull on the wire", flush=True)
+            return
         conn.sendall(frame(2, b'PONG\r\nINFO {"max_payload":0' + (b'' if initial_ldm else ldm) + b'}\r\nINFO {}\r\n'))
         assert receive(2) == b"PING\r\n"
         conn.sendall(frame(2, b"PONG\r\n"))
@@ -78,7 +116,8 @@ with socket.create_server(("127.0.0.1", int(sys.argv[1]))) as server:
     if len(sys.argv) == 4:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(sys.argv[2], sys.argv[3])
-    for shutdown in ("close", "error-close", "timeout", "drain-subscriptions", "drain-writes"):
+    for shutdown in ("close", "error-close", "timeout", "drain-subscriptions", "drain-writes",
+                     "pull-close", "pull-resume", "pull-409", "pull-after-409"):
         conn, _ = server.accept()
         conn.settimeout(5)
         if context is not None:

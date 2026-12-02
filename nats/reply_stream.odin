@@ -3,6 +3,7 @@ package nats
 import "core:crypto"
 import "core:encoding/hex"
 import "core:fmt"
+import "core:mem"
 import "core:nbio"
 import "core:time"
 
@@ -17,6 +18,7 @@ import "core:time"
 	on_message: Message_Handler,
 	on_done: Flush_Handler,
 	data: rawptr,
+	allocator: mem.Allocator,
 	dispatching, ended: bool,
 	reason: Error,
 }
@@ -51,7 +53,8 @@ request_replies_until :: proc(c: ^Connection, subject: string, payload: []byte, 
 	c.reply_streams += 1
 	c.statistics.out_messages += 1
 	c.statistics.out_bytes += u64(len(payload))
-	p := new_clone(Pending_Reply_Stream{connection = c, sid = sid, deadline = deadline, on_message = on_message, on_done = on_done, data = data})
+	p := new_clone(Pending_Reply_Stream{connection = c, sid = sid, deadline = deadline, on_message = on_message,
+		on_done = on_done, data = data, allocator = context.allocator})
 	c.subscriptions[sid] = {handler = on_stream_reply, user_data = p, reply_stream = p}
 	p.timer = nbio.timeout_poly(timer_delay(max(time.Nanosecond, time.tick_diff(time.tick_now(), deadline))), p, on_reply_stream_timeout)
 	return sid, .None
@@ -86,7 +89,35 @@ on_reply_stream_timeout :: proc(_: ^nbio.Operation, p: ^Pending_Reply_Stream) {
 }
 
 @(private)
+fail_reply_streams :: proc(c: ^Connection, cutoff: Maybe(time.Tick) = nil) {
+	// At WS shutdown, fix all outcomes before a callback can close the connection again.
+	deferred: [MAX_REPLY_STREAMS]^Pending_Reply_Stream
+	count := 0
+	for c.reply_streams != 0 {
+		for _, sub in c.subscriptions {
+			p := sub.reply_stream
+			if p == nil { continue }
+			if at, ok := cutoff.?; ok {
+				detach_reply_stream(p, .Timeout if time.tick_diff(at, p.deadline) <= 0 else .Disconnected)
+				if !p.dispatching {
+					deferred[count] = p
+					count += 1
+				}
+			} else { finish_reply_stream(p, .Disconnected) }
+			break
+		}
+	}
+	for p in deferred[:count] { complete_reply_stream(p) }
+}
+
+@(private)
 finish_reply_stream :: proc(p: ^Pending_Reply_Stream, reason: Error) {
+	detach_reply_stream(p, reason)
+	if !p.dispatching { complete_reply_stream(p) }
+}
+
+@(private)
+detach_reply_stream :: proc(p: ^Pending_Reply_Stream, reason: Error) {
 	c, sid := p.connection, p.sid
 	if p.timer != nil { nbio.remove(p.timer) }
 	remove_subscription(c, sid)
@@ -97,12 +128,11 @@ finish_reply_stream :: proc(p: ^Pending_Reply_Stream, reason: Error) {
 		err := enqueue(c, fmt.bprintf(buf[:], "UNSUB %d\r\n", sid), limit = cap(c.pending))
 		assert(err != .Backpressure) // Released this subscription's reserved bytes.
 	}
-	if !p.dispatching { complete_reply_stream(p) }
 }
 
 @(private)
 complete_reply_stream :: proc(p: ^Pending_Reply_Stream) {
 	value := p^
-	free(p)
+	free(p, value.allocator)
 	value.on_done(value.connection, value.reason, value.data)
 }

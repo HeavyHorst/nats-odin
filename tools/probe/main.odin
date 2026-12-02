@@ -23,6 +23,7 @@ main :: proc() {
 	case "core": integration_core(endpoint, os.args[3:])
 	case "jetstream": integration_jetstream(endpoint, os.args[3])
 	case "jetstream-push-script": integration_jetstream_push_script(endpoint)
+	case "jetstream-consume-disconnect": integration_jetstream_consume_disconnect(endpoint)
 	case "jetstream-route": integration_jetstream_route(endpoint, os.args[3], os.args[4])
 	case "kv": integration_kv(endpoint, os.args[3])
 	case "ws-close":
@@ -61,6 +62,8 @@ main :: proc() {
 			assert(nbio.run() == nil && nbio.num_waiting() == 0)
 		}
 		fmt.println("PASS: handshake payload barrier and WebSocket close reasons")
+		integration_jetstream_messages_ws_reconnect(os.args[3], tls)
+		integration_jetstream_consume_ws_shutdown(os.args[3], tls)
 	case "bench": benchmark(endpoint)
 	case "auth":
 		assert(len(os.args) == 5)

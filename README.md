@@ -249,12 +249,27 @@ Use `fetch_until` for an absolute monotonic deadline.
 
 `cancel_fetch` stops local delivery; the broker may already have sent messages
 that will be redelivered if they are not acknowledged. Reconnect neither
-replays an outstanding pull nor retries a publish that lost its PubAck. If the
+replays an outstanding `fetch` nor retries a publish that lost its PubAck. If the
 outcome of a publish is unknown, retry with the same message ID within the
 stream's deduplication window. `ack` and `nak` only queue writes; use
 `ack_confirmed` to wait for the broker's reply. Delivery is at-least-once.
 
 The MVP does not include byte-limited pulls.
+
+Use `consume` for continuous callback delivery from an existing pull consumer.
+It renews after confirmed broker expiry. If transport loss interrupts a pull,
+it issues a fresh pull when Core reconnects. A local round timeout, terminal
+close, or terminal broker status (such as `409 Server Shutdown`, which may
+arrive before transport loss during a graceful restart) ends consumption.
+Acknowledge messages as with `fetch`; call `consume_stop` to stop local delivery
+without deleting the consumer, including while waiting for reconnect.
+
+For demand-driven iteration, initialize `Messages` with a connection, stream,
+and consumer, then call `messages_next` for one borrowed message at a time.
+This callback-based iterator does not prefetch between calls. A pending call
+renews idle pulls and follows the same reconnect and error rules as `consume`.
+Its timeout applies per pull round, not to the whole wait. Call `messages_stop`
+to cancel a pending call.
 
 For durable push delivery, call `push_start` with a dedicated Core delivery
 subject and the same `Consumer_Config` you use to create the consumer. Start

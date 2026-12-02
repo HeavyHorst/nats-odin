@@ -2,6 +2,7 @@ package jetstream
 
 import "../nats"
 import "core:fmt"
+import "core:mem"
 import "core:strconv"
 import "core:strings"
 import "core:time"
@@ -20,6 +21,7 @@ Fetch_Done :: #type proc(c: ^nats.Connection, result: Fetch_Result, data: rawptr
 	on_message: Fetch_Handler,
 	on_done: Fetch_Done,
 	data: rawptr,
+	allocator: mem.Allocator,
 	result: Fetch_Result,
 }
 
@@ -54,7 +56,8 @@ fetch_batch :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, d
 	payload_buf: [80]byte
 	payload := fmt.bprintf(payload_buf[:], `%s%d,"no_wait":true%s`, `{"batch":`, batch, "}") if no_wait else
 		fmt.bprintf(payload_buf[:], `%s%d,"expires":%d%s`, `{"batch":`, batch, i64(expiry), "}")
-	p := new_clone(Pull{batch = batch, no_wait = no_wait, confirmed_end = confirmed_end, on_message = on_message, on_done = on_done, data = data})
+	p := new_clone(Pull{batch = batch, no_wait = no_wait, confirmed_end = confirmed_end,
+		on_message = on_message, on_done = on_done, data = data, allocator = context.allocator})
 	sid, err := nats.request_replies_until(c, subject, transmute([]byte)payload, deadline, on_pull_message, on_pull_done, p)
 	if err != .None { free(p); return 0, err }
 	p.sid = sid
@@ -109,7 +112,7 @@ on_pull_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
 @(private)
 on_pull_done :: proc(c: ^nats.Connection, err: nats.Error, data: rawptr) {
 	p := (^Pull)(data)^
-	free((^Pull)(data))
+	free((^Pull)(data), p.allocator)
 	if err != .None { p.result.error = err }
 	if p.result.error != nil { p.result.end = .Failed }
 	p.on_done(c, p.result, p.data)

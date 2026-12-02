@@ -282,3 +282,33 @@ test_reply_stream_callback_lifetime :: proc(t: ^testing.T) {
 		assert(nbio.run() == nil)
 	}
 }
+
+@(test)
+test_ws_close_reply_deadlines_survive_reentrant_close :: proc(t: ^testing.T) {
+	assert(nbio.acquire_thread_event_loop() == nil)
+	defer nbio.release_thread_event_loop()
+	c := Connection{state = .Ready, receiving = true, sending = true, max_payload = MAX_IN_PAYLOAD}
+	c.ws = new_clone(WebSocket_Transport{phase = .Open, outgoing = make([]byte, MAX_PENDING)})
+	c.pending = make([dynamic]byte, 0, MAX_PENDING)
+	Result :: struct { calls: int, reason: Error }
+	results: [2]Result
+	for &result in results {
+		sid, err := request_replies_until(&c, "request", nil, time.tick_add(time.tick_now(), time.Second),
+			proc(_: ^Connection, _: Message, _: rawptr) { panic("unexpected reply") },
+			proc(c: ^Connection, reason: Error, data: rawptr) {
+				r := (^Result)(data)
+				r.calls += 1
+				r.reason = reason
+				close(c)
+			}, &result)
+		assert(err == .None)
+		// Model an expired deadline whose timer callback has not run yet.
+		c.subscriptions[sid].reply_stream.deadline = time.tick_now()
+	}
+	receive_transport(&c, {0x88, 0}) // Peer Close, no payload.
+	c.receiving, c.sending = false, false
+	finish_close(&c)
+	assert(nbio.run() == nil)
+	testing.expect(t, c.state == .Closed && nbio.num_waiting() == 0)
+	for result in results { testing.expect_value(t, result, Result{1, .Timeout}) }
+}
