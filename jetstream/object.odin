@@ -1,0 +1,530 @@
+package jetstream
+
+import "../nats"
+import "base:runtime"
+import "core:crypto"
+import "core:crypto/sha2"
+import "core:encoding/base64"
+import "core:encoding/hex"
+import "core:encoding/json"
+import "core:fmt"
+import "core:mem"
+import "core:slice"
+import "core:strings"
+import "core:time"
+import "core:unicode/utf8"
+
+OBJECT_MAX_SIZE :: 8 * 1024 * 1024
+OBJECT_MAX_CHUNKS :: 1024
+OBJECT_MAX_CHUNK :: 512 * 1024
+OBJECT_DEFAULT_CHUNK :: 128 * 1024
+OBJECT_MAX_NAME :: 256 // Padded base64 plus the longest bucket fits a NATS subject.
+@(private) OBJECT_MAX_BUCKET :: 124
+@(private) OBJECT_MAX_META :: 64 * 1024
+@(private) OBJECT_ZERO_TIME :: "0001-01-01T00:00:00Z"
+@(private) OBJECT_DIGEST_PREFIX :: "SHA-256="
+
+// Object callbacks borrow all variable-length fields until they return. A
+// successful start calls back once on the connection's loop; a start error
+// never calls back. One deadline covers the entire operation (except cleanup).
+Object_Error :: enum { Bucket_Not_Found, Bucket_Exists, Bad_Bucket, Not_Found, Conflict, Bad_Object, Unsupported_Link }
+Object_Store_Error :: union { nats.Error, API_Error, Status, Client_Error, Object_Error }
+Object_Bucket_Config :: struct { name, description: string, storage: Storage, max_bytes: i64 }
+// A copyable handle with no connection or allocator ownership. Callers must
+// serialize bucket deletion, recreation and destructive stream changes with
+// object operations, including those by other clients. Reopen after recreation.
+Object_Bucket :: distinct Object_Bucket_State
+@(private) Object_Bucket_State :: struct { name: [OBJECT_MAX_BUCKET]byte, length: int }
+Object_Link :: struct {
+	bucket: string,
+	name: string `json:",omitempty"`,
+}
+Object_Options :: struct {
+	link: Maybe(Object_Link) `json:",omitempty"`,
+	max_chunk_size: u32 `json:",omitempty"`,
+}
+Object_Info :: struct {
+	name, bucket, nuid, mtime: string,
+	description: string `json:",omitempty"`,
+	headers: map[string][]string `json:",omitempty"`,
+	metadata: map[string]string `json:",omitempty"`,
+	options: Maybe(Object_Options) `json:",omitempty"`,
+	size: u64,
+	chunks: u32,
+	digest: string `json:",omitempty"`,
+	deleted: bool `json:",omitempty"`,
+}
+Object_Result :: struct { info: Object_Info, value: []byte, revision: u64 }
+Object_Bucket_Handler :: #type proc(^nats.Connection, Object_Bucket, Object_Store_Error, rawptr)
+Object_Handler :: #type proc(^nats.Connection, Object_Result, Object_Store_Error, rawptr)
+Object_Delete_Handler :: #type proc(^nats.Connection, Object_Store_Error, rawptr)
+
+object_bucket_create :: proc(c: ^nats.Connection, config: Object_Bucket_Config, handler: Object_Bucket_Handler,
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	if !valid_object_bucket(config.name) || config.max_bytes < -1 || handler == nil || timeout <= 0 ||
+	   len(config.description) > 4096 || !utf8.valid_string(config.description) { return .Invalid_Argument }
+	stream_buf, chunk_buf, meta_buf: [160]byte
+	stream := fmt.bprintf(stream_buf[:], "OBJ_%s", config.name)
+	chunk := fmt.bprintf(chunk_buf[:], "$O.%s.C.>", config.name)
+	meta := fmt.bprintf(meta_buf[:], "$O.%s.M.>", config.name)
+	wire := struct {
+		name, description, storage, discard: string,
+		subjects: [2]string,
+		max_bytes: i64,
+		num_replicas: int,
+		allow_rollup_hdrs, allow_direct: bool,
+	}{stream, config.description, "memory" if config.storage == .Memory else "file", "new", {chunk, meta},
+	  config.max_bytes if config.max_bytes != 0 else -1, 1, true, true}
+	payload, err := json.marshal(wire)
+	defer delete(payload)
+	if err != nil { return .Invalid_Argument }
+	return object_bucket_request(c, config.name, "CREATE", payload, handler, data, timeout)
+}
+
+object_bucket_open :: proc(c: ^nats.Connection, name: string, handler: Object_Bucket_Handler,
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	if !valid_object_bucket(name) || handler == nil || timeout <= 0 { return .Invalid_Argument }
+	return object_bucket_request(c, name, "INFO", nil, handler, data, timeout)
+}
+
+// Permanently removes the OBJ_<name> stream, as Go's DeleteObjectStore does.
+// Wait for in-flight object operations before deleting the bucket.
+object_bucket_delete :: proc(c: ^nats.Connection, name: string, handler: Object_Delete_Handler,
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	if !valid_object_bucket(name) || handler == nil || timeout <= 0 { return .Invalid_Argument }
+	Pending :: struct { handler: Object_Delete_Handler, data: rawptr }
+	p := new_clone(Pending{handler, data}, runtime.heap_allocator())
+	buf: [160]byte
+	_, err := stream_delete(c, fmt.bprintf(buf[:], "OBJ_%s", name), proc(c: ^nats.Connection, _: Delete_Result, err: Error, data: rawptr) {
+		p := (^Pending)(data)
+		defer free(p, runtime.heap_allocator())
+		p.handler(c, object_error(err), p.data)
+	}, p, timeout)
+	if err != .None { free(p, runtime.heap_allocator()) }
+	return err
+}
+
+@(private)
+valid_object_bucket :: proc(name: string) -> bool {
+	if len(name) == 0 || len(name) > OBJECT_MAX_BUCKET { return false }
+	for b in transmute([]byte)name {
+		if !('a' <= b && b <= 'z' || 'A' <= b && b <= 'Z' || '0' <= b && b <= '9' || b == '-' || b == '_') { return false }
+	}
+	return true
+}
+
+@(private)
+object_bucket_request :: proc(c: ^nats.Connection, name, action: string, payload: []byte,
+	handler: Object_Bucket_Handler, data: rawptr, timeout: time.Duration) -> nats.Error {
+	Pending :: struct { bucket: Object_Bucket, handler: Object_Bucket_Handler, data: rawptr }
+	p := new_clone(Pending{handler = handler, data = data}, runtime.heap_allocator())
+	p.bucket.length = copy(p.bucket.name[:], name)
+	buf: [192]byte
+	subject := fmt.bprintf(buf[:], "$JS.API.STREAM.%s.OBJ_%s", action, name)
+	_, err := nats.request(c, subject, payload, proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
+		p := (^Pending)(data)
+		defer free(p, runtime.heap_allocator())
+		if err != .None { p.handler(c, {}, err, p.data); return }
+		if status, found := wire_status(msg); found { p.handler(c, {}, status, p.data); return }
+		response: struct {
+			error: Maybe(API_Error),
+			config: struct {
+				name, retention, discard: string,
+				subjects: []string,
+				max_age, max_msgs, max_msgs_per_subject: i64,
+				allow_rollup_hdrs, sealed, no_ack, deny_purge: bool,
+				mirror: Maybe(struct { name: string }),
+				sources: []struct { name: string },
+				subject_transform: Maybe(struct { src, dest: string }),
+			},
+		}
+		arena: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&arena, block_size = 4096)
+		defer mem.dynamic_arena_destroy(&arena)
+		if json.unmarshal(msg.data, &response, .JSON, mem.dynamic_arena_allocator(&arena)) != nil {
+			p.handler(c, {}, Client_Error.Invalid_Response, p.data)
+			return
+		}
+		if api, found := response.error.?; found { p.handler(c, {}, object_error(api), p.data); return }
+		name := string(p.bucket.name[:p.bucket.length])
+		name_buf, chunk_buf, meta_buf: [160]byte
+		chunk := fmt.bprintf(chunk_buf[:], "$O.%s.C.>", name)
+		meta := fmt.bprintf(meta_buf[:], "$O.%s.M.>", name)
+		w := response.config
+		// Reject expiry and eviction policies that can remove an acknowledged
+		// chunk before its metadata is committed. MaxBytes with discard-new is safe.
+		if w.name != fmt.bprintf(name_buf[:], "OBJ_%s", name) || len(w.subjects) != 2 ||
+		   !((w.subjects[0] == chunk && w.subjects[1] == meta) || (w.subjects[1] == chunk && w.subjects[0] == meta)) ||
+		   w.retention != "limits" || w.discard != "new" || w.max_age != 0 || w.max_msgs != -1 || w.max_msgs_per_subject != -1 ||
+		   !w.allow_rollup_hdrs || w.no_ack || w.sealed || w.deny_purge || w.mirror != nil || len(w.sources) != 0 || w.subject_transform != nil {
+			p.handler(c, {}, Object_Error.Bad_Bucket, p.data)
+			return
+		}
+		p.handler(c, p.bucket, nil, p.data)
+	}, p, timeout)
+	if err != .None { free(p, runtime.heap_allocator()) }
+	return err
+}
+
+// Put owns a copy of value for the duration of the operation. It waits for
+// every chunk's PubAck before publishing metadata. Put's mtime is empty: use
+// object_info or object_get for the broker's timestamp. An error after sending
+// metadata can mean the commit is unknown; check object_info before retrying.
+// Committed predecessor chunks are retained: Go metadata renames can leave
+// another name pointing to the same NUID, and CAS only protects this name.
+// Only chunks from this operation that never committed are cleaned up.
+object_put :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, value: []byte, handler: Object_Handler,
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, chunk_size := OBJECT_DEFAULT_CHUNK) -> nats.Error {
+	if chunk_size <= 0 || chunk_size > OBJECT_MAX_CHUNK { return .Invalid_Argument }
+	if len(value) > OBJECT_MAX_SIZE || (len(value) + chunk_size - 1) / chunk_size > OBJECT_MAX_CHUNKS { return .Payload_Too_Large }
+	return start_object(c, bucket, name, {mode = .Put, handler = handler, data = data, chunk_size = chunk_size}, timeout, value)
+}
+
+// Get returns no bytes or metadata on failure. Success requires every chunk,
+// in stream order, to match the advertised count, size and SHA-256 digest.
+// A concurrent replacement or deletion may purge the chunks being read.
+// Non-empty Get requires byte-limited pulls (NATS Server 2.11.9 or newer).
+object_get :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, handler: Object_Handler,
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	return start_object(c, bucket, name, {mode = .Get, handler = handler, data = data}, timeout)
+}
+
+// Info reads and validates the metadata, not the underlying chunks.
+object_info :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, handler: Object_Handler,
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, show_deleted := false) -> nats.Error {
+	return start_object(c, bucket, name, {mode = .Info, handler = handler, data = data, show_deleted = show_deleted}, timeout)
+}
+
+// Delete commits a Go-compatible tombstone. It does not reclaim committed
+// chunks, which other names may still reference. Replacements and deletions
+// can eventually fill MaxBytes; deleting the bucket reclaims all its storage.
+// An absent object returns Object_Error.Not_Found.
+object_delete :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, handler: Object_Delete_Handler,
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	return start_object(c, bucket, name, {mode = .Delete, delete_handler = handler, data = data}, timeout)
+}
+
+@(private) Object_Mode :: enum { Put, Get, Info, Delete }
+@(private) Object_Operation :: struct {
+	c: ^nats.Connection,
+	mode: Object_Mode,
+	handler: Object_Handler,
+	delete_handler: Object_Delete_Handler,
+	data: rawptr,
+	deadline: time.Tick,
+	show_deleted: bool,
+	name, bucket, stream, meta_subject, chunk_subject, consumer: string,
+	chunk_size, offset: int,
+	count: u32,
+	revision, last_chunk_revision: u64,
+	info: Object_Info,
+	value: []byte,
+	arena: mem.Dynamic_Arena,
+	bad_chunk, changed_count: bool,
+	// A positively acknowledged metadata publish or an ambiguous outcome must
+	// never trigger cleanup of the new chunks.
+	meta_sent: bool,
+	chunk_sent: bool,
+}
+
+@(private)
+start_object :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, initial: Object_Operation,
+	timeout: time.Duration, value: []byte = nil) -> nats.Error {
+	if bucket.length <= 0 || bucket.length > len(bucket.name) || len(name) == 0 || len(name) > OBJECT_MAX_NAME ||
+	   !utf8.valid_string(name) || timeout <= 0 || (initial.handler == nil && initial.delete_handler == nil) { return .Invalid_Argument }
+	if c.state != .Ready { return .Invalid_State }
+	b := bucket
+	bucket_name := string(b.name[:b.length])
+	if !valid_object_bucket(bucket_name) { return .Invalid_Argument }
+	heap := runtime.heap_allocator()
+	p := new_clone(initial, heap)
+	p.c = c
+	p.deadline = time.tick_add(time.tick_now(), timeout)
+	mem.dynamic_arena_init(&p.arena, heap, heap, block_size = 4096)
+	a := mem.dynamic_arena_allocator(&p.arena)
+	p.name = strings.clone(name, a)
+	p.bucket = strings.clone(bucket_name, a)
+	p.stream = fmt.aprintf("OBJ_%s", bucket_name, allocator = a)
+	encoded_buf: [((OBJECT_MAX_NAME + 2) / 3) * 4]byte
+	encoded, _ := base64.encode_into_buf(encoded_buf[:], transmute([]byte)name, base64.ENC_URL_TABLE)
+	p.meta_subject = fmt.aprintf("$O.%s.M.%s", bucket_name, string(encoded), allocator = a)
+	if p.mode == .Put { p.value = slice.clone(value, a) }
+	err := request_object_meta(p, on_object_meta)
+	if err != .None { free_object(p) }
+	return err
+}
+
+@(private)
+request_object_meta :: proc(p: ^Object_Operation, handler: proc(^nats.Connection, Stored_KV_Response, Error, rawptr)) -> nats.Error {
+	buf: [192]byte
+	payload, json_err := json.marshal(struct { last_by_subj: string }{p.meta_subject})
+	defer delete(payload)
+	if json_err != nil { return .Invalid_Argument }
+	_, err := rpc_until(Stored_KV_Response, p.c, fmt.bprintf(buf[:], "$JS.API.STREAM.MSG.GET.%s", p.stream),
+		payload, handler, p, p.deadline)
+	return err
+}
+
+@(private)
+on_object_meta :: proc(_: ^nats.Connection, reply: Stored_KV_Response, err: Error, data: rawptr) {
+	p := (^Object_Operation)(data)
+	if err != nil {
+		mapped := object_error(err)
+		if p.mode == .Put && mapped == Object_Store_Error(Object_Error.Not_Found) { start_object_put(p) }
+		else { finish_object(p, mapped) }
+		return
+	}
+	if parse_err := parse_object_meta(p, reply, &p.info); parse_err != nil { finish_object(p, parse_err); return }
+	p.revision = reply.message.seq
+	if p.info.deleted && p.mode != .Put && p.mode != .Delete && !p.show_deleted { finish_object(p, Object_Error.Not_Found); return }
+	switch p.mode {
+	case .Info: finish_object(p, nil)
+	case .Put: start_object_put(p)
+	case .Get: start_object_get(p)
+	case .Delete:
+		p.info.deleted = true
+		p.info.size, p.info.chunks, p.info.digest = 0, 0, ""
+		start_object_commit(p)
+	}
+}
+
+@(private)
+parse_object_meta :: proc(p: ^Object_Operation, reply: Stored_KV_Response, info: ^Object_Info) -> Object_Store_Error {
+	m := reply.message
+	if m.subject != p.meta_subject || m.time == "" { return Client_Error.Invalid_Response }
+	if len(m.data) > ((OBJECT_MAX_META + 2) / 3) * 4 { return nats.Error.Payload_Too_Large }
+	payload, decode_err := base64.decode(m.data)
+	defer delete(payload)
+	if len(payload) > OBJECT_MAX_META { return nats.Error.Payload_Too_Large }
+	a := mem.dynamic_arena_allocator(&p.arena)
+	if decode_err != nil || json.unmarshal(payload, info, .JSON, a) != nil || !valid_object_info(p, info^) {
+		return Object_Error.Bad_Object
+	}
+	info.mtime = strings.clone(m.time, a)
+	return nil
+}
+
+@(private)
+valid_object_info :: proc(p: ^Object_Operation, i: Object_Info) -> bool {
+	// Treat NUID as one literal token; in particular never allow a purge filter.
+	if i.name != p.name || i.bucket != p.bucket || !valid_object_bucket(i.nuid) { return false }
+	if i.deleted { return i.size == 0 && i.chunks == 0 && i.digest == "" }
+	if i.size == 0 { return i.chunks == 0 && (i.digest == "" || i.digest == object_digest(nil, mem.dynamic_arena_allocator(&p.arena))) }
+	if i.chunks == 0 || u64(i.chunks) > i.size || len(i.digest) != len(OBJECT_DIGEST_PREFIX) + 44 ||
+	   !strings.has_prefix(i.digest, OBJECT_DIGEST_PREFIX) || !strings.has_suffix(i.digest, "=") { return false }
+	buf: [32]byte
+	decoded, err := base64.decode_into_buf(buf[:], i.digest[len(OBJECT_DIGEST_PREFIX):], base64.DEC_URL_TABLE)
+	return err == nil && len(decoded) == len(buf)
+}
+
+@(private)
+object_digest :: proc(value: []byte, allocator: mem.Allocator) -> string {
+	ctx: sha2.Context_256
+	digest: [32]byte
+	sha2.init_256(&ctx)
+	sha2.update(&ctx, value)
+	sha2.final(&ctx, digest[:])
+	buf: [len(OBJECT_DIGEST_PREFIX) + 44]byte
+	copy(buf[:], OBJECT_DIGEST_PREFIX)
+	base64.encode_into_buf(buf[len(OBJECT_DIGEST_PREFIX):], digest[:], base64.ENC_URL_TABLE)
+	return strings.clone(string(buf[:]), allocator)
+}
+
+@(private)
+start_object_put :: proc(p: ^Object_Operation) {
+	a := mem.dynamic_arena_allocator(&p.arena)
+	random: [16]byte
+	crypto.rand_bytes(random[:])
+	nuid := string(hex.encode(random[:], allocator = a))
+	p.info = {name = p.name, bucket = p.bucket, nuid = nuid, size = u64(len(p.value)),
+		chunks = u32((len(p.value) + p.chunk_size - 1) / p.chunk_size), digest = object_digest(p.value, a),
+		options = Object_Options{max_chunk_size = u32(p.chunk_size)}}
+	p.chunk_subject = fmt.aprintf("$O.%s.C.%s", p.bucket, nuid, allocator = a)
+	put_object_chunk(p)
+}
+
+@(private)
+put_object_chunk :: proc(p: ^Object_Operation) {
+	if p.offset == len(p.value) { start_object_commit(p); return }
+	end := min(p.offset + p.chunk_size, len(p.value))
+	_, err := publish_until(p.c, p.chunk_subject, p.value[p.offset:end], proc(_: ^nats.Connection, ack: Pub_Ack, err: Error, data: rawptr) {
+		p := (^Object_Operation)(data)
+		if err != nil { finish_object(p, object_error(err)); return }
+		if ack.duplicate || ack.sequence <= p.last_chunk_revision { finish_object(p, Client_Error.Invalid_Response); return }
+		p.last_chunk_revision = ack.sequence
+		p.offset = min(p.offset + p.chunk_size, len(p.value))
+		put_object_chunk(p)
+	}, p, p.deadline, nil, "", p.stream)
+	if err != .None { finish_object(p, err); return }
+	p.chunk_sent = true
+}
+
+@(private)
+start_object_commit :: proc(p: ^Object_Operation) {
+	p.info.mtime = OBJECT_ZERO_TIME
+	payload, json_err := json.marshal(p.info)
+	defer delete(payload)
+	if json_err != nil { finish_object(p, Object_Error.Bad_Object); return }
+	if len(payload) > OBJECT_MAX_META { finish_object(p, nats.Error.Payload_Too_Large); return }
+	seq_buf: [20]byte
+	seq := fmt.bprintf(seq_buf[:], "%d", p.revision)
+	_, err := publish_until(p.c, p.meta_subject, payload, on_object_commit, p, p.deadline,
+		{{"Nats-Rollup", "sub"}, {"Nats-Expected-Last-Subject-Sequence", seq}}, "", p.stream)
+	if err != .None { finish_object(p, err); return }
+	p.meta_sent = true
+}
+
+@(private)
+on_object_commit :: proc(_: ^nats.Connection, ack: Pub_Ack, err: Error, data: rawptr) {
+	p := (^Object_Operation)(data)
+	if err != nil {
+		mapped := object_error(err)
+		// These replies prove the metadata was not stored. In particular 10077
+		// wraps storage failures, so match the definite capacity rejection only.
+		api, has_api := err.(API_Error)
+		if mapped == Object_Store_Error(Object_Error.Conflict) ||
+		   has_api && (api.err_code == 10054 ||
+		               api.err_code == 10077 && api.description == "maximum bytes exceeded") { p.meta_sent = false }
+		finish_object(p, mapped)
+		return
+	}
+	if ack.duplicate || ack.sequence <= max(p.revision, p.last_chunk_revision) { finish_object(p, Client_Error.Invalid_Response); return }
+	p.revision = ack.sequence
+	p.info.mtime = ""
+	finish_object(p, nil)
+}
+
+@(private)
+start_object_get :: proc(p: ^Object_Operation) {
+	if opts, found := p.info.options.?; found && opts.link != nil { finish_object(p, Object_Error.Unsupported_Link); return }
+	if p.info.size == 0 { finish_object(p, nil); return }
+	if p.info.size > OBJECT_MAX_SIZE || p.info.chunks > OBJECT_MAX_CHUNKS { finish_object(p, nats.Error.Payload_Too_Large); return }
+	a := mem.dynamic_arena_allocator(&p.arena)
+	p.chunk_subject = fmt.aprintf("$O.%s.C.%s", p.bucket, p.info.nuid, allocator = a)
+	random: [16]byte
+	crypto.rand_bytes(random[:])
+	p.consumer = string(hex.encode(random[:], allocator = a))
+	config := KV_Scan_Config{name = p.consumer, filter_subject = p.chunk_subject, deliver_policy = "all", ack_policy = "none",
+		inactive_threshold = i64(30 * time.Second), max_batch = 1}
+	payload, json_err := json.marshal(struct { stream_name, action: string, config: KV_Scan_Config }{p.stream, "create", config})
+	defer delete(payload)
+	if json_err != nil { finish_object(p, Object_Error.Bad_Object); return }
+	buf: [256]byte
+	subject := fmt.bprintf(buf[:], "$JS.API.CONSUMER.CREATE.%s.%s", p.stream, p.consumer)
+	_, err := rpc_until(KV_Scan_Info, p.c, subject, payload, proc(_: ^nats.Connection, info: KV_Scan_Info, err: Error, data: rawptr) {
+		p := (^Object_Operation)(data)
+		if err != nil { finish_object(p, object_error(err)); return }
+		cfg := info.config
+		if info.stream_name != p.stream || info.name != p.consumer || cfg.name != p.consumer || cfg.durable_name != "" ||
+		   cfg.deliver_subject != "" || cfg.deliver_policy != "all" || cfg.ack_policy != "none" || cfg.headers_only ||
+		   cfg.filter_subject != p.chunk_subject || len(cfg.filter_subjects) != 0 || cfg.inactive_threshold <= 0 ||
+		   info.delivered.consumer_seq != Maybe(u64)(0) { finish_object(p, Client_Error.Invalid_Response); return }
+		pending, has_pending := info.num_pending.?
+		if !has_pending { finish_object(p, Client_Error.Invalid_Response); return }
+		if pending != u64(p.info.chunks) { recheck_object_revision(p); return }
+		p.value = make([]byte, int(p.info.size), mem.dynamic_arena_allocator(&p.arena))
+		get_object_chunk(p)
+	}, p, p.deadline)
+	if err != .None { finish_object(p, err) }
+}
+
+@(private)
+get_object_chunk :: proc(p: ^Object_Operation) {
+	// Pull one message and cap its wire byte count. The allowance covers the
+	// subject and JetStream ACK subject while remaining below the core frame limit.
+	_, err := fetch_until(p.c, p.stream, p.consumer, 1, p.deadline, on_object_chunk, on_object_chunk_done,
+		p, no_wait = true, max_bytes = OBJECT_MAX_CHUNK + 1024)
+	if err != .None { finish_object(p, err) }
+}
+
+@(private)
+on_object_chunk :: proc(_: ^nats.Connection, msg: nats.Message, data: rawptr) {
+	p := (^Object_Operation)(data)
+	m, ok := pull_metadata(msg.reply)
+	chunk_limit := OBJECT_MAX_CHUNK
+	if opts, found := p.info.options.?; found && opts.max_chunk_size > 0 { chunk_limit = min(chunk_limit, int(opts.max_chunk_size)) }
+	if !ok || msg.subject != p.chunk_subject || m.stream != p.stream || m.consumer != p.consumer ||
+	   m.deliveries != 1 || m.sequence != u64(p.count) + 1 || m.revision <= p.last_chunk_revision || m.revision >= p.revision ||
+	   len(msg.data) == 0 || len(msg.data) > chunk_limit ||
+	   len(msg.data) > len(p.value) - p.offset {
+		p.bad_chunk = true
+		return
+	}
+	if m.pending != u64(p.info.chunks - p.count - 1) { p.changed_count = true; return }
+	p.last_chunk_revision = m.revision
+	p.count += 1
+	p.offset += copy(p.value[p.offset:], msg.data)
+}
+
+@(private)
+on_object_chunk_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: rawptr) {
+	p := (^Object_Operation)(data)
+	if result.error != nil { finish_object(p, object_error(result.error)); return }
+	if p.bad_chunk { finish_object(p, Object_Error.Bad_Object); return }
+	if p.changed_count || result.end != .Filled || result.received != 1 { recheck_object_revision(p); return }
+	if p.count < p.info.chunks { get_object_chunk(p); return }
+	if p.offset != len(p.value) || p.info.digest != object_digest(p.value, mem.dynamic_arena_allocator(&p.arena)) {
+		finish_object(p, Object_Error.Bad_Object)
+		return
+	}
+	finish_object(p, nil)
+}
+
+// A replacement or a delete can purge the original chunks after the first
+// metadata read. Check the leader against the original revision before
+// blaming the stored object, using the same deadline and no partial result.
+@(private)
+recheck_object_revision :: proc(p: ^Object_Operation) {
+	err := request_object_meta(p, proc(_: ^nats.Connection, reply: Stored_KV_Response, err: Error, data: rawptr) {
+		p := (^Object_Operation)(data)
+		if err != nil { finish_object(p, object_error(err)); return }
+		latest: Object_Info
+		if parse_err := parse_object_meta(p, reply, &latest); parse_err != nil { finish_object(p, parse_err); return }
+		if latest.deleted { finish_object(p, Object_Error.Not_Found); return }
+		finish_object(p, Object_Error.Conflict if reply.message.seq != p.revision else Object_Error.Bad_Object)
+	})
+	if err != .None { finish_object(p, err) }
+}
+
+@(private)
+finish_object :: proc(p: ^Object_Operation, err: Object_Store_Error) {
+	defer free_object(p)
+	if p.c.state == .Ready {
+		if p.consumer != "" {
+			_, _ = consumer_delete(p.c, p.stream, p.consumer, proc(_: ^nats.Connection, _: Delete_Result, _: Error, _: rawptr) {}, timeout = time.Second)
+		}
+		if p.mode == .Put && err != nil && p.chunk_sent && !p.meta_sent {
+			_, _ = stream_purge(p.c, p.stream, proc(_: ^nats.Connection, _: Purge_Result, _: Error, _: rawptr) {},
+				timeout = time.Second, filter = p.chunk_subject)
+		}
+	}
+	if p.mode == .Delete { p.delete_handler(p.c, err, p.data) }
+	else if err != nil { p.handler(p.c, {}, err, p.data) }
+	else { p.handler(p.c, {p.info, p.value if p.mode == .Get else nil, p.revision}, nil, p.data) }
+}
+
+@(private)
+free_object :: proc(p: ^Object_Operation) {
+	mem.dynamic_arena_destroy(&p.arena)
+	free(p, runtime.heap_allocator())
+}
+
+@(private)
+object_error :: proc(err: Error) -> Object_Store_Error {
+	switch val in err {
+	case API_Error:
+		switch val.err_code {
+		case 10037: return Object_Error.Not_Found
+		case 10058: return Object_Error.Bucket_Exists
+		case 10059: return Object_Error.Bucket_Not_Found
+		case 10071, 10164: return Object_Error.Conflict
+		}
+		return val
+	case nats.Error: return val
+	case Status: return val
+	case Client_Error: return val
+	case KV_Error: return Client_Error.Invalid_Response
+	case: return nil
+	}
+	return nil
+}

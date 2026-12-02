@@ -8,8 +8,8 @@ The client supports publish (including a reply subject), callback subscriptions
 (including wildcards and queue groups), unsubscribe, flush, server keepalives,
 authentication, TLS, headers, request/reply, and automatic reconnect with server
 discovery. The client supports TCP and binary WebSockets. The optional
-`jetstream` package adds confirmed publishes, durable pull consumers, and
-Key/Value. It does not implement Object Store or the NATS service framework.
+`jetstream` package adds confirmed publishes, durable pull consumers, Key/Value,
+and a bounded Object Store. The NATS service framework is not implemented.
 
 ## Using the client
 
@@ -436,6 +436,27 @@ with broker inactivity expiry as a fallback.
 Set `resume_from_revision` to watch from an inclusive revision instead of
 receiving the latest revision per key.
 
+### Object Store
+
+Use `object_bucket_create` or `object_bucket_open` to obtain a copyable handle.
+`object_put`, `object_get`, `object_info`, and `object_delete` operate on the
+same chunk and metadata subjects as the Go client. Reads verify SHA-256 before
+returning data. Non-empty reads require NATS Server 2.11.9 or newer. Object
+data is held in memory, with limits of 8 MiB per operation, 512 KiB per chunk,
+and 1,024 chunks. Callback results are borrowed. Odin rejects Go buckets with
+TTL or eviction settings that can remove chunks before a write commits.
+
+Serialize bucket deletion, recreation, and destructive stream changes against
+in-flight object operations, including those from other clients. Reopen a
+recreated bucket before using it. Odin's conditional writes protect a single
+metadata revision; Go's mutations do not use the same conflict checks.
+
+Replacing or deleting an object retains its previous chunks: a second name
+may still refer to them after a Go rename.
+Repeated changes can fill the bucket's `max_bytes` limit; deleting the entire
+bucket reclaims its storage. Streaming readers and writers, listing,
+watching, sealing, and links are not supported.
+
 ## Test and benchmark
 
 Tested on Linux x86-64 with Odin `dev-2026-10-nightly:84bc3fc`. The scripts start
@@ -455,6 +476,7 @@ bash tools/verify.sh wss
 bash tools/verify.sh jetstream
 bash tools/verify.sh kv
 bash tools/verify-route.sh
+bash tools/verify.sh object
 bash tools/verify.sh bench
 ```
 

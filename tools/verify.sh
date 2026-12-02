@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mode=${1:-test}
-case "$mode" in test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|kv) ;; *) echo "usage: bash tools/verify.sh [test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|kv]" >&2; exit 2 ;; esac
+case "$mode" in test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|kv|object) ;; *) echo "usage: bash tools/verify.sh [test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|kv|object]" >&2; exit 2 ;; esac
 port=${NATS_PORT:-4422}
 server=${NATS_SERVER:-nats-server}
 mkdir -p .amp/in
@@ -39,7 +39,7 @@ if [[ -n ${SERVER_CPUS:-} ]]; then server_prefix=(taskset -c "$SERVER_CPUS"); fi
 if [[ -n ${CLIENT_CPUS:-} ]]; then client_prefix=(taskset -c "$CLIENT_CPUS"); fi
 odin build tools/probe -o:speed -out:"$scratch/odin"
 endpoint="127.0.0.1:$port"
-if [[ $mode == jetstream || $mode == kv ]]; then
+if [[ $mode == jetstream || $mode == kv || $mode == object ]]; then
     jetstream_config=()
     if [[ $mode == kv ]]; then
         echo 'jetstream { limits { max_request_batch: 16 } }' >"$scratch/kv.conf"
@@ -52,6 +52,27 @@ if [[ $mode == jetstream || $mode == kv ]]; then
     }
     "$server" -v
     start_jetstream
+    if [[ $mode == object ]]; then
+        timeout 30 "$scratch/odin" object "$endpoint" local
+        (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" ./object)
+        timeout 15 "$scratch/go" "$endpoint" setup
+        timeout 30 "$scratch/odin" object "$endpoint" go
+        timeout 15 "$scratch/go" "$endpoint" verify
+        python3 tools/object_peer.py "$((port + 1))" "$port" >"$scratch/object-peer.log" 2>&1 &
+        proxy_pid=$!
+        wait_for_log LISTENING "$scratch/object-peer.log" "$proxy_pid"
+        timeout 15 "$scratch/odin" object "127.0.0.1:$((port + 1))" lost-ack || { cat "$scratch/object-peer.log" >&2; exit 1; }
+        wait "$proxy_pid" || { cat "$scratch/object-peer.log" >&2; exit 1; }
+        proxy_pid=
+        kill "$server_pid"
+        wait "$server_pid"
+        server_pid=
+        "$server" -a 127.0.0.1 -p "$port" >"$scratch/server.log" 2>&1 &
+        server_pid=$!
+        wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
+        timeout 15 "$scratch/odin" object "$endpoint" race
+        exit
+    fi
     if [[ $mode == kv ]]; then
         timeout 15 "$scratch/odin" kv "$endpoint" bulk
         timeout 15 "$scratch/odin" kv "$endpoint" topology

@@ -1,0 +1,104 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+func must[T any](v T, e error) T { check(e); return v }
+func check(e error) {
+	if e != nil {
+		panic(e)
+	}
+}
+func require(ok bool, what string) {
+	if !ok {
+		panic(what)
+	}
+}
+
+// Go publishes the new metadata before purging the original name. Restore
+// the original after UpdateMeta to reproduce the two-reference state without
+// relying on timing or a failed broker operation.
+func seedRenameOverlap(ctx context.Context, js jetstream.JetStream, bucket jetstream.ObjectStore, name string, value []byte) {
+	old := must(bucket.PutBytes(ctx, name, value))
+	alias := name + "-other"
+	check(bucket.UpdateMeta(ctx, name, jetstream.ObjectMeta{Name: alias}))
+	require(must(bucket.GetInfo(ctx, alias)).NUID == old.NUID, "Go rename reused original chunks")
+	msg := nats.NewMsg("$O.GO_OBJ.M." + base64.URLEncoding.EncodeToString([]byte(name)))
+	msg.Data = must(json.Marshal(old))
+	msg.Header.Set("Nats-Rollup", "sub")
+	must(js.PublishMsg(ctx, msg))
+}
+
+func main() {
+	const name = "path/é.世界 >"
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c := must(nats.Connect("nats://" + os.Args[1]))
+	defer c.Close()
+	js := must(jetstream.New(c))
+	value := make([]byte, 3*128*1024+17)
+	for i := range value {
+		value[i] = byte((i*37 + 9) % 251)
+	}
+	if os.Args[2] == "setup" {
+		bucket := must(js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "GO_OBJ"}))
+		info := must(bucket.Put(ctx, jetstream.ObjectMeta{Name: name, Description: "Go metadata", Headers: nats.Header{"X-From": {"Go", "second"}}, Metadata: map[string]string{"side": "Go"}}, bytes.NewReader(value)))
+		require(info.Chunks == 4, "Go chunks")
+		must(bucket.Put(ctx, jetstream.ObjectMeta{Name: "empty"}, nil))
+		must(bucket.AddLink(ctx, "link", info))
+		must(bucket.Put(ctx, jetstream.ObjectMeta{Name: "over-chunk", Opts: &jetstream.ObjectMetaOptions{ChunkSize: 650 * 1024}}, bytes.NewReader(make([]byte, 650*1024))))
+		bad := must(bucket.PutBytes(ctx, "missing-chunk", value))
+		stream := must(js.Stream(ctx, "OBJ_GO_OBJ"))
+		check(stream.Purge(ctx, jetstream.WithPurgeSubject("$O.GO_OBJ.C."+bad.NUID)))
+		bad = must(bucket.PutBytes(ctx, "bad-digest", value))
+		hash := sha256.Sum256([]byte("different"))
+		bad.Digest = "SHA-256=" + base64.URLEncoding.EncodeToString(hash[:])
+		msg := nats.NewMsg("$O.GO_OBJ.M." + base64.URLEncoding.EncodeToString([]byte(bad.Name)))
+		msg.Data = must(json.Marshal(bad))
+		msg.Header.Set("Nats-Rollup", "sub")
+		must(js.PublishMsg(ctx, msg))
+		must(js.Publish(ctx, "$O.GO_OBJ.C.old-revive-id", []byte{4}))
+		msg = nats.NewMsg("$O.GO_OBJ.M." + base64.URLEncoding.EncodeToString([]byte("revive")))
+		msg.Data = must(json.Marshal(jetstream.ObjectInfo{ObjectMeta: jetstream.ObjectMeta{Name: "revive"}, Bucket: "GO_OBJ", NUID: "old-revive-id", Deleted: true}))
+		msg.Header.Set("Nats-Rollup", "sub")
+		must(js.PublishMsg(ctx, msg))
+		seedRenameOverlap(ctx, js, bucket, "alias-replace", value)
+		seedRenameOverlap(ctx, js, bucket, "alias-delete", value)
+		fmt.Println("PASS: Go v1.47.0 fixture")
+		return
+	}
+	bucket := must(js.ObjectStore(ctx, "ODIN_OBJ"))
+	require(bytes.Equal(must(bucket.GetBytes(ctx, name)), value), "Go read of Odin object")
+	require(bytes.Equal(must(bucket.GetBytes(ctx, "race")), value), "Go read of acknowledged CAS winner")
+	require(len(must(bucket.GetBytes(ctx, "empty"))) == 0, "Go read Odin empty")
+	info := must(bucket.GetInfo(ctx, "remove", jetstream.GetObjectInfoShowDeleted()))
+	require(info.Deleted && info.Size == 0 && info.Chunks == 0 && info.Digest == "", "Odin tombstone understood by Go")
+	stream := must(js.Stream(ctx, "OBJ_ODIN_OBJ"))
+	must(stream.GetLastMsgForSubject(ctx, "$O.ODIN_OBJ.C."+info.NUID))
+	gb := must(js.ObjectStore(ctx, "GO_OBJ"))
+	info = must(gb.GetInfo(ctx, name, jetstream.GetObjectInfoShowDeleted()))
+	require(info.Deleted && info.Description == "Go metadata" && info.Metadata["side"] == "Go" && len(info.Headers["X-From"]) == 2, "Go metadata preserved by Odin delete")
+	require(bytes.Equal(must(gb.GetBytes(ctx, "revive")), []byte{9, 8}), "Go read the Odin replacement of a tombstone")
+	stream = must(js.Stream(ctx, "OBJ_GO_OBJ"))
+	must(stream.GetLastMsgForSubject(ctx, "$O.GO_OBJ.C.old-revive-id"))
+	require(bytes.Equal(must(gb.GetBytes(ctx, "alias-replace")), []byte{6, 7}), "Go sees new Odin replacement")
+	_, err := gb.GetInfo(ctx, "alias-delete")
+	require(errors.Is(err, jetstream.ErrObjectNotFound), "Go sees Odin tombstone")
+	for _, name := range []string{"alias-replace-other", "alias-delete-other"} {
+		require(bytes.Equal(must(gb.GetBytes(ctx, name)), value), "Go can still read chunks through "+name)
+	}
+	check(js.DeleteObjectStore(ctx, "ODIN_OBJ"))
+	fmt.Println("PASS: Go v1.47.0 read and deleted Odin bucket; object/tombstone interoperability verified")
+}
