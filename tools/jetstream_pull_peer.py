@@ -208,9 +208,62 @@ def serve_push(conn):
     assert replies == [direct, stalled], replies
 
 
+def serve_ordered_shutdown(conn, reconnect):
+    conn.sendall(b'INFO {"version":"2.15.3","max_payload":1048576,"headers":true}\r\n')
+    subs = {}
+    consumer = None
+    shutdown = False
+    stalled = False
+    prefix = "$JS.API.CONSUMER."
+    with conn.makefile("rb") as stream:
+        for line in stream:
+            command, *args = line.decode().split()
+            if command == "PING":
+                conn.sendall(b"PONG\r\n")
+            elif command == "SUB":
+                subs[args[0]] = args[-1]
+            elif command not in ("CONNECT", "UNSUB"):
+                assert command == "PUB", line
+                subject, inbox, size = args
+                payload = stream.read(int(size))
+                assert stream.read(2) == b"\r\n"
+                action, name = subject.removeprefix(prefix).split(".SHUTDOWN.")
+                if action == "DELETE":
+                    continue
+                if action == "CREATE":
+                    assert name != consumer and not stalled
+                    config = json.loads(payload)["config"]
+                    assert config["opt_start_seq"] == (8 if reconnect or shutdown else 1), config
+                    if shutdown:
+                        return  # Disconnect only after the 409 caused recreation on this socket.
+                    consumer = name
+                    wildcard, = (s for s in subs if s.endswith("*") and inbox.startswith(s[:-1]))
+                    body = json.dumps({"stream_name": "SHUTDOWN", "name": name}).encode()
+                    conn.sendall(f"MSG {inbox} {subs[wildcard]} {len(body)}\r\n".encode() + body + b"\r\n")
+                else:
+                    assert action == "MSG.NEXT" and name == consumer and not (shutdown or stalled)
+                    if reconnect:
+                        stalled = True  # Client must time out against the pre-disconnect deadline.
+                        continue
+                    sid = subs[inbox]
+                    ack = f"$JS.ACK.SHUTDOWN.{name}.1.7.1.1767225600000000000.0"
+                    hdr = b"NATS/1.0 409 Server Shutdown\r\n\r\n"
+                    conn.sendall(f"MSG jet.shutdown {sid} {ack} 1\r\nx\r\n"
+                                 f"HMSG {inbox} {sid} {len(hdr)} {len(hdr)}\r\n".encode() + hdr + b"\r\n")
+                    shutdown = True
+    assert reconnect and stalled, "expected replacement pull after reconnect"
+
+
 with socket.create_server(("127.0.0.1", int(sys.argv[1]))) as server:
     server.settimeout(5)
     print("LISTENING", flush=True)
+    if len(sys.argv) > 2 and sys.argv[2] == "ordered-shutdown":
+        for reconnect in (False, True):
+            conn, _ = server.accept()
+            with conn:
+                conn.settimeout(5)
+                serve_ordered_shutdown(conn, reconnect)
+        sys.exit(0)
     if len(sys.argv) > 2 and sys.argv[2] == "push":
         conn, _ = server.accept()
         with conn:

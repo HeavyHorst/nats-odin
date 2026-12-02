@@ -2,6 +2,7 @@ package main
 
 import js "../../jetstream"
 import "../../nats"
+import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
 import "core:nbio"
@@ -127,6 +128,26 @@ integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
 	if mode == "reconnect" {
 		assert(nats.connect(&c, endpoint, reconnect = nats.Reconnect_Options{max_attempts = 10, wait = 50 * time.Millisecond}) == .None)
 		wait_for_ready(&c)
+		Ordered_Probe :: struct { id: js.Ordered_ID, received, completions: int, first, done: bool }
+		ordered: Ordered_Probe
+		ordered_err: nats.Error
+		ordered.id, ordered_err = js.ordered_consume(&c, JS_Stream, 4, proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+			p := (^Ordered_Probe)(data)
+			p.received += 1
+			if p.received == 1 {
+				assert(string(msg.data) == "from go" && nats.stats(c).reconnects == 0)
+				p.first = true
+			} else {
+				assert(p.received == 2 && string(msg.data) == "after restart" && nats.stats(c).reconnects == 1)
+				assert(js.ordered_stop(c, p.id) == .None && !p.done)
+			}
+		}, proc(_: ^nats.Connection, err: js.Error, data: rawptr) {
+			p := (^Ordered_Probe)(data)
+			assert(p.received == 2 && !p.done && err == js.Error(nats.Error.Cancelled), fmt.tprintf("ordered shutdown completion: %v", err))
+			p.completions += 1
+			p.done = true
+		}, &ordered, options = {start_sequence = 7}, expires = 4 * time.Second)
+		assert(ordered_err == .None && nbio.run_until(&ordered.first) == nil && ordered.first)
 		waiting: JS_Batch
 		_, start_err := js.fetch(&c, JS_Stream, JS_Consumer, 4, js_message, js_done, &waiting)
 		assert(start_err == .None)
@@ -148,6 +169,7 @@ integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
 		_, start_err = js.next(&c, JS_Stream, JS_Consumer, js_message, js_done, &after)
 		assert(start_err == .None)
 		js_wait_batch(&c, &after, .Filled)
+		assert(nbio.run_until(&ordered.done) == nil && ordered.done && ordered.completions == 1)
 		r: JS_Result
 		_, err := js.consumer_delete(&c, JS_Stream, JS_Consumer, js_delete_result, &r)
 		assert(err == .None)
@@ -157,6 +179,7 @@ integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
 		assert(err == .None)
 		js_wait(&r)
 		close(&c)
+		fmt.println("PASS: ordered cursor resumed after graceful broker restart without replay or extra completion")
 		fmt.println("PASS: pending pull failed once on disconnect; File stream and durable cursor survived broker restart")
 		return
 	}
@@ -170,6 +193,7 @@ integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
 		return
 	}
 	assert(mode == "core")
+	integration_jetstream_ordered(&c, endpoint)
 	integration_jetstream_push(&c)
 	integration_jetstream_push_reconnect(endpoint)
 	integration_jetstream_pull(&c)
@@ -244,6 +268,303 @@ integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
 	assert(js.cancel_fetch(&c, redelivery.id) == .Invalid_Argument)
 	js_send(&c, "from odin", 6)
 	fmt.println("PASS: full, partial, empty and concurrent pulls; deadline, cancellation, redelivery, headers and PubAck dedup")
+}
+
+// Plain NATS broker: control the CREATE and pull responses independently.
+integration_ordered_recovery_wire :: proc(endpoint: net.Endpoint) {
+	Stream :: "ORDEREDWIRE"
+	State :: struct { creates, pulls, deletes, done: int, failed_create: bool, err: js.Error }
+	peer: nats.Connection
+	connect(&peer, endpoint)
+	defer close(&peer)
+	s: State
+	_, err := nats.subscribe(&peer, "$JS.API.CONSUMER.CREATE." + Stream + ".*", proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		s := (^State)(data)
+		s.creates += 1
+		if !s.failed_create {
+			response: string = `{"error":{"code":503,"err_code":10008,"description":"temporarily unavailable"}}`
+			assert(nats.publish(c, msg.reply, transmute([]byte)response) == .None)
+			return
+		}
+		name := msg.subject[len("$JS.API.CONSUMER.CREATE." + Stream + "."):]
+		response, encode_err := json.marshal(struct { stream_name, name: string }{Stream, name})
+		assert(encode_err == nil)
+		defer delete(response)
+		assert(nats.publish(c, msg.reply, response) == .None)
+	}, &s)
+	assert(err == .None)
+	_, err = nats.subscribe(&peer, "$JS.API.CONSUMER.MSG.NEXT." + Stream + ".*", proc(_: ^nats.Connection, _: nats.Message, data: rawptr) {
+		(^State)(data).pulls += 1 // Withhold the first pull response after recovery.
+	}, &s)
+	assert(err == .None)
+	_, err = nats.subscribe(&peer, "$JS.API.CONSUMER.DELETE." + Stream + ".*", proc(_: ^nats.Connection, _: nats.Message, data: rawptr) {
+		(^State)(data).deletes += 1 // Cleanup is still pending when the caller releases its allocator.
+	}, &s)
+	assert(err == .None)
+	flush(&peer)
+	message := proc(_: ^nats.Connection, _: nats.Message, _: rawptr) { panic("unexpected ordered message") }
+	done := proc(_: ^nats.Connection, e: js.Error, data: rawptr) {
+		s := (^State)(data)
+		s.done += 1
+		s.err = e
+	}
+	for mode in 0..=3 {
+		s = {}
+		c: nats.Connection
+		connect(&c, endpoint)
+		budget :: 160 * time.Millisecond
+		start := time.tick_now()
+		id, start_err := js.ordered_consume(&c, Stream, 1, message, done, &s, expires = 5 * time.Millisecond, timeout = budget)
+		assert(start_err == .None)
+		if mode == 0 {
+			assert(js.ordered_stop(&c, id) == .None && s.done == 1 && s.err == js.Error(nats.Error.Cancelled))
+		} else {
+			for s.creates == 0 { assert(nbio.tick(time.Millisecond) == nil) }
+			flush(&peer) // The first 10008 reply has been sent.
+			assert(nbio.tick(5 * time.Millisecond) == nil && s.done == 0 && s.creates == 1)
+			if mode == 1 {
+				close(&c)
+				assert(s.done == 1 && s.err == js.Error(nats.Error.Disconnected))
+				// The old retry must not observe this new session at the same address.
+				connect(&c, endpoint)
+				until := time.tick_add(time.tick_now(), 65 * time.Millisecond)
+				for time.tick_diff(time.tick_now(), until) > 0 { assert(nbio.tick(5 * time.Millisecond) == nil) }
+				assert(s.creates == 1 && s.done == 1)
+			} else if mode == 2 {
+				assert(js.ordered_stop(&c, id) == .None && s.done == 1 && s.err == js.Error(nats.Error.Cancelled))
+			} else {
+				s.failed_create = true
+				for s.done == 0 && time.tick_since(start) < budget + 35 * time.Millisecond { assert(nbio.tick(time.Millisecond) == nil) }
+				assert(s.done == 1 && s.err == js.Error(nats.Error.Timeout) && s.creates == 2 && s.pulls == 1,
+					fmt.tprintf("ordered recovery: %v after %v", s, time.tick_since(start)))
+			}
+		}
+		close(&c)
+		flush(&peer)
+		assert(js.ordered_stop(&c, id) == .Invalid_Argument && s.done == 1)
+	}
+	fmt.println("PASS: ordered CREATE cancellation, close/reuse and stop during backoff, transient 10008 and shared recovery deadline")
+
+	s = {failed_create = true}
+	connection_tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&connection_tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&connection_tracker)
+	connection_tracker.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+	context.allocator = mem.tracking_allocator(&connection_tracker)
+	c: nats.Connection
+	assert(nats.connect(&c, endpoint, reconnect = nats.Reconnect_Options{max_attempts = 1, wait = 50 * time.Millisecond}) == .None)
+	wait_for_ready(&c)
+	second: State
+	Overlap :: struct { result: ^State, tracker: ^mem.Tracking_Allocator, other: js.Ordered_ID }
+	{
+		tracker: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&tracker, context.allocator)
+		defer mem.tracking_allocator_destroy(&tracker)
+		overlap := Overlap{result = &s, tracker = &tracker}
+		a: js.Ordered_ID
+		{
+			context.allocator = mem.tracking_allocator(&tracker)
+			a, err = js.ordered_consume(&c, Stream, 1, message, proc(c: ^nats.Connection, err: js.Error, data: rawptr) {
+				state := (^Overlap)(data)
+				assert(len(state.tracker.allocation_map) == 0, "the handle's allocator must be free before completion")
+				state.result.done += 1
+				state.result.err = err
+				assert(js.ordered_stop(c, state.other) == .None)
+			}, &overlap)
+		}
+		assert(err == .None)
+		overlap.other, err = js.ordered_consume(&c, Stream, 1, message, done, &second)
+		assert(err == .None)
+		until := time.tick_add(time.tick_now(), js.DEFAULT_TIMEOUT)
+		for s.pulls < 2 && time.tick_diff(time.tick_now(), until) > 0 { assert(nbio.tick(time.Millisecond) == nil) }
+		assert(s.pulls == 2 && s.done == 0 && second.done == 0)
+		{
+			context.allocator = mem.tracking_allocator(&tracker)
+			assert(js.ordered_stop(&c, a) == .None)
+		}
+		assert(s.done == 1 && s.err == js.Error(nats.Error.Cancelled))
+		assert(second.done == 1 && second.err == js.Error(nats.Error.Cancelled))
+	}
+	flush(&c)
+	flush(&peer)
+	assert(s.deletes == 2 && s.done == 1 && second.done == 1)
+	close(&c)
+	assert(len(connection_tracker.bad_free_array) == 0, "close must not free the heap-owned inbox or SUB through the connection allocator")
+	context.allocator = connection_tracker.backing
+	fmt.println("PASS: reentrant Ordered completion and cross-allocator connection close")
+}
+
+integration_ordered_shutdown :: proc(endpoint: net.Endpoint) {
+	Budget :: 800 * time.Millisecond
+	Result :: struct { messages, done: int, err: js.Error, delivered: time.Tick }
+	r: Result
+	c: nats.Connection
+	assert(nats.connect(&c, endpoint, reconnect = nats.Reconnect_Options{max_attempts = 1,
+		delay = proc(_: int, _: rawptr) -> time.Duration { return 500 * time.Millisecond }}) == .None)
+	wait_for_ready(&c)
+	_, err := js.ordered_consume(&c, "SHUTDOWN", 2, proc(_: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		r := (^Result)(data)
+		assert(r.messages == 0 && string(msg.data) == "x")
+		r.messages += 1
+		r.delivered = time.tick_now()
+	}, proc(_: ^nats.Connection, err: js.Error, data: rawptr) {
+		r := (^Result)(data)
+		r.done += 1
+		r.err = err
+	}, &r, expires = 50 * time.Millisecond, timeout = Budget)
+	assert(err == .None)
+	start := time.tick_now()
+	for r.done == 0 && time.tick_since(start) < 2 * time.Second { assert(nbio.tick(time.Millisecond) == nil) }
+	assert(r.messages == 1 && r.done == 1 && r.err == js.Error(nats.Error.Timeout), fmt.tprintf("ordered shutdown: %v", r))
+	elapsed := time.tick_since(r.delivered)
+	// Reusing the budget ends near 800 ms; restarting it after reconnect takes at least 1300 ms.
+	assert(elapsed >= Budget && elapsed < 1100 * time.Millisecond, fmt.tprintf("ordered shutdown budget: %v", elapsed))
+	assert(c.state == .Ready)
+	close(&c)
+	assert(r.done == 1)
+	fmt.println("PASS: Ordered handles 409 before disconnect and keeps the recovery deadline after reconnect")
+}
+
+integration_jetstream_ordered :: proc(c: ^nats.Connection, endpoint: net.Endpoint) {
+	Stream :: "ORDERED_PROBE"
+	Match :: "ordered.keep"
+	Skip :: "ordered.skip"
+	r: JS_Result
+	_, err := js.stream_create(c, {name = Stream, subjects = {"ordered.*"}, storage = .Memory}, proc(_: ^nats.Connection, _: js.Stream_Info, e: js.Error, data: rawptr) { js_result(data, e) }, &r)
+	assert(err == .None)
+	js_wait(&r)
+	ack := proc(_: ^nats.Connection, a: js.Pub_Ack, e: js.Error, data: rawptr) {
+		assert(e == nil && a.stream == Stream)
+		(^JS_Result)(data).sequence = a.sequence
+		js_result(data, e)
+	}
+	for subject, i in ([4]string{Match, Match, Skip, Match}) {
+		r = {}
+		_, err = js.publish(c, subject, {byte(i+1)}, ack, &r, headers = {{"X-Ordinal", fmt.tprintf("%d", i+1)}})
+		assert(err == .None)
+		js_wait(&r)
+		assert(r.sequence == u64(i+1))
+	}
+	State :: struct { id: js.Ordered_ID, count: int, initial, done: bool }
+	s: State
+	s.id, err = js.ordered_consume(c, Stream, 4, proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		s := (^State)(data)
+		value, found := nats.header_value(msg, "X-Ordinal")
+		expected := [3]string{"2", "4", "5"}
+		assert(s.count < len(expected) && found && value == expected[s.count] && msg.subject == Match && len(msg.data) == 0)
+		s.count += 1
+		if s.count == 2 { s.initial = true }
+		if s.count == 3 {
+			assert(js.ordered_stop(c, s.id) == .None)
+			assert(!s.done)
+		}
+	}, proc(_: ^nats.Connection, e: js.Error, data: rawptr) {
+		s := (^State)(data)
+		assert(!s.done && e == js.Error(nats.Error.Cancelled) && s.count == 3, fmt.tprintf("ordered result: %v", e))
+		s.done = true
+	}, &s, options = {filter_subject = Match, start_sequence = 2, headers_only = true}, expires = 300 * time.Millisecond)
+	assert(err == .None && nbio.run_until(&s.initial) == nil && s.count == 2)
+	name: [32]byte
+	r = {}
+	Check :: struct { name: ^[32]byte, result: ^JS_Result }
+	check := Check{&name, &r}
+	_, err = js.consumer_names(c, Stream, 0, proc(_: ^nats.Connection, page: js.Names_Page, e: js.Error, data: rawptr) {
+		check := (^Check)(data)
+		assert(e == nil && len(page.consumers) == 1 && len(page.consumers[0]) == len(check.name))
+		copy(check.name[:], page.consumers[0])
+		js_result(check.result, e)
+	}, &check)
+	assert(err == .None)
+	js_wait(&r)
+	r = {}
+	_, err = js.consumer_delete(c, Stream, string(name[:]), js_delete_result, &r)
+	assert(err == .None)
+	js_wait(&r)
+	r = {}
+	_, err = js.publish(c, Match, {5}, ack, &r, headers = {{"X-Ordinal", "5"}})
+	assert(err == .None)
+	js_wait(&r)
+	assert(r.sequence == 5 && nbio.run_until(&s.done) == nil && s.done)
+	assert(js.ordered_stop(c, s.id) == .Invalid_Argument)
+	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+	for {
+		r = {}
+		_, err = js.consumer_names(c, Stream, 0, proc(_: ^nats.Connection, page: js.Names_Page, e: js.Error, data: rawptr) {
+			assert(e == nil)
+			(^JS_Result)(data).count = u64(page.total)
+			js_result(data, e)
+		}, &r)
+		assert(err == .None)
+		js_wait(&r)
+		if r.count == 0 { break }
+		assert(time.tick_diff(time.tick_now(), deadline) > 0, "ordered consumer was not deleted")
+		assert(nbio.tick(10 * time.Millisecond) == nil)
+	}
+	// Insert a competing one-message pull before the ordered pull renews.
+	// The latter sees delivery sequence 3 and must replay 2 before exposing 3.
+	Gap :: struct { id: js.Ordered_ID, count: int, stolen, done: bool }
+	g: Gap
+	g.id, err = js.ordered_consume(c, Stream, 1, proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		g := (^Gap)(data)
+		g.count += 1
+		assert(len(msg.data) == 1 && msg.data[0] == byte(g.count))
+		if g.count == 1 {
+			marker :: "." + Stream + "."
+			at := strings.index(msg.reply, marker)
+			assert(at >= 0)
+			ack_tail := msg.reply[at+len(marker):]
+			reader, found := strings.split_by_byte_iterator(&ack_tail, '.')
+			assert(found && reader != "")
+			_, err := js.next(c, Stream, reader, proc(_: ^nats.Connection, m: nats.Message, data: rawptr) {
+				assert(len(m.data) == 1 && m.data[0] == 2)
+				(^Gap)(data).stolen = true
+			}, proc(_: ^nats.Connection, r: js.Fetch_Result, _: rawptr) { assert(r.end == .Filled && r.error == nil) }, g)
+			assert(err == .None)
+		} else if g.count == 3 { assert(js.ordered_stop(c, g.id) == .None) }
+	}, proc(_: ^nats.Connection, e: js.Error, data: rawptr) {
+		g := (^Gap)(data)
+		assert(!g.done && g.count == 3 && g.stolen && e == js.Error(nats.Error.Cancelled))
+		g.done = true
+	}, &g, expires = 5 * time.Millisecond, timeout = 40 * time.Millisecond)
+	assert(err == .None && nbio.run_until(&g.done) == nil && g.done)
+	reader: nats.Connection
+	assert(nats.connect(&reader, endpoint, reconnect = nats.Reconnect_Options{max_attempts = 2,
+		delay = proc(_: int, _: rawptr) -> time.Duration { return 250 * time.Millisecond }}) == .None)
+	wait_for_ready(&reader)
+	s = {}
+	s.id, err = js.ordered_consume(&reader, Stream, 4, proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		s := (^State)(data)
+		s.count += 1
+		assert(s.count <= 7 && len(msg.data) == 1 && msg.data[0] == byte(s.count))
+		if s.count == 5 { s.initial = true }
+		if s.count == 6 { assert(nats.stats(c).reconnects == 1) }
+		if s.count == 7 {
+			nats.close(c) // Detaches the current pull before its callback returns.
+			assert(js.ordered_stop(c, s.id) == .None)
+			assert(!s.done)
+		}
+	}, proc(_: ^nats.Connection, e: js.Error, data: rawptr) {
+		s := (^State)(data)
+		assert(!s.done && s.count == 7 && e == js.Error(nats.Error.Cancelled))
+		s.done = true
+	}, &s)
+	assert(err == .None && nbio.run_until(&s.initial) == nil && s.count == 5)
+	assert(nats.force_reconnect(&reader) == .None)
+	for i in 6..=8 {
+		r = {}
+		_, err = js.publish(c, Match, {byte(i)}, ack, &r)
+		assert(err == .None)
+		js_wait(&r)
+		assert(r.sequence == u64(i) && reader.state != .Ready)
+	}
+	assert(nbio.run_until(&s.done) == nil && s.done)
+	assert(s.count == 7) // Stop suppressed the rest of the available batch.
+	close(&reader)
+	r = {}
+	_, err = js.stream_delete(c, Stream, js_delete_result, &r)
+	assert(err == .None)
+	js_wait(&r)
+	fmt.println("PASS: ordered pull resumes after deletion, delivery gap and reconnect; filtering, headers and callback stop")
 }
 
 integration_jetstream_push :: proc(c: ^nats.Connection) {

@@ -24,6 +24,8 @@ main :: proc() {
 	case "jetstream": integration_jetstream(endpoint, os.args[3])
 	case "jetstream-push-script": integration_jetstream_push_script(endpoint)
 	case "jetstream-pull-script": integration_jetstream_pull_script(endpoint)
+	case "jetstream-ordered-script": integration_ordered_recovery_wire(endpoint)
+	case "jetstream-ordered-shutdown": integration_ordered_shutdown(endpoint)
 	case "jetstream-consume-disconnect": integration_jetstream_consume_disconnect(endpoint)
 	case "jetstream-route": integration_jetstream_route(endpoint, os.args[3], os.args[4])
 	case "kv": integration_kv(endpoint, os.args[3])

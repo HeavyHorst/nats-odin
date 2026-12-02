@@ -142,6 +142,16 @@ EOF
     timeout 10 "$scratch/odin" jetstream-pull-script "127.0.0.1:$((port + 1))" || { cat "$scratch/pull.log" >&2; exit 1; }
     wait "$proxy_pid" || { cat "$scratch/pull.log" >&2; exit 1; }
     proxy_pid=
+    "$server" -a 127.0.0.1 -p "$port" >"$scratch/ordered.log" 2>&1 &
+    server_pid=$!
+    wait_for_log 'Server is ready' "$scratch/ordered.log" "$server_pid"
+    timeout 10 "$scratch/odin" jetstream-ordered-script "$endpoint"
+    python3 tools/jetstream_pull_peer.py "$((port + 1))" ordered-shutdown >"$scratch/ordered-shutdown.log" 2>&1 &
+    proxy_pid=$!
+    wait_for_log LISTENING "$scratch/ordered-shutdown.log" "$proxy_pid"
+    timeout 10 "$scratch/odin" jetstream-ordered-shutdown "127.0.0.1:$((port + 1))" || { cat "$scratch/ordered-shutdown.log" >&2; exit 1; }
+    wait "$proxy_pid" || { cat "$scratch/ordered-shutdown.log" >&2; exit 1; }
+    proxy_pid=
     exit
 fi
 if [[ $mode == permissions ]]; then

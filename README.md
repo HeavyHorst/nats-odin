@@ -218,6 +218,19 @@ are outstanding, open a group with `publish_group_open`, then use
 completion callback after all per-message callbacks, including failures. Keep
 the group at a stable address on the connection's event loop until completion.
 
+Use `ordered_consume` for a continuous, ACK-free pull with a temporary broker
+consumer. It accepts a subject filter, an inclusive starting stream sequence,
+and headers-only delivery. If the broker deletes the consumer or the client
+detects a delivery gap, it recreates the consumer starting after the last
+delivered stream sequence. This can only replay messages still in the stream.
+If Core reconnect is configured, recreation also handles connection loss,
+including a broker `409 Server Shutdown` sent before disconnect. The recovery
+timeout also bounds the first pull after recreation.
+`ordered_stop` ends local delivery and attempts to delete the temporary consumer.
+The broker rejects this ACK-free consumer on WorkQueue streams and its single
+replica on replicated Interest streams. One-shot ordered fetches and the other
+initial delivery policies of the Go client are not supported.
+
 ### Domains and API prefixes
 
 Use `js.route_domain("HUB")` for `$JS.HUB.API`, or
