@@ -1,8 +1,12 @@
-"""Script JetStream pull heartbeat frames and push control frames."""
+"""Script JetStream pull terminal frames and push control frames."""
 import json
 import socket
 import sys
 import time
+
+COMPLETE = "Batch Completed"
+TOO_LARGE = "Message Size Exceeds MaxBytes"
+
 
 def serve(conn, version):
     conn.sendall(f'INFO {{"version":"{version}","max_payload":1048576,"headers":true}}\r\n'.encode())
@@ -34,24 +38,39 @@ def serve(conn, version):
             inbox, = reply
             sid = subs[inbox]
             request = json.loads(payload)
-            assert request["expires"] > 0
+            if consumer in ("NO_WAIT_EMPTY", "NO_WAIT_PARTIAL"):
+                assert request["no_wait"] is True and "expires" not in request
+            else:
+                assert request["expires"] > 0 and "no_wait" not in request
 
             def delivery(seq, ack_stream="PULL_PROBE", ack_consumer=consumer):
                 ack = f"$JS.ACK.{ack_stream}.{ack_consumer}.1.{seq}.{seq}.1767225600000000000.0"
                 return f"MSG jet.pull {sid} {ack} 1\r\n".encode() + bytes([96 + seq]) + b"\r\n"
 
+            def status(description, *counts):
+                hdr = f"NATS/1.0 409 {description}\r\n"
+                hdr += "".join(f"Nats-Pending-Messages: {count}\r\n" for count in counts)
+                hdr += "Nats-Pending-Bytes: 1\r\n\r\n"
+                return f"HMSG {inbox} {sid} {len(hdr)} {len(hdr)}\r\n".encode() + hdr.encode() + b"\r\n"
+
+            if version == "2.11.8":
+                assert consumer == "OLD" and request["batch"] == 1 and "max_bytes" not in request
+                conn.sendall(delivery(1))
+                continue
+
             def header_message(header, subject=inbox, reply=b""):
                 size = str(len(header)).encode()
                 return b"HMSG " + subject.encode() + b" " + sid.encode() + reply + b" " + size + b" " + size + b"\r\n" + header + b"\r\n"
 
-            if consumer == "SILENT":
+            if consumer in ("SILENT", "SILENT_CAPPED"):
                 assert request["batch"] == 3 and request["idle_heartbeat"] == 200_000_000
+                assert request.get("max_bytes") == (1024 if consumer == "SILENT_CAPPED" else None)
                 # Together these intervals exceed the original 400 ms budget,
                 # but each valid activity arrives before the refreshed budget.
                 time.sleep(0.23)
                 conn.sendall(header_message(b"NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 0\r\n\r\n"))
                 time.sleep(0.23)
-                ack = b" $JS.ACK.PULL_PROBE.SILENT.1.1.1.1767225600000000000.0"
+                ack = f" $JS.ACK.PULL_PROBE.{consumer}.1.1.1.1767225600000000000.0".encode()
                 conn.sendall(header_message(b"NATS/1.0 100 Idle Heartbeat\r\n\r\n", "jet.pull", ack))
                 time.sleep(0.23)
                 conn.sendall(delivery(2))
@@ -83,8 +102,54 @@ def serve(conn, version):
                 continue
 
             assert request["batch"] == (3 if consumer == "PARTIAL" else 2)
-            raise AssertionError(consumer)
-    assert seen == ["SILENT", "WRONG_STREAM", "WRONG_CONSUMER", "LEGACY_ACK", "ITERATOR", "ITERATOR"], seen
+            assert request["max_bytes"] == (len("jet.pull$JS.ACK.PULL_PROBE.EXACT.1.1.1.1767225600000000000.0a")
+                                            if consumer == "EXACT" else 1024)
+            if consumer == "COMPLETE":
+                assert request["idle_heartbeat"] == 100_000_000
+                conn.sendall(status(COMPLETE, 0))
+                time.sleep(0.35)
+                conn.sendall(delivery(1) + delivery(2))
+            elif consumer == "PARTIAL":
+                assert "idle_heartbeat" not in request
+                conn.sendall(status(TOO_LARGE, 1) + delivery(1) + delivery(2))
+            elif consumer == "EXACT":
+                conn.sendall(delivery(1))
+            elif consumer == "MISSING":
+                conn.sendall(status(COMPLETE))
+            elif consumer == "DUPLICATE":
+                conn.sendall(status(COMPLETE, 0, 0))
+            elif consumer == "SIGNED":
+                conn.sendall(status(TOO_LARGE, "+1"))
+            elif consumer == "OVERFLOW":
+                conn.sendall(status(COMPLETE, 2**64))
+            elif consumer == "TOO_BIG":
+                conn.sendall(status(TOO_LARGE, 3))
+            elif consumer == "WRONG_ZERO":
+                conn.sendall(status(TOO_LARGE, 0))
+            elif consumer == "ALREADY_DELIVERED":
+                conn.sendall(delivery(1) + status(TOO_LARGE, 2))
+            elif consumer == "NO_WAIT_EMPTY":
+                conn.sendall(header_message(b"NATS/1.0 404 No Messages\r\n\r\n"))
+            elif consumer in ("NO_WAIT_PARTIAL", "BROKER_TIMEOUT"):
+                if consumer == "BROKER_TIMEOUT":
+                    assert request["idle_heartbeat"] == 200_000_000
+                remaining = 1024 - len(f"jet.pull$JS.ACK.PULL_PROBE.{consumer}.1.1.1.1767225600000000000.0a")
+                hdr = f"NATS/1.0 408 Request Timeout\r\nNats-Pending-Messages: 1\r\nNats-Pending-Bytes: {remaining}\r\n\r\n"
+                conn.sendall(delivery(1) + header_message(hdr.encode()))
+            elif consumer == "TIMEOUT":
+                conn.sendall(status(COMPLETE, 0))
+            elif consumer == "CANCEL":
+                conn.sendall(status(TOO_LARGE, 1) + delivery(1))
+            elif consumer == "DISCONNECT":
+                conn.sendall(status(COMPLETE, 0) + delivery(1))
+                conn.shutdown(socket.SHUT_WR)
+            else:
+                raise AssertionError(consumer)
+    assert seen == (["OLD"] if version == "2.11.8" else [
+        "SILENT", "SILENT_CAPPED", "WRONG_STREAM", "WRONG_CONSUMER", "LEGACY_ACK", "ITERATOR", "ITERATOR",
+        "COMPLETE", "PARTIAL", "EXACT", "MISSING", "DUPLICATE", "SIGNED", "OVERFLOW", "TOO_BIG", "WRONG_ZERO",
+        "ALREADY_DELIVERED", "NO_WAIT_EMPTY", "NO_WAIT_PARTIAL", "BROKER_TIMEOUT", "TIMEOUT", "CANCEL", "DISCONNECT",
+    ]), seen
 
 
 def serve_push(conn):
@@ -133,7 +198,8 @@ with socket.create_server(("127.0.0.1", int(sys.argv[1]))) as server:
             conn.settimeout(5)
             serve_push(conn)
         sys.exit(0)
-    conn, _ = server.accept()
-    with conn:
-        conn.settimeout(5)
-        serve(conn, "2.15.3")
+    for version in ("2.11.9", "2.11.8"):
+        conn, _ = server.accept()
+        with conn:
+            conn.settimeout(5)
+            serve(conn, version)

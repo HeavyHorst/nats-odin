@@ -243,16 +243,24 @@ one. Each message callback borrows its payload, headers and ACK subject. Copy
 the ACK subject if you plan to acknowledge the message after the callback.
 There is no internal batch buffer. The completion callback runs exactly once
 after a successful start and reports how many messages were delivered, even if
-the pull expires, is cancelled, or loses its connection. `.Exhausted` is normal
-for incomplete No-Wait pulls; `.Failed` carries transport or broker details.
+the pull expires, is cancelled, or loses its connection. Set `max_bytes` to
+bound a batch by broker-accounted message bytes as well as message count.
+`.Exhausted` is normal for incomplete No-Wait pulls or when the next message
+does not fit the remaining byte budget. `.Failed` carries transport or broker details.
+This client supports byte-limited pulls on NATS Server releases 2.11.9 and
+newer. The client checks the connected Core peer's advertised version. If that
+peer routes the pull to other JetStream nodes, those nodes must also meet the
+support floor. Unlimited pulls skip the version check.
 Use `fetch_until` for an absolute monotonic deadline.
 
 For a waiting pull, set `idle_heartbeat` to detect inactivity even when Core
 is still connected. The interval must be strictly less than half the broker's
 round expiry; zero (the default) disables the check. Two intervals without an
 idle heartbeat or valid delivery end the round with `Client_Error.No_Heartbeat`.
-The hard local deadline still applies. The broker can also drop heartbeat-enabled
-requests when `MaxWaiting` is full, so this error does not diagnose the cause.
+After a terminal byte-limit `409`, only the hard local deadline applies while
+the client waits for deliveries already counted by the broker. The broker can
+also drop heartbeat-enabled requests when `MaxWaiting` is full, so this error
+does not diagnose the cause.
 
 `cancel_fetch` stops local delivery; the broker may already have sent messages
 that will be redelivered if they are not acknowledged. Reconnect neither
@@ -260,8 +268,6 @@ replays an outstanding `fetch` nor retries a publish that lost its PubAck. If th
 outcome of a publish is unknown, retry with the same message ID within the
 stream's deduplication window. `ack` and `nak` only queue writes; use
 `ack_confirmed` to wait for the broker's reply. Delivery is at-least-once.
-
-The MVP does not include byte-limited pulls.
 
 Use `consume` for continuous callback delivery from an existing pull consumer.
 It renews after confirmed broker expiry. If transport loss interrupts a pull,

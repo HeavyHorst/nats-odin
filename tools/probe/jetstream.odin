@@ -172,6 +172,7 @@ integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
 	assert(mode == "core")
 	integration_jetstream_push(&c)
 	integration_jetstream_push_reconnect(endpoint)
+	integration_jetstream_pull(&c)
 	integration_jetstream_consume(&c)
 	integration_jetstream_messages_reconnect(&c, endpoint)
 	integration_jetstream_publish_group(&c)

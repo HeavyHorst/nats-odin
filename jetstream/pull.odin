@@ -18,6 +18,8 @@ Fetch_Done :: #type proc(c: ^nats.Connection, result: Fetch_Result, data: rawptr
 	sid: nats.Subscription_ID,
 	stream, consumer: string, // Owned only for heartbeat-enabled one-shot pulls.
 	batch: int,
+	bytes_left: i64,
+	terminal_count: Maybe(int),
 	no_wait, confirmed_end: bool,
 	on_message: Fetch_Handler,
 	on_done: Fetch_Done,
@@ -28,47 +30,62 @@ Fetch_Done :: #type proc(c: ^nats.Connection, result: Fetch_Result, data: rawptr
 
 // Each callback borrows the message. Every accepted pull completes exactly
 // once, even if a message callback cancels the pull or closes the connection.
+// max_bytes = 0 means no byte limit. The broker counts the subject, ACK
+// subject, headers and body. Hitting either limit exactly is Filled; if the
+// next message won't fit, the pull is Exhausted and leaves that message pending.
+// This client supports positive max_bytes on NATS Server releases 2.11.9 and
+// newer. It checks the Core peer's INFO version; any JetStream nodes serving
+// routed pulls must also meet that support floor.
 // A positive idle_heartbeat must be less than half the broker expiry. Two
 // silent intervals fail the pull with .No_Heartbeat; zero disables monitoring.
 fetch :: proc(c: ^nats.Connection, stream, consumer: string, batch: int,
 	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {},
-	idle_heartbeat: time.Duration = 0) -> (Fetch_ID, nats.Error) {
+	idle_heartbeat: time.Duration = 0, max_bytes: i64 = 0) -> (Fetch_ID, nats.Error) {
 	if timeout <= 0 { return 0, .Invalid_Argument }
 	return fetch_until(c, stream, consumer, batch, time.tick_add(time.tick_now(), timeout), on_message, on_done, data,
-		route = route, idle_heartbeat = idle_heartbeat)
+		max_bytes = max_bytes, route = route, idle_heartbeat = idle_heartbeat)
 }
 
 fetch_no_wait :: proc(c: ^nats.Connection, stream, consumer: string, batch: int,
-	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (Fetch_ID, nats.Error) {
+	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {},
+	max_bytes: i64 = 0) -> (Fetch_ID, nats.Error) {
 	if timeout <= 0 { return 0, .Invalid_Argument }
-	return fetch_until(c, stream, consumer, batch, time.tick_add(time.tick_now(), timeout), on_message, on_done, data, no_wait = true, route = route)
+	return fetch_until(c, stream, consumer, batch, time.tick_add(time.tick_now(), timeout), on_message, on_done, data,
+		no_wait = true, max_bytes = max_bytes, route = route)
 }
 
 fetch_until :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, deadline: time.Tick,
 	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr = nil, no_wait := false, route: Route = {},
-	idle_heartbeat: time.Duration = 0) -> (Fetch_ID, nats.Error) {
+	idle_heartbeat: time.Duration = 0, max_bytes: i64 = 0) -> (Fetch_ID, nats.Error) {
 	return fetch_batch(c, stream, consumer, batch, deadline, on_message, on_done, data, no_wait,
-		route = route, idle_heartbeat = idle_heartbeat)
+		max_bytes = max_bytes, route = route, idle_heartbeat = idle_heartbeat)
 }
 
 @(private)
 fetch_batch :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, deadline: time.Tick,
 	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr, no_wait: bool, broker_expiry: time.Duration = 0,
-	confirmed_end := false, route: Route = {}, idle_heartbeat: time.Duration = 0) -> (Fetch_ID, nats.Error) {
-	if !valid_name(stream) || !valid_name(consumer) || batch <= 0 || batch > MAX_BATCH || on_message == nil || on_done == nil { return 0, .Invalid_Argument }
+	confirmed_end := false, max_bytes: i64 = 0, route: Route = {}, idle_heartbeat: time.Duration = 0) -> (Fetch_ID, nats.Error) {
+	if !valid_name(stream) || !valid_name(consumer) || batch <= 0 || batch > MAX_BATCH || max_bytes < 0 ||
+		on_message == nil || on_done == nil { return 0, .Invalid_Argument }
 	remaining := time.tick_diff(time.tick_now(), deadline)
 	if remaining <= 0 { return 0, .Timeout }
 	expiry := remaining if broker_expiry == 0 else broker_expiry
 	if idle_heartbeat < 0 || (idle_heartbeat > 0 && (no_wait || idle_heartbeat > (expiry - 1) / 2)) {
 		return 0, .Invalid_Argument
 	}
+	if max_bytes > 0 {
+		if c.state != .Ready { return 0, .Invalid_State }
+		if !supports_pull_bytes(nats.server_info(c).version) { return 0, .Unsupported_Server }
+	}
 	subject := api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.MSG.NEXT.%s.%s", stream, consumer)
 	payload_buf: [128]byte
+	limits_buf: [32]byte
+	limits := fmt.bprintf(limits_buf[:], `,"max_bytes":%d`, max_bytes) if max_bytes > 0 else ""
 	heartbeat_buf: [40]byte
 	heartbeat := fmt.bprintf(heartbeat_buf[:], `,"idle_heartbeat":%d`, i64(idle_heartbeat)) if idle_heartbeat > 0 else ""
-	payload := fmt.bprintf(payload_buf[:], `%s%d,"no_wait":true}`, `{"batch":`, batch) if no_wait else
-		fmt.bprintf(payload_buf[:], `%s%d,"expires":%d%s}`, `{"batch":`, batch, i64(expiry), heartbeat)
-	p := new_clone(Pull{batch = batch, no_wait = no_wait, confirmed_end = confirmed_end,
+	payload := fmt.bprintf(payload_buf[:], `%s%d%s,"no_wait":true}`, `{"batch":`, batch, limits) if no_wait else
+		fmt.bprintf(payload_buf[:], `%s%d%s,"expires":%d%s}`, `{"batch":`, batch, limits, i64(expiry), heartbeat)
+	p := new_clone(Pull{batch = batch, bytes_left = max_bytes, no_wait = no_wait, confirmed_end = confirmed_end,
 		on_message = on_message, on_done = on_done, data = data, allocator = context.allocator})
 	if idle_heartbeat > 0 && !confirmed_end {
 		p.stream, p.consumer = strings.clone(stream), strings.clone(consumer)
@@ -95,8 +112,56 @@ cancel_fetch :: proc(c: ^nats.Connection, id: Fetch_ID) -> nats.Error {
 }
 
 @(private)
+supports_pull_bytes :: proc(advertised: string) -> bool {
+	// Require a released major.minor.patch version (optionally with build metadata).
+	version := strings.trim_prefix(advertised, "v")
+	if build := strings.index_byte(version, '+'); build >= 0 {
+		if build == len(version) - 1 { return false }
+		version = version[:build]
+	}
+	parts: [3]u64
+	for &part, i in parts {
+		end := strings.index_byte(version, '.')
+		if (end < 0) != (i == len(parts) - 1) { return false }
+		if end < 0 { end = len(version) }
+		value, ok := pull_decimal(version[:end])
+		if !ok { return false }
+		part = value
+		if end < len(version) { version = version[end + 1:] }
+	}
+	return parts[0] > 2 || parts[0] == 2 && (parts[1] > 11 || parts[1] == 11 && parts[2] >= 9)
+}
+
+@(private)
+pull_decimal :: proc(text: string) -> (value: u64, ok: bool) {
+	if text == "" { return 0, false }
+	for ch in transmute([]byte)text {
+		if ch < '0' || ch > '9' { return 0, false }
+		digit := u64(ch - '0')
+		if value > (max(u64) - digit) / 10 { return 0, false }
+		value = 10 * value + digit
+	}
+	return value, true
+}
+
+@(private)
+pull_pending_messages :: proc(msg: nats.Message) -> (pending: u64, ok: bool) {
+	fields := nats.header_fields(msg)
+	for fields != "\r\n" {
+		field, valid := nats.next_header(&fields)
+		if !valid { return 0, false }
+		if !strings.equal_fold(field.name, "Nats-Pending-Messages") { continue }
+		if ok { return 0, false }
+		pending, ok = pull_decimal(field.value)
+		if !ok { return }
+	}
+	return
+}
+
+@(private)
 on_pull_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
 	p := (^Pull)(data)
+	terminal_count, have_count := p.terminal_count.(int)
 	if status, found := wire_status(msg); msg.reply == "" && found {
 		switch {
 		case status.code == 100:
@@ -104,15 +169,33 @@ on_pull_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
 				nats.set_reply_stream_idle(c, p.sid, true)
 			}
 			return // Informational frame, not a delivery.
-		case p.no_wait && status.code == 404 && status.description == "No Messages":
+		case !have_count && p.no_wait && status.code == 404 && status.description == "No Messages":
 			p.result.end = .Exhausted
 		case status.code == 408 && status.description == "Request Timeout":
-			// Older brokers end a partial No-Wait batch with 408 and its unfilled count.
+			// Older brokers and replicated deliveries can end a partial No-Wait
+			// batch with 408 and its unfilled count.
 			pending, _ := nats.header_value(msg, "Nats-Pending-Messages")
 			buf: [20]byte
 			legacy_end := p.result.received > 0 && pending == fmt.bprintf(buf[:], "%d", p.batch - p.result.received)
-			if p.no_wait && (!p.confirmed_end || legacy_end) || p.confirmed_end && !p.no_wait { p.result.end = .Exhausted }
+			if !have_count && (p.no_wait && (!p.confirmed_end || legacy_end) || p.confirmed_end && !p.no_wait) { p.result.end = .Exhausted }
 			else { p.result.error = nats.Error.Timeout }
+		case p.bytes_left > 0 && status.code == 409 &&
+			(status.description == "Batch Completed" || status.description == "Message Size Exceeds MaxBytes"):
+			// An R3 consumer may send the terminal status before Raft releases
+			// the deliveries already charged against this request's batch.
+			pending, ok := pull_pending_messages(msg)
+			batch_completed := status.description == "Batch Completed"
+			if have_count || !ok || pending > u64(p.batch - p.result.received) || (pending == 0) != batch_completed {
+				p.result.error = Client_Error.Invalid_Response
+			} else {
+				p.result.end = .Filled if batch_completed else .Exhausted
+				target := p.batch - int(pending)
+				if p.result.received < target {
+					p.terminal_count = target
+					nats.set_reply_stream_idle(c, p.sid, false)
+					return
+				}
+			}
 		case status.code == 503: p.result.error = nats.Error.No_Responders
 		case: p.result.error = status
 		}
@@ -127,10 +210,29 @@ on_pull_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
 			return
 		}
 	}
+	filled := p.result.received + 1 == p.batch
+	if p.bytes_left > 0 {
+		size := i64(len(msg.subject)) + i64(len(msg.reply)) + i64(len(msg.headers)) + i64(len(msg.data))
+		if size > p.bytes_left {
+			p.result.error = Client_Error.Invalid_Response
+			_ = nats.end_reply_stream(c, p.sid, .None)
+			return
+		}
+		p.bytes_left -= size
+		if have_count && p.bytes_left == 0 {
+			// Both 409 statuses imply a positive byte remainder. An exact
+			// byte fill cannot precede or accompany either terminal status.
+			p.result.error = Client_Error.Invalid_Response
+			_ = nats.end_reply_stream(c, p.sid, .None)
+			return
+		}
+		// When a message fits exactly, the broker ends the pull without a status.
+		filled = filled || p.bytes_left == 0
+	}
 	p.result.received += 1
 	if !p.confirmed_end { nats.set_reply_stream_idle(c, p.sid, true) }
 	p.on_message(c, msg, p.data)
-	if p.result.received == p.batch { _ = nats.end_reply_stream(c, p.sid, .None) }
+	if filled || have_count && p.result.received == terminal_count { _ = nats.end_reply_stream(c, p.sid, .None) }
 }
 
 @(private)
