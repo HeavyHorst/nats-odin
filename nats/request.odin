@@ -50,7 +50,7 @@ request_until :: proc(c: ^Connection, subject: string, data: []byte, deadline: t
 			delete(inbox)
 			return 0, err
 		}
-		c.inbox = inbox
+		c.inbox, c.inbox_allocator = inbox, context.allocator
 		c.requests = make(map[Request_ID]^Pending_Request)
 	}
 	remaining := time.tick_diff(time.tick_now(), deadline)

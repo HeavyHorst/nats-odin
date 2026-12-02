@@ -66,7 +66,7 @@ on_subscription_drain :: proc(c: ^Connection, err: Error, data: rawptr) {
 @(private)
 remove_subscription :: proc(c: ^Connection, sid: Subscription_ID) {
 	if sub, ok := c.subscriptions[sid]; ok {
-		delete(sub.command)
+		if sub.command != "" { delete(sub.command, sub.command_allocator) }
 		delete_key(&c.subscriptions, sid)
 		if sub.queue != nil { detach_queue(sub.queue, .Disconnected) }
 	}

@@ -46,6 +46,7 @@ Connection :: struct {
 	heartbeat_pending: bool,
 	headers: bool,
 	inbox: string,
+	inbox_allocator: mem.Allocator,
 	request_id: Request_ID,
 	requests: map[Request_ID]^Pending_Request,
 	flushes: [64]Pending_Flush,
@@ -77,6 +78,7 @@ Connection :: struct {
 	handler: Message_Handler,
 	user_data: rawptr,
 	command: string,
+	command_allocator: mem.Allocator,
 	draining: bool,
 	delivered, limit, session_start: u64,
 	queue: ^Receive_Queue,
@@ -223,7 +225,7 @@ subscribe :: proc(c: ^Connection, subject: string, handler: Message_Handler, use
 	if err := enqueue(c, line); err != .None { return 0, err }
 	c.next_sid = sid
 	command := strings.clone(line) if c.pool != nil && c.pool.options.max_attempts > 0 else ""
-	c.subscriptions[sid] = {handler = handler, user_data = user_data, command = command}
+	c.subscriptions[sid] = {handler = handler, user_data = user_data, command = command, command_allocator = context.allocator}
 	return sid, .None
 }
 
@@ -314,8 +316,8 @@ finish_close :: proc(c: ^Connection) {
 	c.server = {}
 	c.server_error_handler = nil
 	c.server_error_data = nil
-	delete(c.inbox)
-	c.inbox = ""
+	if c.inbox != "" { delete(c.inbox, c.inbox_allocator) }
+	c.inbox, c.inbox_allocator = "", {}
 	delete(c.requests)
 	c.requests = nil
 	if c.pool != nil {
@@ -329,7 +331,7 @@ finish_close :: proc(c: ^Connection) {
 	delete(c.pending)
 	delete(c.in_flight)
 	for _, sub in c.subscriptions {
-		delete(sub.command)
+		if sub.command != "" { delete(sub.command, sub.command_allocator) }
 		if sub.queue != nil { detach_queue(sub.queue, .Disconnected) }
 	}
 	delete(c.subscriptions)
@@ -557,7 +559,11 @@ parse_input :: proc(c: ^Connection) {
 				sub.delivered += 1
 				remove := sub.limit != 0 && sub.delivered >= sub.limit && !sub.draining
 				handler, data := sub.handler, sub.user_data
-				if remove { sub.limit = 0; delete(sub.command); sub.command = "" }
+				if remove {
+					sub.limit = 0
+					if sub.command != "" { delete(sub.command, sub.command_allocator) }
+					sub.command = ""
+				}
 				handler(c, msg, data)
 				if remove { remove_subscription(c, sid) }
 			}

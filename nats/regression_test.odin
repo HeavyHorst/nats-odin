@@ -1,5 +1,6 @@
 package nats
 
+import "core:mem"
 import "core:nbio"
 import "core:net"
 import "core:fmt"
@@ -241,6 +242,44 @@ test_ws_aggregate_binary_frame :: proc(t: ^testing.T) {
 		testing.expect(t, c.state == .Ready && count == i + 1)
 	}
 	testing.expect(t, len(c.input) == 0 && c.statistics.in_messages == 3)
+}
+
+@(test)
+test_request_inbox_and_subscription_commands_keep_their_allocator :: proc(t: ^testing.T) {
+	assert(nbio.acquire_thread_event_loop() == nil)
+	defer nbio.release_thread_event_loop()
+	c := Connection{state = .Ready, receiving = true, sending = true, max_payload = MAX_IN_PAYLOAD,
+		pool = new_clone(Server_Pool{options = {max_attempts = 1}}),
+		pending = make([dynamic]byte, 0, MAX_PENDING), input = make([dynamic]byte, 0, 128),
+		subscriptions = make(map[Subscription_ID]Subscription)}
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	explicit, automatic: Subscription_ID
+	delivered := 0
+	{
+		context.allocator = mem.tracking_allocator(&tracker)
+		id, err := request(&c, "request", nil, proc(_: ^Connection, _: Message, err: Error, _: rawptr) {
+			assert(err == .Cancelled)
+		})
+		assert(err == .None && cancel_request(&c, id) == .None)
+		handler := proc(_: ^Connection, _: Message, data: rawptr) { (^int)(data)^ += 1 }
+		explicit, err = subscribe(&c, "explicit", handler, &delivered)
+		assert(err == .None)
+		automatic, err = subscribe(&c, "automatic", handler, &delivered)
+		assert(err == .None)
+	}
+	assert(unsubscribe(&c, explicit) == .None)
+	assert(auto_unsubscribe(&c, automatic, 1) == .None)
+	append(&c.input, fmt.tprintf("MSG automatic %d 1\r\nx\r\n", automatic))
+	parse_input(&c)
+	testing.expect_value(t, delivered, 1)
+	close(&c)
+	c.receiving, c.sending = false, false
+	finish_close(&c)
+	assert(nbio.run() == nil)
+	testing.expect_value(t, c.state, State.Closed)
+	testing.expect_value(t, len(tracker.allocation_map), 0)
 }
 
 @(test)
