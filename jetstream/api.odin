@@ -93,6 +93,18 @@ Names_Page :: struct {
 	total, offset, limit: int,
 	streams, consumers: []string,
 }
+Streams_Page :: struct {
+	total, offset, limit: int,
+	streams: []Stream_Info,
+	missing: []string,
+	offline: map[string]string,
+}
+Consumers_Page :: struct {
+	total, offset, limit: int,
+	consumers: []Consumer_Info,
+	missing: []string,
+	offline: map[string]string,
+}
 Stored_Message :: struct {
 	subject, created: string,
 	revision: u64,
@@ -108,6 +120,8 @@ Delete_Handler :: #type proc(c: ^nats.Connection, value: Delete_Result, err: Err
 Purge_Handler :: #type proc(c: ^nats.Connection, value: Purge_Result, err: Error, data: rawptr)
 Account_Handler :: #type proc(c: ^nats.Connection, value: Account_Info, err: Error, data: rawptr)
 Names_Handler :: #type proc(c: ^nats.Connection, value: Names_Page, err: Error, data: rawptr)
+Streams_Handler :: #type proc(c: ^nats.Connection, value: Streams_Page, err: Error, data: rawptr)
+Consumers_Handler :: #type proc(c: ^nats.Connection, value: Consumers_Page, err: Error, data: rawptr)
 
 account_info :: proc(c: ^nats.Connection, handler: Account_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	return rpc(Account_Info, c, api_subject(&Routed_Subject_Buffer{}, route, "INFO"), nil, handler, data, timeout)
@@ -119,9 +133,23 @@ stream_names :: proc(c: ^nats.Connection, offset: int, handler: Names_Handler, d
 	return control(Names_Page, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.NAMES"), struct { offset: int }{offset}, handler, data, timeout)
 }
 
+// List detailed stream information. A subject filter selects streams whose
+// subjects intersect the filter. All page contents are borrowed.
+stream_list :: proc(c: ^nats.Connection, offset: int, handler: Streams_Handler, data: rawptr = nil,
+	timeout := DEFAULT_TIMEOUT, filter := "", route: Route = {}) -> (nats.Request_ID, nats.Error) {
+	if offset < 0 || (filter != "" && !valid_filter(filter)) { return 0, .Invalid_Argument }
+	return control(Streams_Page, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.LIST"), struct { offset: int, subject: string }{offset, filter}, handler, data, timeout)
+}
+
 consumer_names :: proc(c: ^nats.Connection, stream: string, offset: int, handler: Names_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	if !valid_name(stream) || offset < 0 { return 0, .Invalid_Argument }
 	return control(Names_Page, c, api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.NAMES.%s", stream), struct { offset: int }{offset}, handler, data, timeout)
+}
+
+consumer_list :: proc(c: ^nats.Connection, stream: string, offset: int, handler: Consumers_Handler, data: rawptr = nil,
+	timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
+	if !valid_name(stream) || offset < 0 { return 0, .Invalid_Argument }
+	return control(Consumers_Page, c, api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.LIST.%s", stream), struct { offset: int }{offset}, handler, data, timeout)
 }
 
 stream_create :: proc(c: ^nats.Connection, config: Stream_Config, handler: Stream_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
@@ -258,6 +286,13 @@ stream_get_message :: proc(c: ^nats.Connection, stream: string, handler: Stored_
 	return id, err
 }
 
+stream_delete_message :: proc(c: ^nats.Connection, stream: string, sequence: u64, handler: Delete_Handler,
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, erase := false, route: Route = {}) -> (nats.Request_ID, nats.Error) {
+	if !valid_name(stream) || sequence == 0 { return 0, .Invalid_Argument }
+	return control(Delete_Result, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.MSG.DELETE.%s", stream),
+		struct { seq: u64, no_erase: bool }{sequence, !erase}, handler, data, timeout)
+}
+
 consumer_create :: proc(c: ^nats.Connection, stream: string, config: Consumer_Config, handler: Consumer_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	return consumer_configure(c, stream, config, handler, data, timeout, "create", route)
 }
@@ -382,7 +417,7 @@ rpc_until :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []b
 			p.handler(c, {}, Client_Error.Invalid_Response, p.data)
 		} else if api_error, found := response.error.?; found {
 			p.handler(c, {}, api_error, p.data)
-		} else if json.unmarshal(msg.data, &value, .JSON, mem.dynamic_arena_allocator(&arena)) != nil || !valid_response(value, p.expected_stream) {
+		} else if !decode_response(msg.data, &value, p.expected_stream, mem.dynamic_arena_allocator(&arena)) {
 			p.handler(c, {}, Client_Error.Invalid_Response, p.data)
 		} else {
 			p.handler(c, value, nil, p.data)
@@ -390,6 +425,33 @@ rpc_until :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []b
 	}, p, headers)
 	if err != .None { delete(p.expected_stream); free(p) }
 	return id, err
+}
+
+@(private)
+decode_response :: proc(data: []byte, value: ^$T, expected_stream: string, allocator: mem.Allocator) -> bool {
+	when T == Streams_Page || T == Consumers_Page {
+		// Zero is a legitimate offset or total. Maybe distinguishes a missing
+		// field (or null) from an explicit zero or empty array.
+		wire: struct {
+			total, offset, limit: Maybe(int),
+			streams: Maybe([]Stream_Info),
+			consumers: Maybe([]Consumer_Info),
+			missing: []string,
+			offline: map[string]string,
+		}
+		if json.unmarshal(data, &wire, .JSON, allocator) != nil { return false }
+		total, has_total := wire.total.?
+		offset, has_offset := wire.offset.?
+		limit, has_limit := wire.limit.?
+		if !has_total || !has_offset || !has_limit || total < 0 || offset < 0 || limit <= 0 { return false }
+		when T == Streams_Page { rows, has_rows := wire.streams.? }
+		else { rows, has_rows := wire.consumers.? }
+		if !has_rows { return false }
+		value^ = {total, offset, limit, rows, wire.missing, wire.offline}
+		return true
+	} else {
+		return json.unmarshal(data, value, .JSON, allocator) == nil && valid_response(value^, expected_stream)
+	}
 }
 
 @(private)

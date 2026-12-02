@@ -167,6 +167,7 @@ EOF
     server_pid=$!
     wait_for_log 'Server is ready' "$scratch/ordered.log" "$server_pid"
     timeout 10 "$scratch/odin" jetstream-ordered-script "$endpoint"
+    timeout 10 "$scratch/odin" jetstream-stored-wire "$endpoint"
     python3 tools/jetstream_pull_peer.py "$((port + 1))" ordered-shutdown >"$scratch/ordered-shutdown.log" 2>&1 &
     proxy_pid=$!
     wait_for_log LISTENING "$scratch/ordered-shutdown.log" "$proxy_pid"

@@ -200,6 +200,23 @@ The package supports stream and durable pull consumer creation, info and
 deletion; confirmed publish with optional message ID and expected stream; and
 explicit ACK, NAK, and confirmed ACK. It uses the default `$JS.API` prefix.
 
+Use `stream_list` and `consumer_list` for detailed pages instead of names
+alone. Supply an offset for each page; `stream_list` also accepts a subject
+filter. Page contents are borrowed for the duration of the callback.
+Check `missing` and `offline` before treating a short or empty page as the
+end. A name can appear both in the results and in the diagnostics, so don't
+add their counts to compute the next offset. Retry an incomplete page or
+look up the affected entries individually.
+
+The broker sets the page size. A detailed reply larger than the Core receive
+limit (1 MiB) closes the connection with `.Protocol`; changing the offset
+does not lower the page size. For large inventories, use `stream_names` or
+`consumer_names` and retrieve details individually.
+
+Use `stream_delete_message` to delete a message by sequence. Pass `erase = true`
+to request erasure instead of ordinary deletion. `stream_purge` removes
+messages in bulk and can restrict the purge to matching subjects.
+
 `consumer_create_or_update` applies the same replacement configuration to a
 durable pull consumer whether or not it exists. With a literal filter such as
 `orders.eu`, it uses `CONSUMER.CREATE.<stream>.<consumer>.orders.eu` under the

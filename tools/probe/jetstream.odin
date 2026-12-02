@@ -213,6 +213,7 @@ integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
 	_, err = js.consumer_create(&c, JS_Stream, {name = JS_Consumer, filter_subject = "jet.*"}, js_consumer_result, &r)
 	assert(err == .None)
 	js_wait(&r)
+	integration_jetstream_management(&c)
 	before_close: JS_Batch
 	stale, start_err := js.next(&c, JS_Stream, JS_Consumer, js_message, js_done, &before_close)
 	assert(start_err == .None)
@@ -266,6 +267,26 @@ integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
 	assert(err == .None)
 	js_wait_batch(&c, &redelivery, .Failed, .Cancelled)
 	assert(js.cancel_fetch(&c, redelivery.id) == .Invalid_Argument)
+	r = {}
+	_, err = js.stream_delete_message(&c, JS_Stream, 2, js_delete_result, &r)
+	assert(err == .None)
+	js_wait(&r)
+	r = {}
+	_, err = js.stream_get_message(&c, JS_Stream, proc(_: ^nats.Connection, _: js.Stored_Message, err: js.Error, data: rawptr) {
+		js_result(data, err)
+	}, &r, sequence = 2)
+	assert(err == .None)
+	js_wait(&r, 10037)
+	r = {}
+	_, err = js.stream_delete_message(&c, JS_Stream, 1, js_delete_result, &r, erase = true)
+	assert(err == .None)
+	js_wait(&r)
+	r = {}
+	_, err = js.stream_get_message(&c, JS_Stream, proc(_: ^nats.Connection, _: js.Stored_Message, err: js.Error, data: rawptr) {
+		js_result(data, err)
+	}, &r, sequence = 1)
+	assert(err == .None)
+	js_wait(&r, 10037)
 	js_send(&c, "from odin", 6)
 	fmt.println("PASS: full, partial, empty and concurrent pulls; deadline, cancellation, redelivery, headers and PubAck dedup")
 }
