@@ -22,6 +22,11 @@ async def main(port, upstream):
     stale_delete = b''
     released_delete = False
     dropped_ack = False
+    rename_lookups = {}
+    rename_lookup = b''
+    released_rename = False
+    dropped_rename_ack = False
+    dropped_source_ack = False
     deliveries = 0
     try:
         while line := await asyncio.wait_for(broker.readline(), 5):
@@ -32,6 +37,31 @@ async def main(port, upstream):
             if fields[0] == b'MSG' and fields[1].startswith(b'_INBOX.') and body.startswith(b'{'):
                 reply = json.loads(body)
                 message = reply.get('message', {})
+                if message.get('subject') == '$O.RENAME_CAS.M.b2xk' and not released_rename:
+                    assert message['seq'] == 2 and not rename_lookup
+                    request_id = int(fields[1].rsplit(b'.', 1)[1])
+                    rename_lookups[request_id] = line + body
+                    if len(rename_lookups) == 2:
+                        rename_id, update_id = sorted(rename_lookups)
+                        assert update_id == rename_id + 1
+                        rename_lookup = rename_lookups[rename_id]
+                        downstream.write(rename_lookups[update_id])
+                        await downstream.drain()
+                    continue
+                if rename_lookup and reply.get('stream') == 'OBJ_RENAME_CAS' and reply.get('seq') == 3:
+                    downstream.write(line + body + rename_lookup)
+                    await downstream.drain()
+                    rename_lookup = b''
+                    released_rename = True
+                    continue
+                if reply.get('stream') == 'OBJ_RENAME_ACK' and reply.get('seq') == 3:
+                    assert not dropped_rename_ack
+                    dropped_rename_ack = True
+                    continue
+                if reply.get('stream') == 'OBJ_RENAME_SRC' and reply.get('seq') == 4:
+                    assert not dropped_source_ack
+                    dropped_source_ack = True
+                    continue
                 if message.get('subject') == '$O.CAS_OBJ.M.aXRlbQ==' and not released_delete:
                     assert message['seq'] == 2 and not stale_delete
                     request_id = int(fields[1].rsplit(b'.', 1)[1])
@@ -59,7 +89,7 @@ async def main(port, upstream):
                     break  # Broker sent the chunk; Get still has a pending pull.
             downstream.write(line + body)
             await downstream.drain()
-        assert released_delete and dropped_ack and deliveries == 2, (released_delete, dropped_ack, deliveries)
+        assert released_delete and dropped_ack and released_rename and dropped_rename_ack and dropped_source_ack and deliveries == 2
     finally:
         sender.cancel()
         downstream.close()

@@ -27,7 +27,7 @@ OBJECT_MAX_NAME :: 256 // Padded base64 plus the longest bucket fits a NATS subj
 // Object callbacks borrow all variable-length fields until they return. A
 // successful start calls back once on the connection's loop; a start error
 // never calls back. One deadline covers the entire operation (except cleanup).
-Object_Error :: enum { Bucket_Not_Found, Bucket_Exists, Bad_Bucket, Not_Found, Conflict, Bad_Object, Unsupported_Link }
+Object_Error :: enum { Bucket_Not_Found, Bucket_Exists, Bad_Bucket, Not_Found, Conflict, Bad_Object, Unsupported_Link, Name_Exists }
 Object_Store_Error :: union { nats.Error, API_Error, Status, Client_Error, Object_Error }
 Object_Bucket_Config :: struct {
 	name, description: string,
@@ -219,12 +219,13 @@ object_delete :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, 
 	return start_object(c, bucket, name, {mode = .Delete, delete_handler = handler, data = data}, timeout)
 }
 
-@(private) Object_Mode :: enum { Put, Get, Info, Delete }
+@(private) Object_Mode :: enum { Put, Get, Info, Delete, Update_Meta }
 @(private) Object_Operation :: struct {
 	c: ^nats.Connection,
 	mode: Object_Mode,
 	handler: Object_Handler,
 	delete_handler: Object_Delete_Handler,
+	meta_update: Object_Meta_Update,
 	data: rawptr,
 	deadline: time.Tick,
 	show_deleted: bool,
@@ -246,7 +247,7 @@ object_delete :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, 
 start_object :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, initial: Object_Operation,
 	timeout: time.Duration, value: []byte = nil) -> nats.Error {
 	if bucket.length <= 0 || bucket.length > len(bucket.name) || len(name) == 0 || len(name) > OBJECT_MAX_NAME ||
-	   !utf8.valid_string(name) || timeout <= 0 || (initial.handler == nil && initial.delete_handler == nil) { return .Invalid_Argument }
+	   !utf8.valid_string(name) || timeout <= 0 || (initial.handler == nil && initial.delete_handler == nil && initial.meta_update.handler == nil) { return .Invalid_Argument }
 	if c.state != .Ready { return .Invalid_State }
 	b := bucket
 	bucket_name := string(b.name[:b.length])
@@ -260,19 +261,25 @@ start_object :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, i
 	p.name = strings.clone(name, a)
 	p.bucket = strings.clone(bucket_name, a)
 	p.stream = fmt.aprintf("OBJ_%s", bucket_name, allocator = a)
-	encoded_buf: [((OBJECT_MAX_NAME + 2) / 3) * 4]byte
-	encoded, _ := base64.encode_into_buf(encoded_buf[:], transmute([]byte)name, base64.ENC_URL_TABLE)
-	p.meta_subject = fmt.aprintf("$O.%s.M.%s", bucket_name, string(encoded), allocator = a)
+	p.meta_subject = object_meta_subject(bucket_name, name, a)
 	if p.mode == .Put { p.value = slice.clone(value, a) }
+	if p.mode == .Update_Meta { prepare_object_meta_update(p, a) }
 	err := request_object_meta(p, on_object_meta)
 	if err != .None { free_object(p) }
 	return err
 }
 
 @(private)
-request_object_meta :: proc(p: ^Object_Operation, handler: proc(^nats.Connection, Stored_KV_Response, Error, rawptr)) -> nats.Error {
+object_meta_subject :: proc(bucket, name: string, allocator: mem.Allocator) -> string {
+	buf: [((OBJECT_MAX_NAME + 2) / 3) * 4]byte
+	encoded, _ := base64.encode_into_buf(buf[:], transmute([]byte)name, base64.ENC_URL_TABLE)
+	return fmt.aprintf("$O.%s.M.%s", bucket, string(encoded), allocator = allocator)
+}
+
+@(private)
+request_object_meta :: proc(p: ^Object_Operation, handler: proc(^nats.Connection, Stored_KV_Response, Error, rawptr), subject := "") -> nats.Error {
 	buf: [192]byte
-	payload, json_err := json.marshal(struct { last_by_subj: string }{p.meta_subject})
+	payload, json_err := json.marshal(struct { last_by_subj: string }{p.meta_subject if subject == "" else subject})
 	defer delete(payload)
 	if json_err != nil { return .Invalid_Argument }
 	_, err := rpc_until(Stored_KV_Response, p.c, fmt.bprintf(buf[:], "$JS.API.STREAM.MSG.GET.%s", p.stream),
@@ -296,6 +303,7 @@ on_object_meta :: proc(_: ^nats.Connection, reply: Stored_KV_Response, err: Erro
 	case .Info: finish_object(p, nil)
 	case .Put: start_object_put(p)
 	case .Get: start_object_get(p)
+	case .Update_Meta: start_object_meta_update(p)
 	case .Delete:
 		p.info.deleted = true
 		p.info.size, p.info.chunks, p.info.digest = 0, 0, ""
@@ -304,15 +312,15 @@ on_object_meta :: proc(_: ^nats.Connection, reply: Stored_KV_Response, err: Erro
 }
 
 @(private)
-parse_object_meta :: proc(p: ^Object_Operation, reply: Stored_KV_Response, info: ^Object_Info) -> Object_Store_Error {
+parse_object_meta :: proc(p: ^Object_Operation, reply: Stored_KV_Response, info: ^Object_Info, subject := "", name := "") -> Object_Store_Error {
 	m := reply.message
-	if m.subject != p.meta_subject || m.time == "" { return Client_Error.Invalid_Response }
+	if m.subject != (p.meta_subject if subject == "" else subject) || m.time == "" { return Client_Error.Invalid_Response }
 	if len(m.data) > ((OBJECT_MAX_META + 2) / 3) * 4 { return nats.Error.Payload_Too_Large }
 	payload, decode_err := base64.decode(m.data)
 	defer delete(payload)
 	if len(payload) > OBJECT_MAX_META { return nats.Error.Payload_Too_Large }
 	a := mem.dynamic_arena_allocator(&p.arena)
-	if decode_err != nil || json.unmarshal(payload, info, .JSON, a) != nil || info.name != p.name || !valid_object_info(info^, p.bucket, a) {
+	if decode_err != nil || json.unmarshal(payload, info, .JSON, a) != nil || info.name != (p.name if name == "" else name) || !valid_object_info(info^, p.bucket, a) {
 		return Object_Error.Bad_Object
 	}
 	info.mtime = strings.clone(m.time, a)
@@ -513,7 +521,8 @@ finish_object :: proc(p: ^Object_Operation, err: Object_Store_Error) {
 				timeout = time.Second, filter = p.chunk_subject)
 		}
 	}
-	if p.mode == .Delete { p.delete_handler(p.c, err, p.data) }
+	if p.mode == .Update_Meta { p.meta_update.handler(p.c, p.meta_update.result, err, p.data) }
+	else if p.mode == .Delete { p.delete_handler(p.c, err, p.data) }
 	else if err != nil { p.handler(p.c, {}, err, p.data) }
 	else { p.handler(p.c, {p.info, p.value if p.mode == .Get else nil, p.revision}, nil, p.data) }
 }

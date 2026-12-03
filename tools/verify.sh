@@ -59,6 +59,7 @@ if [[ $mode == jetstream || $mode == kv || $mode == object ]]; then
         timeout 15 "$scratch/go" "$endpoint" setup
         timeout 30 "$scratch/odin" object "$endpoint" go
         timeout 15 "$scratch/go" "$endpoint" verify
+        timeout 15 "$scratch/odin" object "$endpoint" go-rename
         python3 tools/object_peer.py "$((port + 1))" "$port" >"$scratch/object-peer.log" 2>&1 &
         proxy_pid=$!
         wait_for_log LISTENING "$scratch/object-peer.log" "$proxy_pid"

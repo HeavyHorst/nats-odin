@@ -20,6 +20,7 @@ Object_Probe_Result :: struct {
 	chunks: u32,
 	want: []byte,
 	check_value, check_metadata: bool,
+	want_description: string,
 }
 
 object_probe_bucket :: proc(_: ^nats.Connection, bucket: js.Object_Bucket, err: js.Object_Store_Error, data: rawptr) {
@@ -39,6 +40,7 @@ object_probe_value :: proc(_: ^nats.Connection, result: js.Object_Result, err: j
 			assert(result.info.description == "Go metadata" && result.info.metadata["side"] == "Go")
 			assert(slice.equal(result.info.headers["X-From"], []string{"Go", "second"}))
 		}
+		if r.want_description != "" { assert(result.info.description == r.want_description) }
 	} else { assert(result.revision == 0 && result.info.name == "" && len(result.value) == 0) }
 	r.done, r.err, r.revision, r.size, r.chunks, r.deleted = true, err, result.revision, result.info.size, result.info.chunks, result.info.deleted
 }
@@ -76,10 +78,31 @@ object_probe_payload :: proc() -> []byte {
 // GetObjectInfoShowDeleted on ODIN_OBJ's "remove" and GO_OBJ's path. Verify
 // "revive" and both aliases are still readable and former chunks are retained.
 integration_object :: proc(endpoint: net.Endpoint, mode: string) {
+	if mode == "go-rename" {
+		c: nats.Connection
+		connect(&c, endpoint)
+		defer close(&c)
+		r: Object_Probe_Result
+		assert(js.object_bucket_open(&c, "GO_OBJ", object_probe_bucket, &r) == .None)
+		object_probe_wait(&r)
+		bucket := r.bucket
+		value := object_probe_payload()
+		defer delete(value)
+		r = {want = value, check_value = true, want_description = "Go rename"}
+		assert(js.object_get(&c, bucket, "Go renamed 世界", object_probe_value, &r) == .None)
+		object_probe_wait(&r)
+		assert(r.chunks == 4)
+		r = {}
+		assert(js.object_info(&c, bucket, "odin-source", object_probe_value, &r, show_deleted = true) == .None)
+		object_probe_wait(&r, js.Object_Error.Not_Found)
+		fmt.println("PASS: Odin reads the Go rename of an Odin object")
+		return
+	}
 	if mode == "race" {
 		object_probe_read_race(endpoint)
 		object_probe_bucket_pages(endpoint)
 		object_probe_bucket_upsert_wire(endpoint)
+		object_probe_meta_wire(endpoint)
 		return
 	}
 	if mode == "lost-ack" { object_probe_lost_ack(endpoint); return }
@@ -97,6 +120,7 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 		object_probe_wait(&r)
 		go_bucket := r.bucket
 		object_probe_go_listing(&c, go_bucket)
+		object_probe_meta_interop(&c, go_bucket, value)
 		r = {want = value, check_value = true, check_metadata = true}
 		assert(js.object_get(&c, go_bucket, "path/é.世界 >", object_probe_value, &r) == .None)
 		object_probe_wait(&r)
@@ -292,6 +316,227 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 		object_probe_wait(&r)
 	}
 	fmt.println("PASS: Object Store buckets, chunked and empty objects, metadata, tombstones, CAS and partial-write rejection")
+}
+
+Object_Probe_Meta :: struct {
+	result: Object_Probe_Result,
+	target, source: js.Object_Meta_Write,
+	target_revision, source_revision: u64,
+}
+
+object_probe_meta_done :: proc(c: ^nats.Connection, r: js.Object_Meta_Result, err: js.Object_Store_Error, data: rawptr) {
+	s := (^Object_Probe_Meta)(data)
+	s.target, s.source = r.target, r.source
+	s.target_revision, s.source_revision = r.target_revision, r.source_revision
+	if r.target == .Confirmed { assert(r.info.nuid != "" && r.target_revision > 0) }
+	object_probe_deleted(c, err, &s.result)
+}
+
+object_probe_meta_interop :: proc(c: ^nats.Connection, bucket: js.Object_Bucket, value: []byte) {
+	Source :: "go-source"
+	r: Object_Probe_Result
+	assert(js.object_put(c, bucket, "odin-source", value, object_probe_value, &r) == .None)
+	object_probe_wait(&r)
+	Snapshot :: struct { done, updated: bool, revision, size: u64, chunks: u32, nuid, digest: string }
+	read :: proc(c: ^nats.Connection, bucket: js.Object_Bucket, state: ^Snapshot) {
+		state.done = false
+		assert(js.object_info(c, bucket, Source, proc(_: ^nats.Connection, r: js.Object_Result, err: js.Object_Store_Error, data: rawptr) {
+			s := (^Snapshot)(data)
+			assert(!s.done && err == nil)
+			i := r.info
+			if s.updated {
+				assert(r.revision > s.revision && i.size == s.size && i.chunks == s.chunks && i.nuid == s.nuid && i.digest == s.digest)
+				assert(i.description == "" && len(i.metadata) == 0 && slice.equal(i.headers["X-Rename"], []string{"first", "second"}))
+			} else if s.nuid == "" {
+				s.nuid, s.digest = strings.clone(i.nuid), strings.clone(i.digest)
+				s.revision, s.size, s.chunks = r.revision, i.size, i.chunks
+			} else {
+				assert(r.revision == s.revision && i.description == "remove me" && i.metadata["old"] == "value")
+			}
+			s.done = true
+		}, state) == .None)
+		assert(nbio.run_until(&state.done) == nil && state.done)
+	}
+	before: Snapshot
+	read(c, bucket, &before)
+	defer delete(before.nuid)
+	defer delete(before.digest)
+	bad_header := make(map[string][]string)
+	bad_header["X-Bad"] = {"\xff"}
+	defer delete(bad_header)
+	bad_key := make(map[string]string)
+	defer delete(bad_key)
+	unreachable_callback :: proc(_: ^nats.Connection, _: js.Object_Meta_Result, _: js.Object_Store_Error, _: rawptr) {
+		panic("invalid metadata must fail to start")
+	}
+	assert(js.object_update_meta(c, bucket, Source, {name = Source, description = "\xff"}, unreachable_callback) == .Invalid_Argument)
+	assert(js.object_update_meta(c, bucket, Source, {name = Source, headers = bad_header}, unreachable_callback) == .Invalid_Argument)
+	for key in ([2]string{"bad\vkey", "supplementary 😀"}) {
+		bad_key[key] = "value"
+		assert(js.object_update_meta(c, bucket, Source, {name = Source, metadata = bad_key}, unreachable_callback) == .Invalid_Argument)
+		delete_key(&bad_key, key)
+	}
+	read(c, bucket, &before)
+	for target, i in ([2]string{Source, "Odin renamed 世界"}) {
+		meta: Object_Probe_Meta
+		values := [2]string{"first", "second"}
+		headers := make(map[string][]string)
+		headers["X-Rename"] = values[:]
+		assert(js.object_update_meta(c, bucket, Source, {name = target, headers = headers}, object_probe_meta_done, &meta) == .None)
+		headers["X-Rename"][0] = "changed after start"
+		delete(headers)
+		object_probe_wait(&meta.result)
+		assert(meta.target == .Confirmed && meta.target_revision > 0)
+		assert(meta.source == (.Not_Sent if i == 0 else js.Object_Meta_Write.Confirmed))
+		if i == 0 {
+			before.updated = true
+			read(c, bucket, &before)
+		}
+	}
+}
+
+object_probe_meta_wire :: proc(endpoint: net.Endpoint) {
+	Source :: "$O.META_WIRE.M.b2xk"
+	Target :: "$O.META_WIRE.M.bmV3"
+	Conflict : string : `{"error":{"code":400,"err_code":10071}}`
+	Case :: enum {
+		In_Place_Conflict, Occupied, Missing_Source, Deleted_Source, Target_Conflict,
+		Tombstone_Target, Source_Conflict, Target_Timeout, Source_Timeout, Sealed, Store_Failed,
+		Resource_Limit, Other_503, Expected_Stream_Mismatch,
+		Quoted_Seq, Negative_Seq, Overflow_Seq, Wrong_Stream, Duplicate, Stale_Seq, Malformed_Rejection,
+		Invalid_Escape, Invalid_Error_Stream, Invalid_Error_Description, Null_Error_Description, Invalid_Domain,
+	}
+	State :: struct { scenario: Case, reads, writes: int }
+	state: State
+	peer, c: nats.Connection
+	connect(&peer, endpoint)
+	defer close(&peer)
+	connect(&c, endpoint)
+	defer close(&c)
+	for subject in ([2]string{"$JS.API.>", "$O.META_WIRE.>"}) {
+		_, e := nats.subscribe(&peer, subject, proc(peer: ^nats.Connection, msg: nats.Message, data: rawptr) {
+			s := (^State)(data)
+			body: string
+			buf: [512]byte
+			switch msg.subject {
+			case "$JS.API.STREAM.INFO.OBJ_META_WIRE":
+				body = `{"config":{"name":"OBJ_META_WIRE","subjects":["$O.META_WIRE.C.>","$O.META_WIRE.M.>"],"retention":"limits","discard":"new","max_msgs":-1,"max_msgs_per_subject":-1,"allow_rollup_hdrs":true}}`
+			case "$JS.API.STREAM.MSG.GET.OBJ_META_WIRE":
+				s.reads += 1
+				req: struct { last_by_subj: string }
+				assert(json.unmarshal(msg.data, &req) == nil)
+				assert(req.last_by_subj == (Source if s.reads == 1 else Target) && s.reads <= 2)
+				if s.reads == 1 && s.scenario == .Missing_Source || s.reads == 2 && s.scenario != .Tombstone_Target && s.scenario != .Occupied {
+					body = `{"error":{"code":404,"err_code":10037}}`
+				} else {
+					info := js.Object_Info{name = "old" if s.reads == 1 else "new", bucket = "META_WIRE", nuid = "original",
+						deleted = s.scenario == .Deleted_Source || s.scenario == .Tombstone_Target && s.reads == 2}
+					wire, je := json.marshal(info)
+					assert(je == nil)
+					defer delete(wire)
+					encoded_buf: [384]byte
+					encoded, ee := base64.encode_into_buf(encoded_buf[:], wire)
+					assert(ee == nil)
+					reply, re := json.marshal(struct { message: struct { subject, time, data: string, seq: u64 } }{
+						{req.last_by_subj, "2026-01-01T00:00:00Z", string(encoded), 7 if s.reads == 1 else 9}})
+					assert(re == nil && len(reply) <= len(buf))
+					body = string(buf[:copy(buf[:], reply)])
+					delete(reply)
+				}
+			case Source, Target:
+				s.writes += 1
+				in_place := s.scenario == .In_Place_Conflict
+				cleanup := s.writes == 2
+				assert(s.writes <= 2 && msg.subject == (Source if cleanup || in_place else Target))
+				assert(s.reads == (1 if in_place else 2))
+				expected := "7" if cleanup || in_place else "9" if s.scenario == .Tombstone_Target else "0"
+				sequence, _ := nats.header_value(msg, "Nats-Expected-Last-Subject-Sequence")
+				rollup, _ := nats.header_value(msg, "Nats-Rollup")
+				stream, _ := nats.header_value(msg, "Nats-Expected-Stream")
+				assert(sequence == expected && rollup == "sub" && stream == "OBJ_META_WIRE")
+				info: js.Object_Info
+				assert(json.unmarshal(msg.data, &info) == nil)
+				assert(info.deleted == cleanup && info.name == ("old" if cleanup || in_place else "new"))
+				assert((info.nuid != "original" && info.nuid != "") if cleanup else info.nuid == "original")
+				if s.scenario == .Target_Timeout || cleanup && s.scenario == .Source_Timeout { return }
+				#partial switch s.scenario {
+				case .Sealed: body = `{"stream":"OBJ_META_WIRE","seq":0,"error":{"code":400,"err_code":10109}}`
+				case .Store_Failed: body = `{"stream":"OBJ_META_WIRE","seq":0,"error":{"code":503,"err_code":10077}}`
+				case .Resource_Limit: body = `{"stream":"OBJ_META_WIRE","seq":0,"error":{"code":503,"err_code":10023}}`
+				case .Other_503: body = `{"error":{"code":503,"err_code":10008}}`
+				case .Expected_Stream_Mismatch: body = `{"stream":"OBJ_OTHER","seq":0,"error":{"code":400,"err_code":10060}}`
+				case .Quoted_Seq: body = `{"stream":"OBJ_META_WIRE","seq":"11"}`
+				case .Negative_Seq: body = `{"stream":"OBJ_META_WIRE","seq":-1}`
+				case .Overflow_Seq: body = `{"stream":"OBJ_META_WIRE","seq":18446744073709551627}`
+				case .Wrong_Stream: body = `{"stream":"OBJ_OTHER","seq":11}`
+				case .Duplicate: body = `{"stream":"OBJ_META_WIRE","seq":11,"duplicate":true}`
+				case .Stale_Seq: body = `{"stream":"OBJ_META_WIRE","seq":7}`
+				case .Malformed_Rejection: body = `{"error":{"code":400,"err_code":"10109"}}`
+				case .Invalid_Escape: body = `{"stream":"OBJ_META_WIRE","seq":11,"domain":"bad\'escape"}`
+				case .Invalid_Error_Stream: body = `{"stream":false,"seq":0,"error":{"code":400,"err_code":10109}}`
+				case .Invalid_Error_Description: body = `{"error":{"code":400,"err_code":10109,"description":42}}`
+				case .Null_Error_Description: body = `{"error":{"code":400,"err_code":10109,"description":null}}`
+				case .Invalid_Domain: body = `{"stream":"OBJ_META_WIRE","seq":11,"domain":false}`
+				case:
+					if in_place || s.scenario == .Target_Conflict || cleanup && s.scenario == .Source_Conflict { body = Conflict }
+					else { body = `{"stream":"OBJ_META_WIRE","seq":12}` if cleanup else `{"stream":"OBJ_META_WIRE","seq":11}` }
+				}
+			case: panic("unexpected metadata-only operation")
+			}
+			assert(nats.publish(peer, msg.reply, transmute([]byte)body) == .None)
+		}, &state)
+		assert(e == .None)
+	}
+	flush(&peer)
+	opened: Object_Probe_Result
+	assert(js.object_bucket_open(&c, "META_WIRE", object_probe_bucket, &opened) == .None)
+	object_probe_wait(&opened)
+	for scenario in Case {
+		state = {scenario = scenario}
+		r: Object_Probe_Meta
+		assert(js.object_update_meta(&c, opened.bucket, "old", {name = "old" if scenario == .In_Place_Conflict else "new"},
+			object_probe_meta_done, &r, 400 * time.Millisecond) == .None)
+		switch scenario {
+		case .In_Place_Conflict, .Target_Conflict:
+			object_probe_wait(&r.result, js.Object_Error.Conflict)
+			assert(r.target == .Rejected && r.source == .Not_Sent && state.writes == 1)
+		case .Occupied, .Missing_Source, .Deleted_Source:
+			object_probe_wait(&r.result, js.Object_Error.Name_Exists if scenario == .Occupied else js.Object_Error.Not_Found)
+			assert(r.target == .Not_Sent && r.source == .Not_Sent && state.writes == 0)
+		case .Tombstone_Target:
+			object_probe_wait(&r.result)
+			assert(r.target == .Confirmed && r.source == .Confirmed && r.target_revision == 11 && r.source_revision == 12)
+		case .Source_Conflict, .Source_Timeout:
+			expected: js.Object_Store_Error = js.Object_Error.Conflict
+			if scenario == .Source_Timeout { expected = nats.Error.Timeout }
+			object_probe_wait(&r.result, expected)
+			assert(r.target == .Confirmed && r.target_revision == 11 && r.source_revision == 0 && state.writes == 2)
+			assert(r.source == (.Rejected if scenario == .Source_Conflict else js.Object_Meta_Write.Unconfirmed))
+		case .Target_Timeout:
+			object_probe_wait(&r.result, nats.Error.Timeout)
+			assert(r.target == .Unconfirmed && r.source == .Not_Sent && r.target_revision == 0 && state.writes == 1)
+		case .Sealed, .Store_Failed, .Resource_Limit, .Other_503, .Expected_Stream_Mismatch:
+			expected := js.API_Error{400, 10109, ""}
+			#partial switch scenario {
+			case .Store_Failed: expected = {503, 10077, ""}
+			case .Resource_Limit: expected = {503, 10023, ""}
+			case .Other_503: expected = {503, 10008, ""}
+			case .Expected_Stream_Mismatch: expected = {400, 10060, ""}
+			}
+			object_probe_wait(&r.result, expected)
+			assert(r.target == (.Unconfirmed if scenario == .Other_503 else js.Object_Meta_Write.Rejected))
+			assert(r.source == .Not_Sent && r.target_revision == 0 && state.writes == 1)
+		case .Quoted_Seq, .Negative_Seq, .Overflow_Seq, .Wrong_Stream, .Duplicate, .Stale_Seq, .Malformed_Rejection,
+		     .Invalid_Escape, .Invalid_Error_Stream, .Invalid_Error_Description, .Null_Error_Description, .Invalid_Domain:
+			object_probe_wait(&r.result, js.Client_Error.Invalid_Response)
+			assert(r.target == .Unconfirmed && r.source == .Not_Sent && r.target_revision == 0 && state.writes == 1)
+		}
+		writes := state.writes
+		flush(&c)
+		flush(&peer)
+		assert(state.writes == writes)
+	}
+	fmt.println("PASS: Object metadata CAS, target occupancy and separate rename acknowledgement outcomes")
 }
 
 object_probe_management :: proc(c: ^nats.Connection) {
@@ -617,10 +862,61 @@ object_probe_put_delete :: proc(c: ^nats.Connection) {
 	fmt.println("PASS: Put wins at a shared revision; stale Delete conflicts and the replacement remains readable")
 }
 
+object_probe_rename_races :: proc(c: ^nats.Connection) {
+	for bucket_name in ([3]string{"RENAME_CAS", "RENAME_ACK", "RENAME_SRC"}) {
+		r: Object_Probe_Result
+		assert(js.object_bucket_create(c, {name = bucket_name, storage = .Memory}, object_probe_bucket, &r) == .None)
+		object_probe_wait(&r)
+		bucket := r.bucket
+		value := []byte{5, 2, 7}
+		r = {}
+		assert(js.object_put(c, bucket, "old", value, object_probe_value, &r) == .None)
+		object_probe_wait(&r)
+		assert(r.revision == 2)
+
+		rename, update: Object_Probe_Meta
+		assert(js.object_update_meta(c, bucket, "old", {name = "new"}, object_probe_meta_done, &rename, time.Second) == .None)
+		conflict := bucket_name == "RENAME_CAS"
+		if conflict {
+			// The relay holds Rename's revision-2 lookup until UpdateMeta commits revision 3.
+			assert(js.object_update_meta(c, bucket, "old", {name = "old", description = "winner"}, object_probe_meta_done, &update) == .None)
+			object_probe_wait(&update.result)
+			object_probe_wait(&rename.result, js.Object_Error.Conflict)
+			assert(update.target_revision == 3 && rename.target_revision == 4)
+			assert(rename.target == .Confirmed && rename.source == .Rejected)
+		} else if bucket_name == "RENAME_ACK" {
+			// The relay drops the target PubAck after the broker commits revision 3.
+			object_probe_wait(&rename.result, nats.Error.Timeout)
+			assert(rename.target == .Unconfirmed && rename.source == .Not_Sent && rename.target_revision == 0)
+		} else {
+			object_probe_wait(&rename.result, nats.Error.Timeout)
+			assert(rename.target == .Confirmed && rename.source == .Unconfirmed && rename.target_revision == 3)
+		}
+		assert(rename.source_revision == 0)
+		for name in ([2]string{"old", "new"}) {
+			if bucket_name == "RENAME_SRC" && name == "old" {
+				r = {}
+				assert(js.object_info(c, bucket, name, object_probe_value, &r, show_deleted = true) == .None)
+				object_probe_wait(&r)
+				assert(r.deleted && r.revision == 4)
+				continue
+			}
+			r = {want = value, check_value = true}
+			assert(js.object_get(c, bucket, name, object_probe_value, &r) == .None)
+			object_probe_wait(&r)
+			expected: u64 = 2 if name == "old" else 3
+			if conflict { expected += 1 }
+			assert(r.revision == expected)
+		}
+	}
+	fmt.println("PASS: rename readback after stale source CAS, lost target PubAck, or lost source PubAck")
+}
+
 object_probe_lost_ack :: proc(endpoint: net.Endpoint) {
 	c: nats.Connection
 	connect(&c, endpoint)
 	object_probe_put_delete(&c)
+	object_probe_rename_races(&c)
 	r: Object_Probe_Result
 	assert(js.object_bucket_create(&c, {name = "ACK_OBJ", storage = .Memory}, object_probe_bucket, &r) == .None)
 	object_probe_wait(&r)

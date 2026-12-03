@@ -151,7 +151,7 @@ on_object_bucket_update_info :: proc(c: ^nats.Connection, msg: nats.Message, err
 	mem.dynamic_arena_init(&arena, block_size = 4096)
 	defer mem.dynamic_arena_destroy(&arena)
 	allocator := mem.dynamic_arena_allocator(&arena)
-	if !strict_object_info_tokens(string(msg.data)) {
+	if !strict_json_tokens(string(msg.data)) {
 		p.handler(c, {}, Client_Error.Invalid_Response, p.data); return
 	}
 	fields, valid_response := raw_json_fields(string(msg.data), allocator)
@@ -220,10 +220,10 @@ valid_object_wire_uint :: proc(text: string, bound: u64) -> bool {
 	return true
 }
 
-// The object parser checks structure and EOF, but Odin's JSON tokenizer and
+// The parser checks structure and EOF, but Odin's JSON tokenizer and
 // parser allow some non-JSON whitespace, string escapes and trailing commas.
 @(private)
-strict_object_info_tokens :: proc(body: string) -> bool {
+strict_json_tokens :: proc(body: string) -> bool {
 	t := json.make_tokenizer(body, .JSON)
 	end := 0
 	prev: json.Token_Kind

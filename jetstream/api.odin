@@ -445,6 +445,19 @@ rpc_until :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []b
 		if json.unmarshal(msg.data, &response, .JSON, mem.dynamic_arena_allocator(&arena)) != nil {
 			p.handler(c, {}, Client_Error.Invalid_Response, p.data)
 		} else if api_error, found := response.error.?; found {
+			when T == Pub_Ack {
+				a := mem.dynamic_arena_allocator(&arena)
+				fields, ok := pub_ack_fields(string(msg.data), a)
+				failure, valid := raw_json_fields(fields["error"].value, a)
+				if !ok || !valid || api_error.code < 400 || api_error.err_code <= 0 ||
+				   !valid_object_wire_uint(failure["code"].value, 599) ||
+				   !valid_object_wire_uint(failure["err_code"].value, u64(max(int))) ||
+				   ("description" in failure && !strings.has_prefix(failure["description"].value, `"`)) ||
+				   ("seq" in fields && fields["seq"].value != "0") {
+					p.handler(c, {}, Client_Error.Invalid_Response, p.data)
+					return
+				}
+			}
 			p.handler(c, {}, api_error, p.data)
 		} else if !decode_response(msg.data, &value, p.expected_stream, mem.dynamic_arena_allocator(&arena)) {
 			p.handler(c, {}, Client_Error.Invalid_Response, p.data)
@@ -454,6 +467,19 @@ rpc_until :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []b
 	}, p, headers)
 	if err != .None { delete(p.expected_stream); free(p) }
 	return id, err
+}
+
+@(private)
+pub_ack_fields :: proc(body: string, allocator: mem.Allocator) -> (map[string]Bucket_Raw_Field, bool) {
+	if !strict_json_tokens(body) { return nil, false }
+	fields, ok := raw_json_fields(body, allocator)
+	if !ok { return nil, false }
+	for key in ([4]string{"stream", "domain", "val", "batch"}) {
+		if field, present := fields[key]; present && !strings.has_prefix(field.value, `"`) { return nil, false }
+	}
+	if field, present := fields["duplicate"]; present && field.value != "true" && field.value != "false" { return nil, false }
+	if field, present := fields["count"]; present && !valid_object_wire_uint(field.value, max(u64)) { return nil, false }
+	return fields, true
 }
 
 @(private)
@@ -485,6 +511,11 @@ decode_response :: proc(data: []byte, value: ^$T, expected_stream: string, alloc
 			if !valid_object_wire_uint(fields[key].value, u64(max(int))) { return false }
 		}
 		return json.unmarshal(data, value, .JSON, allocator) == nil && value.limit > 0
+	} else when T == Pub_Ack {
+		// Validate before decoding: Odin accepts quoted integers and can wrap unsigned values.
+		fields, ok := pub_ack_fields(string(data), allocator)
+		if !ok || "error" in fields || !valid_object_wire_uint(fields["seq"].value, max(u64)) { return false }
+		return json.unmarshal(data, value, .JSON, allocator) == nil && valid_response(value^, expected_stream)
 	} else when T == Consumer_Pause {
 		fields, ok := raw_json_fields(string(data), allocator)
 		if !ok { return false }

@@ -516,6 +516,26 @@ The broker does not provide a conditional stream update. Reopen a recreated
 bucket before using it. Odin's conditional writes protect a single
 metadata revision; Go's mutations do not use the same conflict checks.
 
+`object_update_meta` replaces the description, headers, and user metadata
+without writing chunks. Pass a different name to rename within the bucket.
+All strings must be valid UTF-8. Header and metadata keys must also avoid
+characters the Odin JSON encoder cannot escape in keys: code points above
+U+FFFF and control characters below U+0020 other than backspace, form feed,
+line feed, carriage return, and tab. Invalid input fails before the operation starts.
+Rename first conditionally writes the target, then conditionally tombstones
+the source. Both names can be visible in between. The callback reports each
+write separately: `Not_Sent` means the publish was never submitted; `Rejected`
+means the broker refused it; `Unconfirmed` means no valid reply established
+the outcome. `Confirmed` gives the revision the broker acknowledged, not
+necessarily the current revision. The old name remains visible to readers
+that request tombstones.
+
+Serialize Go mutations on both names with an Odin rename. A Go writer that
+already read the old metadata may purge chunks the target still uses. After a
+partial or unconfirmed result, read both names before retrying. If both live
+names reference the same chunks, resolve that alias before using Go `Delete`
+or a replacing `Put` on either name, even after the Odin callback returns.
+
 Replacing or deleting an object retains its previous chunks: a second name
 may still refer to them after a Go rename.
 Repeated changes can fill the bucket's `max_bytes` limit; deleting the entire
