@@ -242,17 +242,36 @@ completion callback after all per-message callbacks, including failures. Keep
 the group at a stable address on the connection's event loop until completion.
 
 Use `ordered_consume` for a continuous, ACK-free pull with a temporary broker
-consumer. It accepts a subject filter, an inclusive starting stream sequence,
-and headers-only delivery. If the broker deletes the consumer or the client
-detects a delivery gap, it recreates the consumer starting after the last
-delivered stream sequence. This can only replay messages still in the stream.
-If Core reconnect is configured, recreation also handles connection loss,
-including a broker `409 Server Shutdown` sent before disconnect. The recovery
-timeout also bounds the first pull after recreation.
-`ordered_stop` ends local delivery and attempts to delete the temporary consumer.
-The broker rejects this ACK-free consumer on WorkQueue streams and its single
-replica on replicated Interest streams. One-shot ordered fetches and the other
-initial delivery policies of the Go client are not supported.
+consumer. Use `ordered_fetch` for one batch (`batch = 1` for one message), or
+`ordered_fetch_no_wait` to take only available messages. Both one-shot calls
+report the number of messages delivered to the callback: `.Filled` for a full
+batch, `.Exhausted` for broker-confirmed completion short of the batch size,
+or `.Failed` for an error. One timeout covers their consumer creation, pulls,
+and recovery. `ordered_consume` reports only an error on completion. It
+normally starts a fresh timeout for each pull; during recovery the first pull
+shares the recovery deadline. All three calls return an `Ordered_ID` for
+`ordered_stop`. Cleanup is best-effort: on completion the client attempts to
+delete the temporary consumer only if the connection is ready. A consumer
+left behind during a disconnect can remain until its broker inactivity
+timeout (five minutes).
+
+All three calls accept a subject filter, headers-only delivery, and an initial
+policy: `.By_Start_Sequence` (default, inclusive; zero starts at the first
+available message), `.All`, `.Last`, `.New`, `.Last_Per_Subject`, or
+`.By_Start_Time`. With `.By_Start_Time`, the broker uses `start_time` to find
+the starting sequence at creation. A future time does not delay delivery:
+messages published after creation can arrive before that time. With no
+filter, `.Last_Per_Subject` uses `>`.
+
+If the consumer disappears, Core reconnects, or the client detects a delivery
+gap, it recreates the consumer. After a delivery it resumes at the next stream
+sequence, so recovery can only replay messages still in the stream. Before the
+first delivery, `.Last` and `.New` retain the boundary from a confirmed CREATE;
+`.Last_Per_Subject` can select a fresh set of last messages if recreated before
+the first delivery. Unlike the Go ordered consumer handle, consecutive Odin
+fetches do not share a cursor. Pass the next `start_sequence` to resume across
+calls. The broker rejects this ACK-free consumer on WorkQueue streams and its
+single replica on replicated Interest streams.
 
 ### Domains and API prefixes
 
