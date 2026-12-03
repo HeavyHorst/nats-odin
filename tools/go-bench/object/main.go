@@ -53,7 +53,10 @@ func main() {
 		value[i] = byte((i*37 + 9) % 251)
 	}
 	if os.Args[2] == "setup" {
-		bucket := must(js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "GO_OBJ"}))
+		bucket := must(js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{
+			Bucket: "GO_OBJ", Description: "Created by Go", MaxBytes: 8_000_123,
+			Compression: true, Metadata: map[string]string{"fixture": "Go"},
+		}))
 		info := must(bucket.Put(ctx, jetstream.ObjectMeta{Name: name, Description: "Go metadata", Headers: nats.Header{"X-From": {"Go", "second"}}, Metadata: map[string]string{"side": "Go"}}, bytes.NewReader(value)))
 		require(info.Chunks == 4, "Go chunks")
 		must(bucket.Put(ctx, jetstream.ObjectMeta{Name: "empty"}, nil))
@@ -113,6 +116,10 @@ watchSnapshot:
 	stream := must(js.Stream(ctx, "OBJ_ODIN_OBJ"))
 	must(stream.GetLastMsgForSubject(ctx, "$O.ODIN_OBJ.C."+info.NUID))
 	gb := must(js.ObjectStore(ctx, "GO_OBJ"))
+	status := must(gb.Status(ctx))
+	require(status.Description() == "Updated by Odin" && status.IsCompressed() && status.Metadata()["fixture"] == "Go", "Go reads updated bucket status")
+	fresh := must(js.ObjectStore(ctx, "NEW_MGMT"))
+	require(must(fresh.Status(ctx)).Description() == "Updated existing bucket", "Go opens Odin upserted bucket")
 	info = must(gb.GetInfo(ctx, name, jetstream.GetObjectInfoShowDeleted()))
 	require(info.Deleted && info.Description == "Go metadata" && info.Metadata["side"] == "Go" && len(info.Headers["X-From"]) == 2, "Go metadata preserved by Odin delete")
 	require(bytes.Equal(must(gb.GetBytes(ctx, "revive")), []byte{9, 8}), "Go read the Odin replacement of a tombstone")

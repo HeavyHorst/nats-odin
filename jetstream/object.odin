@@ -29,7 +29,15 @@ OBJECT_MAX_NAME :: 256 // Padded base64 plus the longest bucket fits a NATS subj
 // never calls back. One deadline covers the entire operation (except cleanup).
 Object_Error :: enum { Bucket_Not_Found, Bucket_Exists, Bad_Bucket, Not_Found, Conflict, Bad_Object, Unsupported_Link }
 Object_Store_Error :: union { nats.Error, API_Error, Status, Client_Error, Object_Error }
-Object_Bucket_Config :: struct { name, description: string, storage: Storage, max_bytes: i64 }
+Object_Bucket_Config :: struct {
+	name, description: string,
+	storage: Storage,
+	max_bytes: i64,
+	num_replicas: int,
+	placement: Maybe(Stream_Placement),
+	compression: Maybe(bool),
+	metadata: Maybe(map[string]string),
+}
 // A copyable handle with no connection or allocator ownership. Callers must
 // serialize bucket deletion, recreation and destructive stream changes with
 // object operations, including those by other clients. Reopen after recreation.
@@ -61,24 +69,55 @@ Object_Delete_Handler :: #type proc(^nats.Connection, Object_Store_Error, rawptr
 
 object_bucket_create :: proc(c: ^nats.Connection, config: Object_Bucket_Config, handler: Object_Bucket_Handler,
 	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
-	if !valid_object_bucket(config.name) || config.max_bytes < -1 || handler == nil || timeout <= 0 ||
-	   len(config.description) > 4096 || !utf8.valid_string(config.description) { return .Invalid_Argument }
+	if !valid_object_bucket_config(config) || handler == nil || timeout <= 0 { return .Invalid_Argument }
+	payload, err := object_bucket_create_payload(config)
+	defer delete(payload)
+	if err != nil { return .Invalid_Argument }
+	return object_bucket_request(c, config.name, "CREATE", payload, handler, data, timeout)
+}
+
+@(private)
+valid_object_bucket_config :: proc(config: Object_Bucket_Config) -> bool {
+	return valid_object_bucket(config.name) && config.max_bytes >= -1 && config.num_replicas >= 0 && config.num_replicas <= 5 &&
+		len(config.description) <= 4096 && utf8.valid_string(config.description)
+}
+
+@(private)
+Object_Bucket_Settings :: struct {
+	description, storage: string,
+	name, discard: string `json:",omitempty"`,
+	subjects: []string `json:",omitempty"`,
+	allow_rollup_hdrs, allow_direct: Maybe(bool) `json:",omitempty"`,
+	max_bytes: Maybe(i64) `json:",omitempty"`,
+	num_replicas: Maybe(int) `json:",omitempty"`,
+	placement: Maybe(Stream_Placement) `json:",omitempty"`,
+	compression: Maybe(string) `json:",omitempty"`,
+	metadata: Maybe(map[string]string) `json:",omitempty"`,
+}
+
+@(private)
+object_bucket_settings :: proc(config: Object_Bucket_Config) -> Object_Bucket_Settings {
+	w := Object_Bucket_Settings{description = config.description, storage = "memory" if config.storage == .Memory else "file",
+		placement = config.placement, metadata = config.metadata}
+	if config.max_bytes != 0 { w.max_bytes = config.max_bytes }
+	if config.num_replicas != 0 { w.num_replicas = config.num_replicas }
+	if compressed, set := config.compression.?; set { w.compression = "s2" if compressed else "none" }
+	return w
+}
+
+@(private)
+object_bucket_create_payload :: proc(config: Object_Bucket_Config) -> ([]byte, json.Marshal_Error) {
 	stream_buf, chunk_buf, meta_buf: [160]byte
 	stream := fmt.bprintf(stream_buf[:], "OBJ_%s", config.name)
 	chunk := fmt.bprintf(chunk_buf[:], "$O.%s.C.>", config.name)
 	meta := fmt.bprintf(meta_buf[:], "$O.%s.M.>", config.name)
-	wire := struct {
-		name, description, storage, discard: string,
-		subjects: [2]string,
-		max_bytes: i64,
-		num_replicas: int,
-		allow_rollup_hdrs, allow_direct: bool,
-	}{stream, config.description, "memory" if config.storage == .Memory else "file", "new", {chunk, meta},
-	  config.max_bytes if config.max_bytes != 0 else -1, 1, true, true}
-	payload, err := json.marshal(wire)
-	defer delete(payload)
-	if err != nil { return .Invalid_Argument }
-	return object_bucket_request(c, config.name, "CREATE", payload, handler, data, timeout)
+	w := object_bucket_settings(config)
+	w.max_bytes = config.max_bytes if config.max_bytes != 0 else -1
+	w.num_replicas = max(1, config.num_replicas)
+	w.name, w.discard = stream, "new"
+	w.subjects = {chunk, meta}
+	w.allow_rollup_hdrs, w.allow_direct = true, true
+	return json.marshal(w)
 }
 
 object_bucket_open :: proc(c: ^nats.Connection, name: string, handler: Object_Bucket_Handler,
@@ -116,52 +155,28 @@ valid_object_bucket :: proc(name: string) -> bool {
 @(private)
 object_bucket_request :: proc(c: ^nats.Connection, name, action: string, payload: []byte,
 	handler: Object_Bucket_Handler, data: rawptr, timeout: time.Duration) -> nats.Error {
+	return object_bucket_request_until(c, name, action, payload, handler, data, time.tick_add(time.tick_now(), timeout))
+}
+
+@(private)
+object_bucket_request_until :: proc(c: ^nats.Connection, name, action: string, payload: []byte,
+	handler: Object_Bucket_Handler, data: rawptr, deadline: time.Tick) -> nats.Error {
 	Pending :: struct { bucket: Object_Bucket, handler: Object_Bucket_Handler, data: rawptr }
 	p := new_clone(Pending{handler = handler, data = data}, runtime.heap_allocator())
 	p.bucket.length = copy(p.bucket.name[:], name)
 	buf: [192]byte
 	subject := fmt.bprintf(buf[:], "$JS.API.STREAM.%s.OBJ_%s", action, name)
-	_, err := nats.request(c, subject, payload, proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
+	_, err := rpc_until(Object_Bucket_Info, c, subject, payload, proc(c: ^nats.Connection, info: Object_Bucket_Info, err: Error, data: rawptr) {
 		p := (^Pending)(data)
 		defer free(p, runtime.heap_allocator())
-		if err != .None { p.handler(c, {}, err, p.data); return }
-		if status, found := wire_status(msg); found { p.handler(c, {}, status, p.data); return }
-		response: struct {
-			error: Maybe(API_Error),
-			config: struct {
-				name, retention, discard: string,
-				subjects: []string,
-				max_age, max_msgs, max_msgs_per_subject: i64,
-				allow_rollup_hdrs, sealed, no_ack, deny_purge: bool,
-				mirror: Maybe(struct { name: string }),
-				sources: []struct { name: string },
-				subject_transform: Maybe(struct { src, dest: string }),
-			},
-		}
-		arena: mem.Dynamic_Arena
-		mem.dynamic_arena_init(&arena, block_size = 4096)
-		defer mem.dynamic_arena_destroy(&arena)
-		if json.unmarshal(msg.data, &response, .JSON, mem.dynamic_arena_allocator(&arena)) != nil {
-			p.handler(c, {}, Client_Error.Invalid_Response, p.data)
-			return
-		}
-		if api, found := response.error.?; found { p.handler(c, {}, object_error(api), p.data); return }
+		if err != nil { p.handler(c, {}, object_error(err), p.data); return }
 		name := string(p.bucket.name[:p.bucket.length])
-		name_buf, chunk_buf, meta_buf: [160]byte
-		chunk := fmt.bprintf(chunk_buf[:], "$O.%s.C.>", name)
-		meta := fmt.bprintf(meta_buf[:], "$O.%s.M.>", name)
-		w := response.config
-		// Reject expiry and eviction policies that can remove an acknowledged
-		// chunk before its metadata is committed. MaxBytes with discard-new is safe.
-		if w.name != fmt.bprintf(name_buf[:], "OBJ_%s", name) || len(w.subjects) != 2 ||
-		   !((w.subjects[0] == chunk && w.subjects[1] == meta) || (w.subjects[1] == chunk && w.subjects[0] == meta)) ||
-		   w.retention != "limits" || w.discard != "new" || w.max_age != 0 || w.max_msgs != -1 || w.max_msgs_per_subject != -1 ||
-		   !w.allow_rollup_hdrs || w.no_ack || w.sealed || w.deny_purge || w.mirror != nil || len(w.sources) != 0 || w.subject_transform != nil {
+		if !compatible_object_bucket(info, name) {
 			p.handler(c, {}, Object_Error.Bad_Bucket, p.data)
 			return
 		}
 		p.handler(c, p.bucket, nil, p.data)
-	}, p, timeout)
+	}, p, deadline)
 	if err != .None { free(p, runtime.heap_allocator()) }
 	return err
 }

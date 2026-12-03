@@ -225,7 +225,9 @@ finish_bucket_management_info :: proc(c: ^nats.Connection, p: ^Bucket_Management
 		fail_bucket_management(c, p, nats.Error.Invalid_Argument)
 		return
 	}
-	payload, valid := bucket_update_payload(string(body), string(p.changes), p.ttl, w.duplicate_window, allocator)
+	if w.duplicate_window < 0 { fail_bucket_management(c, p, Client_Error.Invalid_Response); return }
+	window := min(w.duplicate_window, p.ttl) if p.ttl > 0 else w.duplicate_window
+	payload, valid := merge_stream_config(string(body), string(p.changes), allocator, window)
 	if !valid { fail_bucket_management(c, p, Client_Error.Invalid_Response); return }
 	check_ttl := !w.allow_msg_ttl && (p.allow_msg_ttl.? or_else false)
 	start_err := start_bucket_config_request(c, p.target, payload, p.deadline, "UPDATE", check_ttl)
@@ -239,23 +241,22 @@ fail_bucket_management :: proc(c: ^nats.Connection, p: ^Bucket_Management, err: 
 }
 
 @(private)
-bucket_update_payload :: proc(body, changes: string, ttl, duplicates: time.Duration, allocator: mem.Allocator) -> ([]byte, bool) {
-	// Carry through every field not represented by Bucket_Config, including
+merge_stream_config :: proc(body, changes: string, allocator: mem.Allocator, duplicate_window: Maybe(time.Duration) = nil) -> ([]byte, bool) {
+	// Carry through every field not represented by the update, including
 	// unknown extensions, without converting numbers or re-encoding values.
 	response, ok := raw_json_fields(body, allocator)
 	if !ok { return nil, false }
 	fields, found := response["config"]
 	if !found { return nil, false }
 	stream, valid := raw_json_fields(fields.value, allocator)
-	if !valid || duplicates < 0 { return nil, false }
+	if !valid { return nil, false }
 	patch, patch_ok := raw_json_fields(changes, allocator)
 	if !patch_ok { return nil, false }
-	window := min(duplicates, ttl) if ttl > 0 else duplicates
 	b := strings.builder_make_len_cap(0, len(fields.value) + len(changes), allocator)
 	strings.write_string(&b, changes[:len(changes) - 1])
-	fmt.sbprintf(&b, `,"duplicate_window":%d`, i64(window))
+	if window, set := duplicate_window.?; set { fmt.sbprintf(&b, `,"duplicate_window":%d`, i64(window)) }
 	for name, field in stream {
-		if name == "duplicate_window" || name in patch { continue }
+		if name in patch || name == "duplicate_window" && duplicate_window != nil { continue }
 		if name == "metadata" && field.value != "null" {
 			metadata, metadata_valid := raw_json_fields(field.value, allocator)
 			if !metadata_valid { return nil, false }

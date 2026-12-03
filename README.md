@@ -488,9 +488,32 @@ data is held in memory, with limits of 8 MiB per operation, 512 KiB per chunk,
 and 1,024 chunks. Callback results are borrowed. Odin rejects Go buckets with
 TTL or eviction settings that can remove chunks before a write commits.
 
-Serialize bucket deletion, recreation, and destructive stream changes against
-in-flight object operations, including those from other clients. Reopen a
-recreated bucket before using it. Odin's conditional writes protect a single
+`object_bucket_status` reads the broker's settings and storage usage (including
+chunks and metadata). `object_bucket_list_names` and `object_bucket_list` page
+through stream names, then check each candidate with `STREAM.INFO`. One deadline
+covers all broker requests; it does not interrupt an entry callback. The
+listing skips incompatible buckets and buckets deleted between lookup steps.
+An incomplete broker page ends the listing with an error. Results are not
+snapshots, and entries are borrowed for the duration of the callback.
+Name pages are smaller than detailed stream pages, but Core's 1 MiB receive
+limit still applies. A page with many long, JSON-escaped names of matching
+non-bucket streams can exceed it before the client filters those names out.
+
+`object_bucket_update` and `object_bucket_create_or_update` change the bucket
+description and any supplied limits, replicas, placement, compression, or
+metadata. Pass the bucket's existing storage type. Zero `max_bytes` and
+`num_replicas` retain existing values on update; use `-1` for an unlimited byte
+cap. A positive cap below the reported usage is rejected. An empty description
+clears it. Omitted advanced settings and other stream settings are preserved.
+`compressed` reports the configured setting. On NATS Server 2.11.9 and 2.15.3,
+a compression update does not take effect until the file store reopens.
+Upsert creates only when the broker reports that the stream does not exist;
+lookup and mutation share a deadline.
+
+Serialize configuration changes, deletion, and recreation of the same bucket
+with one another and with in-flight object operations, including across clients.
+The broker does not provide a conditional stream update. Reopen a recreated
+bucket before using it. Odin's conditional writes protect a single
 metadata revision; Go's mutations do not use the same conflict checks.
 
 Replacing or deleting an object retains its previous chunks: a second name

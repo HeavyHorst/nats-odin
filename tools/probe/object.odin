@@ -76,7 +76,12 @@ object_probe_payload :: proc() -> []byte {
 // GetObjectInfoShowDeleted on ODIN_OBJ's "remove" and GO_OBJ's path. Verify
 // "revive" and both aliases are still readable and former chunks are retained.
 integration_object :: proc(endpoint: net.Endpoint, mode: string) {
-	if mode == "race" { object_probe_read_race(endpoint); return }
+	if mode == "race" {
+		object_probe_read_race(endpoint)
+		object_probe_bucket_pages(endpoint)
+		object_probe_bucket_upsert_wire(endpoint)
+		return
+	}
 	if mode == "lost-ack" { object_probe_lost_ack(endpoint); return }
 	if mode == "watch" { object_probe_watch(endpoint); return }
 	if mode == "scan-script" { object_probe_scan_script(endpoint); return }
@@ -87,6 +92,7 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 	defer delete(value)
 	r: Object_Probe_Result
 	if mode == "go" {
+		object_probe_management(&c)
 		assert(js.object_bucket_open(&c, "GO_OBJ", object_probe_bucket, &r) == .None)
 		object_probe_wait(&r)
 		go_bucket := r.bucket
@@ -286,6 +292,289 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 		object_probe_wait(&r)
 	}
 	fmt.println("PASS: Object Store buckets, chunked and empty objects, metadata, tombstones, CAS and partial-write rejection")
+}
+
+object_probe_management :: proc(c: ^nats.Connection) {
+	Bad :: "OBJ_BAD_MGMT"
+	Missing :: "NEW_MGMT"
+	r: Object_Probe_Result
+	assert(js.object_bucket_update(c, {name = Missing}, object_probe_bucket, &r) == .None)
+	object_probe_wait(&r, js.Object_Error.Bucket_Not_Found)
+	r = {}
+	assert(js.object_bucket_create_or_update(c, {name = Missing, storage = .Memory, max_bytes = 70123}, object_probe_bucket, &r) == .None)
+	object_probe_wait(&r)
+	r = {}
+	assert(js.object_bucket_update(c, {name = Missing}, object_probe_bucket, &r) == .None)
+	object_probe_wait(&r, nats.Error.Invalid_Argument)
+	bad: JS_Result
+	_, err := js.stream_create(c, {name = Bad, subjects = {"$O.BAD_MGMT.C.>"}},
+		proc(_: ^nats.Connection, _: js.Stream_Info, err: js.Error, data: rawptr) { js_result(data, err) }, &bad)
+	assert(err == .None)
+	js_wait(&bad)
+	r = {}
+	assert(js.object_bucket_create_or_update(c, {name = "BAD_MGMT"}, object_probe_bucket, &r) == .None)
+	object_probe_wait(&r, js.Object_Error.Bad_Bucket)
+	r = {}
+	assert(js.object_bucket_update(c, {name = "GO_OBJ", max_bytes = 1}, object_probe_bucket, &r) == .None)
+	object_probe_wait(&r, nats.Error.Invalid_Argument)
+	r = {}
+	assert(js.object_bucket_update(c, {name = "GO_OBJ", description = "Updated by Odin"}, object_probe_bucket, &r) == .None)
+	object_probe_wait(&r)
+	r = {}
+	assert(js.object_bucket_create_or_update(c, {name = Missing, storage = .Memory, description = "Updated existing bucket"}, object_probe_bucket, &r) == .None)
+	object_probe_wait(&r)
+	r = {}
+	assert(js.object_bucket_status(c, "GO_OBJ", proc(_: ^nats.Connection, s: js.Object_Bucket_Status, err: js.Object_Store_Error, data: rawptr) {
+		assert(err == nil && s.name == "GO_OBJ" && s.description == "Updated by Odin" && s.bytes > 0 && s.max_bytes == 8_000_123 &&
+			s.storage == .File && s.num_replicas == 1 && s.compressed && s.metadata["fixture"] == "Go", fmt.tprintf("Go bucket status: %v / %v", s, err))
+		object_probe_deleted(nil, err, data)
+	}, &r) == .None)
+	object_probe_wait(&r)
+	Listing :: struct { result: Object_Probe_Result, go, fresh: int }
+	finish := proc(c: ^nats.Connection, err: js.Object_Store_Error, data: rawptr) {
+		object_probe_deleted(c, err, &(^Listing)(data).result)
+	}
+	listed: Listing
+	assert(js.object_bucket_list_names(c, proc(_: ^nats.Connection, name: string, data: rawptr) {
+		l := (^Listing)(data)
+		assert(name != "BAD_MGMT")
+		if name == "GO_OBJ" { l.go += 1 }
+		if name == Missing { l.fresh += 1 }
+	}, finish, &listed) == .None)
+	object_probe_wait(&listed.result)
+	assert(listed.go == 1 && listed.fresh == 1)
+	listed = {}
+	assert(js.object_bucket_list(c, proc(_: ^nats.Connection, status: js.Object_Bucket_Status, data: rawptr) {
+		l := (^Listing)(data)
+		assert(status.name != "BAD_MGMT")
+		if status.name == "GO_OBJ" { assert(status.metadata["fixture"] == "Go"); l.go += 1 }
+		if status.name == Missing {
+			assert(status.description == "Updated existing bucket" && status.max_bytes == 70123 && status.storage == .Memory && status.bytes == 0)
+			l.fresh += 1
+		}
+	}, finish, &listed) == .None)
+	object_probe_wait(&listed.result)
+	assert(listed.go == 1 && listed.fresh == 1)
+	fmt.println("PASS: Object Store bucket status, name/status listing, update and upsert on Go and Odin buckets")
+}
+
+object_probe_bucket_pages :: proc(endpoint: net.Endpoint) {
+	First_Page : string : `{"total":2,"offset":0,"limit":1,"streams":["OBJ_SKIP"]}`
+	Skip_Info : string : `{"config":{"name":"OBJ_SKIP"}}`
+	Budget :: 1200 * time.Millisecond
+	State :: struct {
+		result: Object_Probe_Result,
+		pages, infos, names, scenario: int,
+		page_reply, info_reply: [128]byte,
+		page_reply_len, info_reply_len: int,
+	}
+	peer, c: nats.Connection
+	connect(&peer, endpoint)
+	defer close(&peer)
+	connect(&c, endpoint)
+	defer close(&c)
+	s: State
+	_, err := nats.subscribe(&peer, "$JS.API.STREAM.NAMES", proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		s := (^State)(data)
+		request: struct { offset: int, subject: string }
+		decode_err := json.unmarshal(msg.data, &request)
+		assert(decode_err == nil && request.subject == "$O.*.C.>" && request.offset == s.pages && s.pages < 2,
+			fmt.tprintf("bucket list request %q, decoded offset %d, expected %d, error %v", string(msg.data), request.offset, s.pages, decode_err))
+		s.pages += 1
+		if s.scenario == 6 || s.scenario == 7 {
+			if s.pages == 1 {
+				assert(len(msg.reply) > 0 && len(msg.reply) <= len(s.page_reply))
+				s.page_reply_len = copy(s.page_reply[:], msg.reply)
+			} else { assert(s.scenario == 7 && s.infos == 1) }
+			return
+		}
+		body := First_Page
+		if s.scenario == 4 { body = `{"total":0,"offset":0,"limit":1024}` }
+		if s.scenario == 5 { body = `{"total":3,"offset":0,"limit":2,"streams":["OBJ_SKIP"]}` }
+		if s.scenario == 8 { body = `{"offset":0,"limit":1,"streams":[]}` }
+		if s.scenario == 9 { body = `{"total":1,"offset":null,"limit":1,"streams":["OBJ_SKIP"]}` }
+		if s.scenario == 10 { body = `{"total":1,"offset":0,"limit":0,"streams":[]}` }
+		if s.scenario == 11 { body = `{"total":"2","offset":0,"limit":1,"streams":["OBJ_SKIP"]}` }
+		if s.scenario == 12 { body = `{"total":1,"offset":0,"limit":18446744073709551617,"streams":["OBJ_SKIP"]}` }
+		if s.pages == 2 {
+			switch s.scenario {
+			case 0: body = `{"total":2,"offset":1,"limit":1,"streams":["OBJ_KEEP"]}`
+			case 1: body = `{"total":2,"offset":1,"limit":1,"streams":[]}`
+			case 2: body = `{"total":2,"offset":1,"limit":1,"streams":["OBJ_KEEP"],"missing":["OBJ_OTHER"]}`
+			case 3: body = `{"total":2,"offset":1,"limit":1,"streams":["OBJ_KEEP"],"offline":{"OBJ_OTHER":"offline"}}`
+			}
+		}
+		assert(nats.publish(c, msg.reply, transmute([]byte)body) == .None)
+	}, &s)
+	assert(err == .None)
+	_, err = nats.subscribe(&peer, "$JS.API.STREAM.INFO.*", proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		s := (^State)(data)
+		s.infos += 1
+		assert(s.infos == s.pages)
+		body := Skip_Info
+		if s.infos == 2 {
+			assert(s.scenario == 0 && strings.has_suffix(msg.subject, ".OBJ_KEEP"))
+			body = `{"config":{"name":"OBJ_KEEP","subjects":["$O.KEEP.C.>","$O.KEEP.M.>"],"retention":"limits","discard":"new","max_msgs":-1,"max_msgs_per_subject":-1,"max_bytes":-1,"storage":"file","num_replicas":1,"allow_rollup_hdrs":true},"state":{"bytes":0}}`
+		} else {
+			assert(strings.has_suffix(msg.subject, ".OBJ_SKIP"))
+			if s.scenario == 6 || s.scenario == 7 {
+				assert(len(msg.reply) > 0 && len(msg.reply) <= len(s.info_reply))
+				s.info_reply_len = copy(s.info_reply[:], msg.reply)
+				return
+			}
+		}
+		assert(nats.publish(c, msg.reply, transmute([]byte)body) == .None)
+	}, &s)
+	assert(err == .None)
+	flush(&peer)
+	for scenario in 0..=12 {
+		s = {scenario = scenario}
+		started := time.tick_now()
+		assert(js.object_bucket_list_names(&c, proc(_: ^nats.Connection, name: string, data: rawptr) {
+			assert(name == "KEEP")
+			(^State)(data).names += 1
+		}, proc(c: ^nats.Connection, err: js.Object_Store_Error, data: rawptr) {
+			object_probe_deleted(c, err, &(^State)(data).result)
+		}, &s, Budget) == .None)
+		if scenario == 6 || scenario == 7 {
+			// Withhold INFO in one run; release it but withhold the next NAMES
+			// in the other. A reset at either transition must fail on its own.
+			for time.tick_since(started) < 450 * time.Millisecond { assert(nbio.tick(5 * time.Millisecond) == nil) }
+			assert(s.pages == 1 && s.infos == 0 && !s.result.done)
+			assert(nats.publish(&peer, string(s.page_reply[:s.page_reply_len]), transmute([]byte)First_Page) == .None)
+			if scenario == 7 {
+				for time.tick_since(started) < 850 * time.Millisecond { assert(nbio.tick(5 * time.Millisecond) == nil) }
+				assert(s.pages == 1 && s.infos == 1 && !s.result.done)
+				assert(nats.publish(&peer, string(s.info_reply[:s.info_reply_len]), transmute([]byte)Skip_Info) == .None)
+			}
+			object_probe_wait(&s.result, nats.Error.Timeout)
+			assert(time.tick_since(started) < Budget + 225 * time.Millisecond, "listing reset the original deadline")
+			assert(s.pages == (2 if scenario == 7 else 1) && s.infos == 1 && s.names == 0)
+		} else if scenario >= 5 {
+			object_probe_wait(&s.result, js.Client_Error.Invalid_Response)
+			flush(&c)
+			flush(&peer)
+			assert(s.pages == 1 && s.infos == 0 && s.names == 0)
+		} else if scenario == 4 {
+			object_probe_wait(&s.result)
+			assert(s.pages == 1 && s.infos == 0 && s.names == 0)
+		} else {
+			object_probe_wait(&s.result, nil if scenario == 0 else js.Object_Store_Error(js.Client_Error.Invalid_Response))
+			assert(s.pages == 2 && s.infos == (2 if scenario == 0 else 1) && s.names == (1 if scenario == 0 else 0))
+		}
+	}
+	fmt.println("PASS: Object bucket listing skips foreign buckets, rejects incomplete pages and shares one NAMES/INFO deadline")
+}
+
+object_probe_bucket_upsert_wire :: proc(endpoint: net.Endpoint) {
+	Missing :: `{"error":{"code":404,"err_code":10059,"description":"stream not found"}}`
+	Denied :: `{"error":{"code":503,"err_code":10008,"description":"no responders available for request"}}`
+	Info_Prefix :: `{"config":{"name":"OBJ_WIRE_MGMT","subjects":["$O.WIRE_MGMT.C.>","$O.WIRE_MGMT.M.>"],"retention":"limits","discard":"new","max_msgs":-1,"max_msgs_per_subject":-1,"max_bytes":-1,"storage":"file","allow_rollup_hdrs":true,`
+	Scenario :: enum {
+		Silent, Malformed, Missing_Code, Wrong_Code, Float_Code, Trailing_Data, Nested_Trailing_Comma,
+		Invalid_Whitespace, Quoted_Bytes, Negative_Bytes, Overflow_Bytes, Fractional_Replicas, Other_Error, Other_404,
+		Create_Conflict, Create_Deadline, Update_Deadline,
+	}
+	State :: struct {
+		result: Object_Probe_Result,
+		scenario: Scenario,
+		infos, creates, updates: int,
+		info_seen, info_released: bool,
+		reply: [128]byte,
+		reply_len: int,
+	}
+	peer, c: nats.Connection
+	connect(&peer, endpoint)
+	defer close(&peer)
+	connect(&c, endpoint)
+	defer close(&c)
+	s: State
+	_, err := nats.subscribe(&peer, "$JS.API.STREAM.*.OBJ_WIRE_MGMT", proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		s := (^State)(data)
+		body: string
+		switch msg.subject {
+		case "$JS.API.STREAM.INFO.OBJ_WIRE_MGMT":
+			s.infos += 1
+			assert(s.infos == 1 && len(msg.reply) > 0 && len(msg.reply) <= len(s.reply))
+			s.reply_len = copy(s.reply[:], msg.reply)
+			s.info_seen = true
+			switch s.scenario {
+			case .Silent, .Create_Deadline, .Update_Deadline: return
+			case .Malformed: body = `{"config":`
+			case .Missing_Code: body = `{"error":{"err_code":10059}}`
+			case .Wrong_Code: body = `{"error":{"code":503,"err_code":10059}}`
+			case .Float_Code: body = `{"error":{"code":404.0,"err_code":10059}}`
+			case .Trailing_Data: body = Missing + ` {}`
+			case .Nested_Trailing_Comma: body = `{"details":{"items":[true,]},"error":{"code":404,"err_code":10059}}`
+			case .Invalid_Whitespace: body = "{\v" + `"error":{"code":404,"err_code":10059}}`
+			case .Quoted_Bytes: body = Info_Prefix + `"num_replicas":1},"state":{"bytes":"0"}}`
+			case .Negative_Bytes: body = Info_Prefix + `"num_replicas":1},"state":{"bytes":-1}}`
+			case .Overflow_Bytes: body = Info_Prefix + `"num_replicas":1},"state":{"bytes":18446744073709551616}}`
+			case .Fractional_Replicas: body = Info_Prefix + `"num_replicas":1.0},"state":{"bytes":0}}`
+			case .Other_Error: body = Denied
+			case .Other_404: body = `{"error":{"code":404,"err_code":10037,"description":"no message found"}}`
+			case .Create_Conflict: body = Missing
+			}
+			s.info_released = true
+		case "$JS.API.STREAM.CREATE.OBJ_WIRE_MGMT":
+			s.creates += 1
+			assert(s.info_released && s.creates == 1 && (s.scenario == .Create_Conflict || s.scenario == .Create_Deadline))
+			if s.scenario == .Create_Deadline { return }
+			body = `{"error":{"code":400,"err_code":10058,"description":"stream name already in use"}}`
+		case "$JS.API.STREAM.UPDATE.OBJ_WIRE_MGMT":
+			s.updates += 1
+			assert(s.info_released && s.updates == 1 && s.scenario == .Update_Deadline)
+			return
+		case: panic("unexpected Object Store upsert request")
+		}
+		assert(nats.publish(c, msg.reply, transmute([]byte)body) == .None)
+	}, &s)
+	assert(err == .None)
+	flush(&peer)
+	for scenario in Scenario {
+		s = {scenario = scenario}
+		two_phase := scenario == .Create_Deadline || scenario == .Update_Deadline
+		budget := 800 * time.Millisecond if two_phase else 250 * time.Millisecond
+		started := time.tick_now()
+		assert(js.object_bucket_create_or_update(&c, {name = "WIRE_MGMT"}, proc(c: ^nats.Connection, bucket: js.Object_Bucket, err: js.Object_Store_Error, data: rawptr) {
+			s := (^State)(data)
+			result := err
+			if s.scenario == .Other_Error || s.scenario == .Other_404 {
+				api, ok := err.(js.API_Error)
+				assert(ok)
+				if s.scenario == .Other_404 { assert(api.description == "no message found") }
+				api.description = "" // Borrowed from the INFO response.
+				result = api
+			}
+			object_probe_bucket(c, bucket, result, &s.result)
+		}, &s, budget) == .None)
+		if two_phase {
+			assert(nbio.run_until(&s.info_seen) == nil && s.info_seen && !s.result.done)
+			// Release INFO after spending most of the budget; the mutation never replies.
+			for time.tick_since(started) < 500 * time.Millisecond { assert(nbio.tick(5 * time.Millisecond) == nil && !s.result.done) }
+			body := Missing
+			if scenario == .Update_Deadline {
+				body = Info_Prefix + `"num_replicas":1},"state":{"bytes":0}}`
+			}
+			assert(nats.publish(&peer, string(s.reply[:s.reply_len]), transmute([]byte)body) == .None)
+			s.info_released = true
+		}
+		switch scenario {
+		case .Silent, .Create_Deadline, .Update_Deadline: object_probe_wait(&s.result, nats.Error.Timeout)
+		case .Malformed, .Missing_Code, .Wrong_Code, .Float_Code, .Trailing_Data, .Nested_Trailing_Comma, .Invalid_Whitespace,
+		     .Quoted_Bytes, .Negative_Bytes, .Overflow_Bytes, .Fractional_Replicas:
+			object_probe_wait(&s.result, js.Client_Error.Invalid_Response)
+		case .Other_Error: object_probe_wait(&s.result, js.API_Error{code = 503, err_code = 10008})
+		case .Other_404: object_probe_wait(&s.result, js.API_Error{code = 404, err_code = 10037})
+		case .Create_Conflict: object_probe_wait(&s.result, js.Object_Error.Bucket_Exists)
+		}
+		if two_phase { assert(time.tick_diff(started, time.tick_now()) < budget + 250 * time.Millisecond, "mutation reset the Upsert deadline") }
+		flush(&c)
+		flush(&peer)
+		assert(s.infos == 1 && s.creates == (1 if scenario == .Create_Conflict || scenario == .Create_Deadline else 0) &&
+			s.updates == (1 if scenario == .Update_Deadline else 0))
+	}
+	fmt.println("PASS: Object bucket upsert mutates only after a valid lookup, never retries a CREATE conflict, and shares its deadline")
 }
 
 object_probe_empty_stream :: proc(c: ^nats.Connection, stream: string) {

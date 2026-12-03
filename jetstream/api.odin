@@ -478,6 +478,13 @@ decode_response :: proc(data: []byte, value: ^$T, expected_stream: string, alloc
 		if !has_rows { return false }
 		value^ = {total, offset, limit, rows, wire.missing, wire.offline}
 		return true
+	} else when T == Object_Bucket_Names_Page {
+		fields, ok := raw_json_fields(string(data), allocator)
+		if !ok { return false }
+		for key in ([3]string{"total", "offset", "limit"}) {
+			if !valid_object_wire_uint(fields[key].value, u64(max(int))) { return false }
+		}
+		return json.unmarshal(data, value, .JSON, allocator) == nil && value.limit > 0
 	} else when T == Consumer_Pause {
 		fields, ok := raw_json_fields(string(data), allocator)
 		if !ok { return false }
@@ -531,7 +538,7 @@ valid_pause_timestamp :: proc(stamp: string) -> bool {
 @(private)
 valid_response :: proc(value: $T, expected_stream: string) -> bool {
 	when T == Pub_Ack { return value.stream != "" && value.sequence != 0 && (expected_stream == "" || value.stream == expected_stream) }
-	else when T == Stream_Info { return value.config.name != "" }
+	else when T == Stream_Info || T == Object_Bucket_Info { return value.config.name != "" }
 	else when T == Consumer_Info { return value.stream_name != "" && value.name != "" }
 	else when T == KV_Scan_Info || T == Ordered_Create_Info { return value.stream_name != "" && value.name != "" }
 	else when T == Delete_Result { return value.success }
