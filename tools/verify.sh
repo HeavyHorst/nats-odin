@@ -54,6 +54,7 @@ if [[ $mode == jetstream || $mode == kv || $mode == object ]]; then
     start_jetstream
     if [[ $mode == object ]]; then
         timeout 30 "$scratch/odin" object "$endpoint" local
+        timeout 15 "$scratch/odin" object "$endpoint" watch
         (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" ./object)
         timeout 15 "$scratch/go" "$endpoint" setup
         timeout 30 "$scratch/odin" object "$endpoint" go
@@ -67,6 +68,12 @@ if [[ $mode == jetstream || $mode == kv || $mode == object ]]; then
         kill "$server_pid"
         wait "$server_pid"
         server_pid=
+        python3 tools/object_scan_peer.py "$((port + 1))" >"$scratch/object-scan-peer.log" 2>&1 &
+        proxy_pid=$!
+        wait_for_log LISTENING "$scratch/object-scan-peer.log" "$proxy_pid"
+        timeout 10 "$scratch/odin" object "127.0.0.1:$((port + 1))" scan-script || { cat "$scratch/object-scan-peer.log" >&2; exit 1; }
+        wait "$proxy_pid" || { cat "$scratch/object-scan-peer.log" >&2; exit 1; }
+        proxy_pid=
         "$server" -a 127.0.0.1 -p "$port" >"$scratch/server.log" 2>&1 &
         server_pid=$!
         wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"

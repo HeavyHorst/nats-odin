@@ -85,6 +85,31 @@ func main() {
 	require(len(must(bucket.GetBytes(ctx, "empty"))) == 0, "Go read Odin empty")
 	info := must(bucket.GetInfo(ctx, "remove", jetstream.GetObjectInfoShowDeleted()))
 	require(info.Deleted && info.Size == 0 && info.Chunks == 0 && info.Digest == "", "Odin tombstone understood by Go")
+	listed := false
+	for _, entry := range must(bucket.List(ctx)) {
+		require(entry.Name != "remove" && !entry.Deleted, "Go List must omit the Odin tombstone")
+		listed = listed || entry.Name == name
+	}
+	require(listed, "Go List must include the Odin object")
+	watch := must(bucket.Watch(ctx))
+	seen := map[string]bool{}
+watchSnapshot:
+	for {
+		select {
+		case entry, ok := <-watch.Updates():
+			require(ok, "Go Watch closed before snapshot")
+			if entry == nil {
+				break watchSnapshot
+			}
+			require(!entry.ModTime.IsZero(), "Go Watch timestamp")
+			seen[entry.Name] = entry.Deleted
+		case <-ctx.Done():
+			panic(ctx.Err())
+		}
+	}
+	deleted, found := seen[name]
+	require(found && !deleted && seen["remove"], "Go Watch saw Odin data and tombstone before the snapshot marker")
+	check(watch.Stop())
 	stream := must(js.Stream(ctx, "OBJ_ODIN_OBJ"))
 	must(stream.GetLastMsgForSubject(ctx, "$O.ODIN_OBJ.C."+info.NUID))
 	gb := must(js.ObjectStore(ctx, "GO_OBJ"))

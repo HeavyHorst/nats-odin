@@ -78,6 +78,8 @@ object_probe_payload :: proc() -> []byte {
 integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 	if mode == "race" { object_probe_read_race(endpoint); return }
 	if mode == "lost-ack" { object_probe_lost_ack(endpoint); return }
+	if mode == "watch" { object_probe_watch(endpoint); return }
+	if mode == "scan-script" { object_probe_scan_script(endpoint); return }
 	c: nats.Connection
 	connect(&c, endpoint)
 	defer close(&c)
@@ -88,6 +90,7 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 		assert(js.object_bucket_open(&c, "GO_OBJ", object_probe_bucket, &r) == .None)
 		object_probe_wait(&r)
 		go_bucket := r.bucket
+		object_probe_go_listing(&c, go_bucket)
 		r = {want = value, check_value = true, check_metadata = true}
 		assert(js.object_get(&c, go_bucket, "path/é.世界 >", object_probe_value, &r) == .None)
 		object_probe_wait(&r)

@@ -471,8 +471,28 @@ metadata revision; Go's mutations do not use the same conflict checks.
 Replacing or deleting an object retains its previous chunks: a second name
 may still refer to them after a Go rename.
 Repeated changes can fill the bucket's `max_bytes` limit; deleting the entire
-bucket reclaims its storage. Streaming readers and writers, listing,
-watching, sealing, and links are not supported.
+bucket reclaims its storage. Streaming readers and writers,
+sealing, and link creation or resolution are not supported.
+
+`object_list` emits metadata at most once per object name and omits deleted
+objects by default. Concurrent writes can change what the listing sees. An empty
+listing succeeds. `object_watch` emits an initial
+snapshot, calls `on_snapshot` once, and then reports live updates. It can start
+with retained history or report only new updates. Watch includes tombstones
+unless `ignore_deletes` is set. Neither operation reads chunks or follows links.
+Use `modified_unix_ns` for the broker timestamp and copy callback data if needed
+after the callback returns.
+
+With `auto_recover`, Watch resumes after its last observed stream revision when
+the connection reconnects. Replay can include only metadata the broker still
+retains; a replacement or deletion can roll up earlier revisions. An initial
+snapshot that spans a reconnect is not a point-in-time view. Keep the connection
+alive until `on_done`; use `object_scan_stop` to stop a list or watch. If consumer
+creation is pending, stop completes on the CREATE reply, deadline, or connection
+loss. Cleanup is best effort and requires a ready connection. If the outcome is
+unknown, the broker can retain the consumer until its inactivity timeout.
+Watch's `timeout` bounds creation and recovery setup; each pull has a separate
+deadline.
 
 ## Test and benchmark
 

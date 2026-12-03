@@ -297,7 +297,7 @@ parse_object_meta :: proc(p: ^Object_Operation, reply: Stored_KV_Response, info:
 	defer delete(payload)
 	if len(payload) > OBJECT_MAX_META { return nats.Error.Payload_Too_Large }
 	a := mem.dynamic_arena_allocator(&p.arena)
-	if decode_err != nil || json.unmarshal(payload, info, .JSON, a) != nil || !valid_object_info(p, info^) {
+	if decode_err != nil || json.unmarshal(payload, info, .JSON, a) != nil || info.name != p.name || !valid_object_info(info^, p.bucket, a) {
 		return Object_Error.Bad_Object
 	}
 	info.mtime = strings.clone(m.time, a)
@@ -305,11 +305,11 @@ parse_object_meta :: proc(p: ^Object_Operation, reply: Stored_KV_Response, info:
 }
 
 @(private)
-valid_object_info :: proc(p: ^Object_Operation, i: Object_Info) -> bool {
+valid_object_info :: proc(i: Object_Info, bucket: string, allocator: mem.Allocator) -> bool {
 	// Treat NUID as one literal token; in particular never allow a purge filter.
-	if i.name != p.name || i.bucket != p.bucket || !valid_object_bucket(i.nuid) { return false }
+	if i.bucket != bucket || !valid_object_bucket(i.nuid) { return false }
 	if i.deleted { return i.size == 0 && i.chunks == 0 && i.digest == "" }
-	if i.size == 0 { return i.chunks == 0 && (i.digest == "" || i.digest == object_digest(nil, mem.dynamic_arena_allocator(&p.arena))) }
+	if i.size == 0 { return i.chunks == 0 && (i.digest == "" || i.digest == object_digest(nil, allocator)) }
 	if i.chunks == 0 || u64(i.chunks) > i.size || len(i.digest) != len(OBJECT_DIGEST_PREFIX) + 44 ||
 	   !strings.has_prefix(i.digest, OBJECT_DIGEST_PREFIX) || !strings.has_suffix(i.digest, "=") { return false }
 	buf: [32]byte
