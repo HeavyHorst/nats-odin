@@ -211,7 +211,13 @@ look up the affected entries individually.
 The broker sets the page size. A detailed reply larger than the Core receive
 limit (1 MiB) closes the connection with `.Protocol`; changing the offset
 does not lower the page size. For large inventories, use `stream_names` or
-`consumer_names` and retrieve details individually.
+`consumer_names` and retrieve details individually. Use `stream_names` with
+`filter = "orders.eu"` and offset zero to find streams for a subject without
+fetching their configurations. No matches returns an empty page.
+
+`consumer_pause` takes an absolute `time.Time`; the broker uses its wall clock
+to decide when delivery resumes. `consumer_resume` clears the pause. Neither
+operation replaces the rest of the consumer configuration.
 
 Use `stream_delete_message` to delete a message by sequence. Pass `erase = true`
 to request erasure instead of ordinary deletion. `stream_purge` removes

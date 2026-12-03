@@ -4,6 +4,7 @@ import "../nats"
 import "core:encoding/base64"
 import "core:encoding/json"
 import "core:mem"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 
@@ -77,6 +78,11 @@ Consumer_Info :: struct {
 	config: Consumer_Config,
 	push_bound: bool,
 }
+Consumer_Pause :: struct {
+	paused: bool,
+	pause_until: string, // RFC3339, borrowed until the callback returns.
+	pause_remaining: time.Duration,
+}
 Pub_Ack :: struct {
 	stream: string,
 	sequence: u64 `json:"seq"`,
@@ -115,6 +121,7 @@ Stored_Message_Handler :: #type proc(^nats.Connection, Stored_Message, Error, ra
 
 Stream_Handler :: #type proc(c: ^nats.Connection, value: Stream_Info, err: Error, data: rawptr)
 Consumer_Handler :: #type proc(c: ^nats.Connection, value: Consumer_Info, err: Error, data: rawptr)
+Pause_Handler :: #type proc(c: ^nats.Connection, value: Consumer_Pause, err: Error, data: rawptr)
 Publish_Handler :: #type proc(c: ^nats.Connection, value: Pub_Ack, err: Error, data: rawptr)
 Delete_Handler :: #type proc(c: ^nats.Connection, value: Delete_Result, err: Error, data: rawptr)
 Purge_Handler :: #type proc(c: ^nats.Connection, value: Purge_Result, err: Error, data: rawptr)
@@ -128,9 +135,12 @@ account_info :: proc(c: ^nats.Connection, handler: Account_Handler, data: rawptr
 }
 
 // Names are borrowed; use the returned offset and actual count for the next page.
-stream_names :: proc(c: ^nats.Connection, offset: int, handler: Names_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
-	if offset < 0 { return 0, .Invalid_Argument }
-	return control(Names_Page, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.NAMES"), struct { offset: int }{offset}, handler, data, timeout)
+// A subject filter selects streams with intersecting subjects, as in stream_list.
+stream_names :: proc(c: ^nats.Connection, offset: int, handler: Names_Handler, data: rawptr = nil,
+	timeout := DEFAULT_TIMEOUT, route: Route = {}, filter := "") -> (nats.Request_ID, nats.Error) {
+	if offset < 0 || (filter != "" && !valid_filter(filter)) { return 0, .Invalid_Argument }
+	return control(Names_Page, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.NAMES"),
+		struct { offset: int, subject: string `json:",omitempty"` }{offset, filter}, handler, data, timeout)
 }
 
 // List detailed stream information. A subject filter selects streams whose
@@ -351,6 +361,25 @@ consumer_delete :: proc(c: ^nats.Connection, stream, consumer: string, handler: 
 	return rpc(Delete_Result, c, api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.DELETE.%s.%s", stream, consumer), nil, handler, data, timeout)
 }
 
+// Pause delivery until an absolute broker wall-clock time, without replacing
+// the consumer configuration. Use consumer_resume to clear the pause.
+consumer_pause :: proc(c: ^nats.Connection, stream, consumer: string, until: time.Time, handler: Pause_Handler,
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
+	if !valid_name(stream) || !valid_name(consumer) { return 0, .Invalid_Argument }
+	stamp, ok := time.time_to_rfc3339(until)
+	defer delete(stamp)
+	if !ok { return 0, .Invalid_Argument }
+	return control(Consumer_Pause, c, api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.PAUSE.%s.%s", stream, consumer),
+		struct { pause_until: string }{stamp}, handler, data, timeout)
+}
+
+consumer_resume :: proc(c: ^nats.Connection, stream, consumer: string, handler: Pause_Handler,
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
+	if !valid_name(stream) || !valid_name(consumer) { return 0, .Invalid_Argument }
+	return rpc(Consumer_Pause, c, api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.PAUSE.%s.%s", stream, consumer),
+		transmute([]byte)string("{}"), handler, data, timeout)
+}
+
 publish :: proc(c: ^nats.Connection, subject: string, payload: []byte, handler: Publish_Handler,
 	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, headers: []nats.Header = nil, msg_id := "", expected_stream := "") -> (nats.Request_ID, nats.Error) {
 	if timeout <= 0 { return 0, .Invalid_Argument }
@@ -449,9 +478,54 @@ decode_response :: proc(data: []byte, value: ^$T, expected_stream: string, alloc
 		if !has_rows { return false }
 		value^ = {total, offset, limit, rows, wire.missing, wire.offline}
 		return true
+	} else when T == Consumer_Pause {
+		fields, ok := raw_json_fields(string(data), allocator)
+		if !ok { return false }
+		paused := fields["paused"].value
+		if paused != "true" && paused != "false" { return false }
+		stamp := fields["pause_until"].value
+		until: string
+		if !strings.has_prefix(stamp, `"`) || json.unmarshal(transmute([]byte)stamp, &until, .JSON, allocator) != nil ||
+		   !valid_pause_timestamp(until) { return false }
+		remaining: i64
+		if field, present := fields["pause_remaining"]; present {
+			digits := strings.trim_prefix(field.value, "-")
+			limit := "9223372036854775807" if len(digits) == len(field.value) else "9223372036854775808"
+			if digits == "" || len(digits) > len(limit) || len(digits) == len(limit) && digits > limit { return false }
+			if len(digits) > 1 && digits[0] == '0' { return false }
+			for b in transmute([]byte)digits { if b < '0' || b > '9' { return false } }
+			remaining, ok = strconv.parse_i64(field.value, 10)
+			if !ok { return false }
+		}
+		value^ = {paused == "true", until, time.Duration(remaining)}
+		return true
 	} else {
 		return json.unmarshal(data, value, .JSON, allocator) == nil && valid_response(value^, expected_stream)
 	}
+}
+
+@(private)
+valid_pause_timestamp :: proc(stamp: string) -> bool {
+	if len(stamp) < 20 || stamp[10] != 'T' { return false }
+	// Validate calendar components without converting to time.Time (year 0001
+	// is the broker's resume sentinel). Odin's parser only reads two fractional digits.
+	base: [20]byte
+	copy(base[:19], stamp[:19])
+	base[19] = 'Z'
+	_, _, leap, consumed := time.rfc3339_to_components(string(base[:]))
+	if consumed != len(base) || leap { return false }
+	zone := 19
+	if stamp[zone] == '.' {
+		zone += 1
+		start := zone
+		for zone < len(stamp) && '0' <= stamp[zone] && stamp[zone] <= '9' { zone += 1 }
+		if zone == start || zone - start > 9 { return false }
+	}
+	suffix := stamp[zone:]
+	if suffix == "Z" { return true }
+	if len(suffix) != 6 || (suffix[0] != '+' && suffix[0] != '-') || suffix[3] != ':' { return false }
+	for i in ([4]int{1, 2, 4, 5}) { if suffix[i] < '0' || suffix[i] > '9' { return false } }
+	return suffix[1:3] < "24" && suffix[4:6] < "60"
 }
 
 @(private)

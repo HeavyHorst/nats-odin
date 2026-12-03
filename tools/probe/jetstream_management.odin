@@ -7,6 +7,7 @@ import "core:fmt"
 import "core:mem"
 import "core:nbio"
 import "core:net"
+import "core:time"
 
 // Run on a plain Core broker so the fake API responder is the only responder.
 integration_jetstream_stored_wire :: proc(endpoint: net.Endpoint) {
@@ -83,9 +84,57 @@ integration_jetstream_stored_wire :: proc(endpoint: net.Endpoint) {
 		(^Probe)(data).done = true
 	}, &p, route = route)
 	assert(err == .None && nbio.run_until(&p.done) == nil && p.done)
+	integration_jetstream_pause_wire(&c)
 	close(&c)
 	assert(tracker.total_allocation_count > 0 && len(tracker.allocation_map) == 0)
 	fmt.println("PASS: routed management, malformed and partial pages, stored-message validation and delete/erase flags")
+}
+
+integration_jetstream_pause_wire :: proc(c: ^nats.Connection) {
+	Probe :: struct { response, stamp: string, remaining: i64, done: bool }
+	p: Probe
+	_, err := nats.subscribe(c, "mgmt.CONSUMER.PAUSE.STORED.C", proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		assert(string(msg.data) == "{}")
+		assert(nats.publish(c, msg.reply, transmute([]byte)(^Probe)(data).response) == .None)
+	}, &p)
+	assert(err == .None)
+	flush(c)
+	route, route_err := js.route_prefix("mgmt")
+	assert(route_err == .None)
+	STAMP :: "2028-02-29T02:03:04.123456789+01:30"
+	for test in ([]Probe{
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":-17}`, stamp = STAMP, remaining = -17},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":-9223372036854775808}`, stamp = STAMP, remaining = min(i64)},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":9223372036854775807}`, stamp = STAMP, remaining = max(i64)},
+		{response = `{"paused":false,"pause_until":"0001-01-01T00:00:00Z"}`, stamp = "0001-01-01T00:00:00Z"},
+		{response = `{"paused":true,"pause_until":"tomorrow"}`},
+		{response = `{"paused":true,"pause_until":"2027-02-29T02:03:04Z"}`},
+		{response = `{"paused":true,"pause_until":"2028-02-29T02:03:04.1"}`},
+		{response = `{"paused":true,"pause_until":"2028-02-29T02:03:04+01:60"}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":"123"}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":null}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":1.0}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":9223372036854775808}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":-9223372036854775809}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":01}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `",}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `"}` + "\x00junk"},
+	}) {
+		p = test
+		_, err = js.consumer_resume(c, "STORED", "C", proc(_: ^nats.Connection, value: js.Consumer_Pause, err: js.Error, data: rawptr) {
+			p := (^Probe)(data)
+			assert(!p.done)
+			if p.stamp == "" {
+				assert(err == js.Error(js.Client_Error.Invalid_Response) && value == {})
+			} else {
+				assert(err == nil && value.pause_until == p.stamp && i64(value.pause_remaining) == p.remaining)
+				assert(value.paused == (p.stamp != "0001-01-01T00:00:00Z"))
+			}
+			p.done = true
+		}, &p, route = route)
+		assert(err == .None && nbio.run_until(&p.done) == nil && p.done)
+	}
+	fmt.println("PASS: routed resume validates pause timestamps and preserves signed nanosecond durations")
 }
 
 integration_jetstream_management :: proc(c: ^nats.Connection) {
@@ -144,6 +193,45 @@ integration_jetstream_management :: proc(c: ^nats.Connection) {
 	}, &r, filter = "purge.*")
 	assert(err == .None)
 	js_wait(&r)
+	for filter in ([2]string{"purge.*", "no.match"}) {
+		Name_Check :: struct { result: JS_Result, matches: bool }
+		check := Name_Check{matches = filter == "purge.*"}
+		_, err = js.stream_names(c, 0, proc(_: ^nats.Connection, page: js.Names_Page, err: js.Error, data: rawptr) {
+			check := (^Name_Check)(data)
+			if err == nil {
+				assert(page.offset == 0 && page.total == int(check.matches) && len(page.streams) == page.total)
+				if check.matches { assert(page.streams[0] == Stream) }
+			}
+			js_result(&check.result, err)
+		}, &check, filter = filter)
+		assert(err == .None)
+		js_wait(&check.result)
+	}
+	Pause_Check :: struct { result: JS_Result, until: time.Time, paused: bool }
+	pause_result := proc(_: ^nats.Connection, value: js.Consumer_Pause, err: js.Error, data: rawptr) {
+		check := (^Pause_Check)(data)
+		if err == nil {
+			assert(value.paused == check.paused)
+			if check.paused {
+				stamp, ok := time.time_to_rfc3339(check.until)
+				defer delete(stamp)
+				assert(ok && value.pause_until == stamp && value.pause_remaining > 0 && value.pause_remaining <= time.Minute)
+			} else { assert(value.pause_remaining == 0 && value.pause_until == "0001-01-01T00:00:00Z") }
+		}
+		js_result(&check.result, err)
+	}
+	pause := Pause_Check{until = time.time_add(time.now(), time.Minute), paused = true}
+	_, err = js.consumer_pause(c, JS_Stream, Other_Consumer, pause.until, pause_result, &pause)
+	assert(err == .None)
+	js_wait(&pause.result)
+	pause = {}
+	_, err = js.consumer_resume(c, JS_Stream, Other_Consumer, pause_result, &pause)
+	assert(err == .None)
+	js_wait(&pause.result)
+	pause = {}
+	_, err = js.consumer_resume(c, JS_Stream, "MISSING", pause_result, &pause)
+	assert(err == .None)
+	js_wait(&pause.result, 10014)
 	r = {}
 	_, err = js.consumer_list(c, JS_Stream, 1, proc(_: ^nats.Connection, page: js.Consumers_Page, err: js.Error, data: rawptr) {
 		if err == nil {

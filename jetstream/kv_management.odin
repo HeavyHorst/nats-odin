@@ -242,13 +242,13 @@ fail_bucket_management :: proc(c: ^nats.Connection, p: ^Bucket_Management, err: 
 bucket_update_payload :: proc(body, changes: string, ttl, duplicates: time.Duration, allocator: mem.Allocator) -> ([]byte, bool) {
 	// Carry through every field not represented by Bucket_Config, including
 	// unknown extensions, without converting numbers or re-encoding values.
-	response, ok := bucket_raw_fields(body, allocator)
+	response, ok := raw_json_fields(body, allocator)
 	if !ok { return nil, false }
 	fields, found := response["config"]
 	if !found { return nil, false }
-	stream, valid := bucket_raw_fields(fields.value, allocator)
+	stream, valid := raw_json_fields(fields.value, allocator)
 	if !valid || duplicates < 0 { return nil, false }
-	patch, patch_ok := bucket_raw_fields(changes, allocator)
+	patch, patch_ok := raw_json_fields(changes, allocator)
 	if !patch_ok { return nil, false }
 	window := min(duplicates, ttl) if ttl > 0 else duplicates
 	b := strings.builder_make_len_cap(0, len(fields.value) + len(changes), allocator)
@@ -257,7 +257,7 @@ bucket_update_payload :: proc(body, changes: string, ttl, duplicates: time.Durat
 	for name, field in stream {
 		if name == "duplicate_window" || name in patch { continue }
 		if name == "metadata" && field.value != "null" {
-			metadata, metadata_valid := bucket_raw_fields(field.value, allocator)
+			metadata, metadata_valid := raw_json_fields(field.value, allocator)
 			if !metadata_valid { return nil, false }
 			// The broker adds these to INFO responses, but they count against
 			// the request metadata limit if sent back to UPDATE.
@@ -282,7 +282,7 @@ bucket_update_payload :: proc(body, changes: string, ttl, duplicates: time.Durat
 @(private) Bucket_Raw_Field :: struct { member, value: string }
 
 @(private)
-bucket_raw_fields :: proc(body: string, allocator: mem.Allocator) -> (map[string]Bucket_Raw_Field, bool) {
+raw_json_fields :: proc(body: string, allocator: mem.Allocator) -> (map[string]Bucket_Raw_Field, bool) {
 	p := json.make_parser(body, .JSON, allocator = allocator)
 	if json.expect_token(&p, .Open_Brace) != nil { return nil, false }
 	fields := make(map[string]Bucket_Raw_Field, allocator)
@@ -296,7 +296,10 @@ bucket_raw_fields :: proc(body: string, allocator: mem.Allocator) -> (map[string
 		end := json.token_end_pos(p.prev_token).offset
 		fields[name] = {body[key.offset:end], body[start:end]}
 		if !json.allow_token(&p, .Comma) { break }
+		if p.curr_token.kind == .Close_Brace { return nil, false }
 	}
 	if json.expect_token(&p, .Close_Brace) != nil || p.curr_token.kind != .EOF { return nil, false }
+	// The tokenizer can report EOF on a NUL byte. Check the actual tail.
+	if strings.trim(body[json.token_end_pos(p.prev_token).offset:], " \t\r\n") != "" { return nil, false }
 	return fields, true
 }
