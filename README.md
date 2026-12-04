@@ -26,3 +26,7 @@ To use the client in your own code, start with the
 | [Testing and benchmarks](docs/testing.md) | Broker suites, Go interoperability, property tests, and benchmarks |
 
 The NATS service framework (Micro) is out of scope.
+
+## License
+
+[MIT](LICENSE).
