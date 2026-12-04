@@ -11,6 +11,22 @@ import "core:time"
 
 kv_topology_go :: proc(c: ^nats.Connection) {
 	r: KV_Result
+	assert(js.bucket_open(c, "GO_TOPO_FILTERED", kv_opened, &r) == .None)
+	kv_wait(&r)
+	kv_wait_visible(c, r.bucket, "one.first", {31})
+	kv_wait_visible(c, r.bucket, "two.next.deep", {32})
+	kv_check(c, r.bucket, "outside", err = js.KV_Error.Key_Not_Found)
+	watch := KV_Scan_Probe{stop_snapshot = true}
+	defer kv_scan_reset(&watch)
+	err: nats.Error
+	watch.id, err = js.kv_watch(c, r.bucket, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &watch)
+	assert(err == .None)
+	kv_scan_wait(&watch, nats.Error.Cancelled)
+	assert(watch.snapshot && slice.equal(watch.keys[:], []string{"one.first", "two.next.deep"}) &&
+		slice.equal(watch.values[:], []int{31, 32}))
+	fmt.println("PASS: Odin read and watched Go's filter-only mirror under the origin namespace")
+
+	r = {}
 	assert(js.bucket_open(c, "GO_TOPO_MIRROR", kv_opened, &r) == .None)
 	kv_wait(&r)
 	kv_wait_visible(c, r.bucket, "one.first", {31})
@@ -171,7 +187,7 @@ kv_topology_paths :: proc(c: ^nats.Connection) {
 	for name in ([7]string{"TOPO_MIRROR", "TOPO_ORIGIN", "TOPO_SOURCE", "TOPO_MIRROR_CHAIN", "TOPO_SOURCE_CHAIN", "TOPO_MIRROR_SOURCE", "TOPO_SOURCE_MIRROR"}) {
 		assert(slice.contains(listed.names[:], name), name)
 	}
-	for name in ([4]string{"TOPO_RAW", "TOPO_RENAME", "TOPO_MIRROR_RENAME", "TOPO_WRONG_NAMESPACE"}) {
+	for name in ([5]string{"TOPO_RAW", "TOPO_RENAME", "TOPO_MIRROR_RENAME", "TOPO_WRONG_NAMESPACE", "TOPO_MIXED_MIRROR"}) {
 		assert(!slice.contains(listed.names[:], name), name)
 	}
 	kv_topology_durable_rejections(c)
@@ -292,7 +308,8 @@ kv_topology_rejections :: proc(c: ^nats.Connection) {
 	kv_topology_raw_create(c, "TOPO_MIRROR_RENAME", `"mirror":{"name":"KV_TOPO_ORIGIN","subject_transforms":[{"src":"$KV.TOPO_ORIGIN.selected.*","dest":"$KV.TOPO_MIRROR_RENAME.renamed.$1"}]}`)
 	// The stream name of an untransformed mirror is not its stored namespace.
 	kv_topology_raw_create(c, "TOPO_WRONG_NAMESPACE", `"subjects":["$KV.TOPO_WRONG_NAMESPACE.>"],"sources":[{"name":"KV_TOPO_MIRROR","subject_transforms":[{"src":"$KV.TOPO_MIRROR.>","dest":"$KV.TOPO_WRONG_NAMESPACE.>"}]}]`)
-	for name in ([4]string{"TOPO_RAW", "TOPO_RENAME", "TOPO_MIRROR_RENAME", "TOPO_WRONG_NAMESPACE"}) {
+	kv_topology_raw_create(c, "TOPO_MIXED_MIRROR", `"mirror":{"name":"KV_TOPO_ORIGIN","subject_transforms":[{"src":"$KV.TOPO_ORIGIN.selected.*","dest":"$KV.TOPO_MIXED_MIRROR.selected.$1"},{"src":"$KV.TOPO_ORIGIN.unselected"}]}`)
+	for name in ([5]string{"TOPO_RAW", "TOPO_RENAME", "TOPO_MIRROR_RENAME", "TOPO_WRONG_NAMESPACE", "TOPO_MIXED_MIRROR"}) {
 		r: KV_Result
 		assert(js.bucket_open(c, name, kv_opened, &r) == .None)
 		kv_wait(&r, js.KV_Error.Bad_Bucket)
@@ -309,7 +326,7 @@ kv_topology_rejections :: proc(c: ^nats.Connection) {
 	r = {}
 	assert(js.bucket_open(c, "TOPO_BAD_CHILD", kv_opened, &r) == .None)
 	kv_wait(&r, js.KV_Error.Bucket_Not_Found)
-	fmt.println("PASS: rejects unreadable sources, key renames, invalid chain namespaces and unsafe descendants")
+	fmt.println("PASS: rejects unreadable sources, key renames, mixed mirror namespaces, invalid chains and unsafe descendants")
 }
 
 kv_topology_raw_create :: proc(c: ^nats.Connection, bucket, topology: string) {

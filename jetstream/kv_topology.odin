@@ -125,14 +125,21 @@ kv_edge_namespace :: proc(edge: Stream_Origin, stored: string) -> (string, bool)
 	namespace: string
 	for tr, i in edge.subject_transforms {
 		filter, valid := kv_relative_filter(tr.src, stored)
-		dest := strings.trim_prefix(tr.dest, "$KV.")
-		end := strings.index_byte(dest, '.')
-		if !valid || len(dest) == len(tr.dest) || end < 0 || !valid_kv_name(dest[:end], true) { return "", false }
-		if i == 0 { namespace = dest[:end] }
-		want := kv_source_dest(namespace, filter, context.allocator)
-		matches := tr.dest == want
-		delete(want)
-		if !matches { return "", false }
+		if !valid { return "", false }
+		// Without a destination, the broker filters without rewriting the subject.
+		output := stored
+		if tr.dest != "" {
+			dest := strings.trim_prefix(tr.dest, "$KV.")
+			end := strings.index_byte(dest, '.')
+			if len(dest) == len(tr.dest) || end < 0 || !valid_kv_name(dest[:end], true) { return "", false }
+			output = dest[:end]
+			want := kv_source_dest(output, filter, context.allocator)
+			matches := tr.dest == want
+			delete(want)
+			if !matches { return "", false }
+		}
+		if i == 0 { namespace = output }
+		else if output != namespace { return "", false }
 	}
 	return namespace, true
 }

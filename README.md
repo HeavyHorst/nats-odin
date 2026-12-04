@@ -492,7 +492,8 @@ copy and sends writes to its writable origin; replication
 can lag the acknowledged write. A sourced bucket rewrites imported keys under
 its own prefix and accepts local writes. Topology setup is create-only: omit it
 on update to retain it. Chained origins and key-preserving mirror transforms
-are supported. `KV_Origin.external` or `domain` selects an external origin;
+are supported, including filters that do not rewrite the subject.
+`KV_Origin.external` or `domain` selects an external origin;
 use the default destination route. Configure the broker routes and allow
 `STREAM.INFO` for every origin, plus a publish route for external mirror writes.
 Cycles, chains with multiple external API hops, named origin consumers, and

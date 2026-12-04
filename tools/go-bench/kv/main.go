@@ -87,6 +87,13 @@ func main() {
 				{Source: "$KV.GO_TOPO_ORIGIN.two.>", Destination: "$KV.GO_TOPO_MIRROR.two.>"},
 			}},
 		}))
+		// Empty destinations make these entries filters, not subject rewrites.
+		must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "GO_TOPO_FILTERED", Storage: jetstream.MemoryStorage, History: 4,
+			Mirror: &jetstream.StreamSource{Name: "GO_TOPO_ORIGIN", SubjectTransforms: []jetstream.SubjectTransformConfig{
+				{Source: "$KV.GO_TOPO_ORIGIN.one.*"},
+				{Source: "$KV.GO_TOPO_ORIGIN.two.>"},
+			}},
+		}))
 	case "topology-local-verify":
 		for bucket, value := range map[string]byte{"GO_TOPO_ORIGIN": 34, "GO_TOPO_MIRROR": 34, "ODIN_GO_TRANSFORM": 34} {
 			kv := must(js.KeyValue(ctx, bucket))
