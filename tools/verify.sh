@@ -94,6 +94,9 @@ if [[ $mode == jetstream || $mode == kv || $mode == object ]]; then
     if [[ $mode == kv ]]; then
         echo 'jetstream { limits { max_request_batch: 16 } }' >"$scratch/kv.conf"
         jetstream_config=(-c "$scratch/kv.conf")
+    elif [[ $mode == jetstream ]]; then
+        echo 'max_payload: 2097152' >"$scratch/jetstream.conf"
+        jetstream_config=(-c "$scratch/jetstream.conf")
     fi
     start_jetstream() {
         "$server" -a 127.0.0.1 -p "$port" -js -sd "$scratch/store" "${jetstream_config[@]}" >"$scratch/server.log" 2>&1 &

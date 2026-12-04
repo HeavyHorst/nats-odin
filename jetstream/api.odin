@@ -7,6 +7,7 @@ import "core:encoding/base64"
 import "core:encoding/hex"
 import "core:encoding/json"
 import "core:fmt"
+import "core:io"
 import "core:mem"
 import "core:slice"
 import "core:strconv"
@@ -297,6 +298,7 @@ consumer_list :: proc(c: ^nats.Connection, stream: string, offset: int, handler:
 	return control(Consumers_Page, c, api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.LIST.%s", stream), struct { offset: int }{offset}, handler, data, timeout)
 }
 
+// Create, update and upsert reject configs that exceed the reply-size budget before sending.
 stream_create :: proc(c: ^nats.Connection, config: Stream_Config, handler: Stream_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	return stream_configure(c, config, handler, data, timeout, "CREATE", route)
 }
@@ -315,11 +317,9 @@ stream_create_or_update :: proc(c: ^nats.Connection, config: Stream_Config, hand
 	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	context.allocator = runtime.heap_allocator()
 	if timeout <= 0 || handler == nil || config.num_replicas == 0 { return .Invalid_Argument }
-	wire, ok := checked_stream_wire(config)
-	if !ok { return .Invalid_Argument }
 	deadline := time.tick_add(time.tick_now(), timeout)
-	payload, marshal_err := json.marshal(wire)
-	if marshal_err != nil { return .Invalid_Argument }
+	payload, encode_err := encode_stream_config(config)
+	if encode_err != .None { return encode_err }
 	Pending :: struct {
 		handler: Stream_Handler,
 		data: rawptr,
@@ -349,16 +349,53 @@ stream_create_or_update :: proc(c: ^nats.Connection, config: Stream_Config, hand
 
 @(private)
 stream_configure :: proc(c: ^nats.Connection, config: Stream_Config, handler: Stream_Handler, data: rawptr, timeout: time.Duration, action: string, route: Route) -> (nats.Request_ID, nats.Error) {
-	wire, ok := checked_stream_wire(config)
-	if !ok || (action == "CREATE" && config.sealed) { return 0, .Invalid_Argument }
-	return control(Stream_Info, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.%s.%s", action, config.name),
-		wire, handler, data, timeout, expected_stream = config.name,
+	if timeout <= 0 || handler == nil || (action == "CREATE" && config.sealed) { return 0, .Invalid_Argument }
+	payload, err := encode_stream_config(config)
+	if err != .None { return 0, err }
+	defer delete(payload)
+	return rpc_until(Stream_Info, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.%s.%s", action, config.name),
+		payload, handler, data, time.tick_add(time.tick_now(), timeout), expected_stream = config.name,
 		confirm_config = config.subject_transform != nil || len(config.sources) != 0)
+}
+
+// Budget for two copies of the config (including normalized source/mirror
+// fields) under Core's 1 MiB inbound limit, leaving 256 KiB for the envelope.
+// This bounds the caller's contribution, not dynamic broker reply fields.
+@(private) MAX_STREAM_CONFIG_ECHO :: 384 * 1024
+
+@(private)
+encode_stream_config :: proc(config: Stream_Config) -> ([]byte, nats.Error) {
+	wire, ok := checked_stream_wire(config)
+	if !ok { return nil, .Invalid_Argument }
+	output: struct { payload: [dynamic]byte, remaining: int } = {nil, MAX_STREAM_CONFIG_ECHO}
+	writer := io.Writer{proc(data: rawptr, mode: io.Stream_Mode, p: []byte, _: i64, _: io.Seek_From) -> (i64, io.Error) {
+		if mode != .Write { return 0, .Unsupported }
+		out := (^struct { payload: [dynamic]byte, remaining: int })(data)
+		if len(p) > out.remaining { return 0, .Buffer_Full }
+		remaining := out.remaining - len(p)
+		for b in p {
+			// Go can expand HTML characters to six bytes, and may escape
+			// Unicode separators or replace invalid UTF-8 in the echo.
+			if b == '<' || b == '>' || b == '&' { remaining -= 5 }
+			else if b >= 128 { remaining -= 2 }
+			if remaining < 0 { return 0, .Buffer_Full }
+		}
+		out.remaining = remaining
+		n, err := append(&out.payload, ..p)
+		return i64(n), .None if err == .None else .Unknown
+	}, &output}
+	err := json.marshal_to_writer(writer, wire, &json.Marshal_Options{})
+	if err != nil {
+		delete(output.payload)
+		if err == json.Marshal_Error(io.Error.Buffer_Full) { return nil, .Payload_Too_Large }
+		return nil, .Invalid_Argument
+	}
+	return output.payload[:], .None
 }
 
 @(private)
 checked_stream_wire :: proc(config: Stream_Config) -> (Stream_Config_Wire, bool) {
-	if !valid_name(config.name) || len(config.subjects) > 128 ||
+	if !valid_name(config.name) ||
 	   config.max_msgs < -1 || config.max_bytes < -1 || config.max_age < 0 || config.duplicate_window < 0 ||
 	   config.num_replicas < 0 || config.num_replicas > 5 || config.max_consumers < -1 ||
 	   (config.mirror != nil && (len(config.subjects) != 0 || len(config.sources) != 0)) ||

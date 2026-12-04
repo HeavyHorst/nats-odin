@@ -12,6 +12,88 @@ integration_jetstream_stream_options :: proc(endpoint: net.Endpoint) {
 	c: nats.Connection
 	assert(nats.connect(&c, endpoint) == .None)
 	wait_for_ready(&c)
+	assert(c.max_payload == 2 * 1024 * 1024, "stream options probe requires a broker with max_payload = 2 MiB")
+	// A stream can subscribe to more than 128 disjoint subjects.
+	{
+		Many :: "PARITY_MANY_SUBJECTS"
+		subjects: [130]string
+		for &subject, i in subjects { subject = fmt.aprintf("parity.many.%d", i) }
+		defer for subject in subjects { delete(subject) }
+		Check :: struct { result: JS_Result, count: int }
+		check := Check{count = 129}
+		check_subjects := proc(_: ^nats.Connection, info: js.Stream_Info, err: js.Error, data: rawptr) {
+			p := (^Check)(data)
+			if err == nil { assert(len(info.config.subjects) == p.count) }
+			js_result(&p.result, err)
+		}
+		config := js.Stream_Config{name = Many, subjects = subjects[:129], storage = .Memory, num_replicas = 1}
+		_, err := js.stream_create(&c, config, check_subjects, &check)
+		assert(err == .None, fmt.tprintf("create with 129 subjects: %v", err))
+		js_wait(&check.result)
+		config.subjects = subjects[:]
+		check = {count = len(subjects)}
+		_, err = js.stream_update(&c, config, check_subjects, &check)
+		assert(err == .None)
+		js_wait(&check.result)
+
+		// The old count limit allowed 128 subjects of 512 bytes each. Their
+		// encoded configuration must still fit, including above 64 KiB.
+		long_subjects: [128]string
+		padding := strings.repeat("x", 496)
+		defer delete(padding)
+		for &subject, i in long_subjects {
+			subject = fmt.aprintf("parity.long.%03d.%s", i, padding)
+			assert(len(subject) == 512)
+		}
+		defer for subject in long_subjects { delete(subject) }
+		config.subjects = long_subjects[:]
+		check = {count = len(long_subjects)}
+		_, err = js.stream_update(&c, config, check_subjects, &check)
+		assert(err == .None, fmt.tprintf("update with 128 long subjects: %v", err))
+		js_wait(&check.result)
+
+		// Even before JSON punctuation, this fits the broker's request limit but
+		// exceeds Odin's inbound limit if the broker echoes the configuration.
+		Missing :: "PARITY_OVERSIZE_SUBJECTS"
+		tail := strings.repeat("x", 480)
+		defer delete(tail)
+		oversized := make([]string, 2304)
+		defer delete(oversized)
+		for &subject, i in oversized { subject = fmt.aprintf("parity.large.%d.%s", i, tail) }
+		defer for subject in oversized { delete(subject) }
+		reject_callback := proc(_: ^nats.Connection, _: js.Stream_Info, _: js.Error, _: rawptr) {
+			panic("an oversized stream config must not invoke its callback")
+		}
+		config.subjects = oversized
+		id, start_err := js.stream_update(&c, config, reject_callback)
+		assert(id == 0 && start_err == .Payload_Too_Large, fmt.tprintf("oversized update: %v", start_err))
+		assert(js.stream_create_or_update(&c, config, reject_callback) == .Payload_Too_Large)
+		config.name = Missing
+		id, start_err = js.stream_create(&c, config, reject_callback)
+		assert(id == 0 && start_err == .Payload_Too_Large)
+		assert(js.stream_create_or_update(&c, config, reject_callback) == .Payload_Too_Large)
+		// Raw JSON fits the budget, but the broker's escaped echo does not.
+		config.subjects = long_subjects[:]
+		html := strings.repeat("&", 64 * 1024)
+		defer delete(html)
+		config.description = html
+		id, start_err = js.stream_update(&c, config, reject_callback)
+		assert(id == 0 && start_err == .Payload_Too_Large)
+		flush(&c)
+		check = {count = len(long_subjects)}
+		_, err = js.stream_info(&c, Many, check_subjects, &check)
+		assert(err == .None)
+		js_wait(&check.result)
+		check = {}
+		_, err = js.stream_info(&c, Missing, check_subjects, &check)
+		assert(err == .None)
+		js_wait(&check.result, 10059)
+
+		r: JS_Result
+		_, err = js.stream_delete(&c, Many, js_delete_result, &r)
+		assert(err == .None)
+		js_wait(&r)
+	}
 	Stream :: "PARITY_STREAM"
 	Mirror :: "PARITY_MIRROR"
 	Source :: "PARITY_SOURCE"

@@ -247,6 +247,11 @@ the connection.
 Upsert attempts CREATE only after the broker reports that UPDATE could not
 find the stream. Both requests share one deadline. The default API prefix is
 `$JS.API`.
+Stream create, update, and upsert use a 384 KiB budget for the estimated size
+of the configuration in the broker's JSON reply, including escaping. An
+oversized configuration returns `Payload_Too_Large` before sending a request.
+There is no fixed subject-count limit. The budget leaves room for repeated
+configuration fields but does not bound broker-generated reply data.
 
 `stream_info` can return deleted sequences and paged counts for a subject
 filter. Advance by the number of subjects returned and stop at `total` or an
