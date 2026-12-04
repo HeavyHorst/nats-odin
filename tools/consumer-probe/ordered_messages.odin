@@ -4,6 +4,7 @@ import "../../nats"
 import js "../../jetstream"
 import "core:mem"
 import "core:nbio"
+import "core:strings"
 import "core:time"
 
 ordered_item :: proc(it: ^js.Messages, payload: string, revision, sequence: u64, synchronous := false) -> [32]byte {
@@ -59,12 +60,86 @@ broker_ordered_messages :: proc(c: ^nats.Connection) {
 	assert(js.messages_stop(&it) == .None)
 }
 
+broker_ordered_relative :: proc(c: ^nats.Connection) {
+	Stream :: "CP_RELATIVE"
+	r: Result
+	_, err := js.stream_create(c, {name = Stream, subjects = {"cp.relative.*"}, storage = .Memory},
+		proc(_: ^nats.Connection, _: js.Stream_Info, err: js.Error, data: rawptr) {
+			check(err)
+			(^Result)(data).done = true
+		}, &r)
+	assert(err == .None); wait(&r)
+	publish := proc(c: ^nats.Connection, subject, payload: string, revision: u64) {
+		Observation :: struct { r: Result, revision: u64 }
+		s := Observation{revision = revision}
+		_, err := js.publish(c, subject, transmute([]byte)payload,
+			proc(_: ^nats.Connection, ack: js.Pub_Ack, err: js.Error, data: rawptr) {
+				check(err)
+				s := (^Observation)(data)
+				assert(ack.sequence == s.revision)
+				s.r.done = true
+			}, &s)
+		assert(err == .None); wait(&s.r)
+	}
+	publish(c, "cp.relative.a", "a1", 1)
+	publish(c, "cp.relative.b", "b2", 2)
+	publish(c, "cp.relative.a", "a3", 3)
+	publish(c, "cp.relative.c", "c4", 4)
+
+	it := js.Messages{connection = c, stream = Stream}
+	assert(js.ordered_messages_start(&it, {start = .New, filter_subjects = {"cp.relative.a", "cp.relative.b"}, stop_after = 1},
+		{max_messages = 1}, expires = 5 * time.Second, timeout = 8 * time.Second) == .None)
+	// By observing the server holding the pull we know CREATE was confirmed
+	// and nothing matched it yet. Delete before any new data is published.
+	name := wait_for_relative_pull(c, Stream, "new", 0)
+	r = {}
+	_, err = js.consumer_delete(c, Stream, string(name[:]), proc(_: ^nats.Connection, result: js.Delete_Result, err: js.Error, data: rawptr) {
+		check(err)
+		assert(result.success)
+		(^Result)(data).done = true
+	}, &r)
+	assert(err == .None); wait(&r)
+	replacement := wait_for_relative_pull(c, Stream, "by_start_sequence", 5)
+	assert(name != replacement)
+	publish(c, "cp.relative.c", "c5", 5)
+	publish(c, "cp.relative.b", "b6", 6)
+	assert(ordered_item(&it, "b6", 6, 1) == replacement)
+	ordered_terminal(&it, nats.Error.Cancelled)
+
+	it = {connection = c, stream = Stream}
+	assert(js.ordered_messages_start(&it, {start = .Last, filter_subject = "cp.relative.a", stop_after = 1},
+		{max_messages = 1}) == .None)
+	ordered_item(&it, "a3", 3, 1) // Last matching, not the oldest match or the stream tail.
+	ordered_terminal(&it, nats.Error.Cancelled)
+}
+
+wait_for_relative_pull :: proc(c: ^nats.Connection, stream, policy: string, start: u64) -> [32]byte {
+	Observation :: struct { r: Result, policy: string, start: u64, name: [32]byte }
+	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+	for {
+		s := Observation{policy = policy, start = start}
+		_, err := js.consumer_list(c, stream, 0, proc(_: ^nats.Connection, page: js.Consumers_Page, err: js.Error, data: rawptr) {
+			check(err)
+			s := (^Observation)(data)
+			assert(len(page.consumers) <= 1)
+			if len(page.consumers) == 1 && page.consumers[0].num_waiting == 1 {
+				info := page.consumers[0]
+				assert(info.config.deliver_policy == s.policy && info.config.opt_start_seq == s.start)
+				assert(info.delivered.consumer_seq == 0 && info.delivered.stream_seq == 4 && len(info.name) == len(s.name))
+				copy(s.name[:], info.name)
+			}
+			s.r.done = true
+		}, &s)
+		assert(err == .None); wait(&s.r)
+		if s.name[0] != 0 { return s.name }
+		assert(time.tick_diff(time.tick_now(), deadline) > 0 && nbio.tick(time.Millisecond) == nil)
+	}
+}
+
 wire_ordered_messages :: proc(c: ^nats.Connection) {
 	Size :: len("test$JS.ACK.OP_ORDERED.") + 32 + len(".1.2.1.1.0a")
 	it := js.Messages{connection = c, stream = "OP_ORDERED"}
-	for policy in ([3]js.Ordered_Start{.Last, .New, .Last_Per_Subject}) {
-		assert(js.ordered_messages_start(&it, {start = policy}) == .Invalid_Argument && it.state == nil)
-	}
+	assert(js.ordered_messages_start(&it, {start = .Last_Per_Subject}) == .Invalid_Argument && it.state == nil)
 	assert(js.ordered_messages_start(&it, {start_sequence = 2, stop_after = 9},
 		{max_messages = 3, threshold_messages = 1, max_bytes = 3 * Size, threshold_bytes = 1}) == .None)
 	assert(js.ordered_messages_start(&it) == .Invalid_State)
@@ -134,7 +209,7 @@ wire_ordered_messages :: proc(c: ^nats.Connection) {
 	wait(&s.r)
 
 	it = {connection = c, stream = "OP_BAD"}
-	assert(js.ordered_messages_start(&it) == .None)
+	assert(js.ordered_messages_start(&it, {start = .Last}) == .None)
 	barrier(c) // Terminal CREATE error outlives the RPC response arena.
 	r = {}
 	assert(js.messages_next(&it, proc(_: ^nats.Connection, _: nats.Message, err: js.Error, data: rawptr) {
@@ -142,6 +217,52 @@ wire_ordered_messages :: proc(c: ^nats.Connection) {
 		assert(ok && api.err_code == 10059 && api.description == "scripted stream not found")
 		(^Result)(data).done = true
 	}, &r) == .None && r.done && it.closed)
+}
+
+wire_ordered_relative :: proc(c: ^nats.Connection) {
+	Case :: struct { stream: string, policy: js.Ordered_Start, payload: string, revision: u64 }
+	for tc in ([3]Case{{"OP_LAST", .Last, "a", 5}, {"OP_NEW", .New, "b", 9}, {"OP_ZERO", .New, "a", 1}}) {
+		Deletes :: struct { requests, replies: int }
+		deletes: Deletes
+		route := js.route_with_client_trace({}, {
+			request_sent = proc(subject: string, _: []byte, data: rawptr) {
+				if strings.has_prefix(subject, "$JS.API.CONSUMER.DELETE.") { (^Deletes)(data).requests += 1 }
+			},
+			response_received = proc(subject: string, _: []byte, _: string, data: rawptr) {
+				if strings.has_prefix(subject, "$JS.API.CONSUMER.DELETE.") { (^Deletes)(data).replies += 1 }
+			},
+			data = &deletes,
+		})
+		it := js.Messages{connection = c, stream = tc.stream, route = route}
+		assert(js.ordered_messages_start(&it, {start = tc.policy, filter_subjects = {"test.a", "test.b"}, stop_after = 1},
+			{max_messages = 1}) == .None)
+		// The original consumer is lost before delivering anything. The peer
+		// only returns these messages when replacement CREATE uses the saved floor.
+		ordered_item(&it, tc.payload, tc.revision, 1)
+		ordered_terminal(&it, nats.Error.Cancelled)
+		barrier(c) // Process DELETE replies after the terminal callback has returned.
+		assert(deletes.requests == 2 && deletes.replies == 0)
+	}
+	for stream in ([2]string{"OP_NO_FLOOR", "OP_OVERFLOW"}) {
+		it := js.Messages{connection = c, stream = stream}
+		assert(js.ordered_messages_start(&it, {start = .New}) == .None)
+		ordered_terminal(&it, js.Client_Error.Invalid_Response)
+	}
+
+	it := js.Messages{connection = c, stream = "OP_CREATE_TIMEOUT"}
+	assert(js.ordered_messages_start(&it, {start = .Last}, expires = 100 * time.Millisecond, timeout = 250 * time.Millisecond) == .None)
+	ordered_terminal(&it, nats.Error.Timeout)
+}
+
+ordered_terminal :: proc(it: ^js.Messages, expected: js.Error) {
+	Observation :: struct { it: ^js.Messages, expected: js.Error, r: Result }
+	s := Observation{it = it, expected = expected}
+	assert(js.messages_next(it, proc(_: ^nats.Connection, msg: nats.Message, err: js.Error, data: rawptr) {
+		s := (^Observation)(data)
+		assert(!s.r.done && msg.subject == "" && err == s.expected && s.it.closed && s.it.state == nil)
+		s.r.done = true
+	}, &s) == .None)
+	wait(&s.r)
 }
 
 ordered_cancelled :: proc(_: ^nats.Connection, _: nats.Message, err: js.Error, data: rawptr) {

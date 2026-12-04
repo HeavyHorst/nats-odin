@@ -988,6 +988,8 @@ decode_response :: proc(data: []byte, value: ^$T, expected_stream: string, alloc
 		fields, ok := pub_ack_fields(string(data), allocator)
 		if !ok || "error" in fields || !valid_object_wire_uint(fields["seq"].value, max(u64)) { return false }
 		return json.unmarshal(data, value, .JSON, allocator) == nil && valid_response(value^, expected_stream)
+	} else when T == Ordered_Create_Info {
+		return decode_ordered_create_info(data, value, allocator)
 	} else when T == Consumer_Pause {
 		fields, ok := raw_json_fields(string(data), allocator)
 		if !ok { return false }
@@ -1044,7 +1046,7 @@ valid_response :: proc(value: $T, expected_stream: string) -> bool {
 	else when T == Stream_Info || T == Object_Bucket_Info { return value.config.name != "" && (expected_stream == "" || value.config.name == expected_stream) }
 	else when T == Consumer_Info { return value.stream_name != "" && value.name != "" }
 	else when T == Consumer_Unpin_Result { return true }
-	else when T == KV_Scan_Info || T == Ordered_Create_Info { return value.stream_name != "" && value.name != "" }
+	else when T == KV_Scan_Info { return value.stream_name != "" && value.name != "" }
 	else when T == Delete_Result { return value.success }
 	else when T == Purge_Result { return value.success }
 	else when T == Account_Info { return value.api != nil }

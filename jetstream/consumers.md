@@ -156,10 +156,21 @@ retention and filters.
   `timeout` applies to CREATE, each pull, and the recreation window. Use
   `max_wait` on Next to bound that call, including while recovery is in progress.
   `max_reset_attempts` still controls recreation attempts.
-- The supported starts are `By_Start_Sequence`, `All`, and `By_Start_Time`.
-  `Last` and `New` can move if the first CREATE reply is lost;
-  `Last_Per_Subject` cannot be reconstructed from a stream revision. This
-  iterator rejects those three policies and priority options at Start.
+- `Last` starts at the last matching message; `New` skips messages already
+  in the stream when the broker creates the consumer. As in standalone Odin
+  Ordered operations, the iterator saves `delivered.stream_seq` from the
+  CREATE reply and uses that value plus one if it must reset before the
+  first delivery. [Go v1.47.0](https://github.com/nats-io/nats.go/blob/01f1814fb350e62ed67a8125bcaaa63c391cc932/jetstream/ordered.go#L552-L666)
+  instead reapplies the configured policy on reset until Next has returned
+  a message.
+- If the initial `Last` or `New` CREATE outcome is unknown, Next ends the
+  iterator with the CREATE error rather than retrying at a later boundary.
+  A lost reply reports `Disconnected` or `Timeout`. The boundary must be a
+  JSON unsigned integer that fits in `u64` (zero is valid); otherwise Next
+  reports `Invalid_Response`. Unlike a per-Next `max_wait` timeout,
+  a CREATE timeout closes the iterator. To pick a fresh boundary, start
+  again with a new handle. `By_Start_Sequence`, `All`, and `By_Start_Time`
+  remain supported. Start rejects `Last_Per_Subject` and priority options.
 - `stop_after` caps total deliveries, including buffered messages, and limits
   pull credit to that count. Next reports `Cancelled` after the limit is read.
   Set it in either `Ordered_Options` or `Messages_Options`, not both.
@@ -173,6 +184,8 @@ retention and filters.
   cleanup; the handle can be released immediately after Stop, but the
   allocator must outlive any borrowed delivery callback. Consumer deletion is
   best effort; an unreachable broker expires the ephemeral by inactivity.
+  Automatic Ordered consumer deletion invokes the trace request hook, but not
+  the response hook: its reply can arrive after terminal cleanup.
 
 `message_metadata` parses either broker ACK-subject format and returns stream,
 consumer, domain, delivery count, both sequences, Unix timestamp and pending
@@ -193,13 +206,17 @@ headers-only multi-filter delivery, ACK progress, termination advisories,
 StopAfter, byte budgets, round drain, pin reuse/Unpin, overflow thresholds,
 disconnect opt-out, iterator prefetch/refill/drain, and ordered cursor reuse
 with exact fills and one-byte-short budgets before and after reconnect. The
-broker probe also observes the ordered prefetch count before Next and checks
-that queued revisions survive a real reconnect and consumer deletion.
+broker probe also checks filtered Ordered Messages `Last` and `New`, deletes
+the `New` consumer with its first pull still waiting, and checks the replacement
+starts at the confirmed boundary. It checks that queued revisions survive a
+real reconnect and consumer deletion.
 `bash tools/consumer-probe/verify-wire.sh` additionally checks pull sizes and
 thresholds, one-shot vs. continuous heartbeat behavior, late replies, iterator
 cancellation, MaxWaiting backoff after reentrant restart, reconnect, final
 close, and ordered recreation limits and remaining budgets against a scripted
 peer. The ordered iterator cases check CREATE reuse, count/byte credit,
-recovery with unread revisions, and stop/drain/close callback lifetime. The
-existing JetStream suite also covers push binding, flow control, ACK variants
+recovery with unread revisions, confirmed `Last`/`New` recovery before the
+first delivery (including a zero boundary), overflow and lost CREATE replies,
+and stop/drain/close callback lifetime, including late DELETE replies.
+The existing JetStream suite also covers push binding, flow control, ACK variants
 and ordered restart recovery.

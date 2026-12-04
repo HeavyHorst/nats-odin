@@ -56,6 +56,7 @@ main :: proc() {
 	c: nats.Connection
 	connect(&c, os.args[1])
 	broker_ordered_messages(&c)
+	broker_ordered_relative(&c)
 	r: Result
 	_, err := js.consumer_info(&c, "CP_GO", "GO_CONFIG", proc(_: ^nats.Connection, info: js.Consumer_Info, err: js.Error, data: rawptr) {
 		check(err)

@@ -218,6 +218,7 @@ wire :: proc(c: ^nats.Connection) {
 	wire_ordered_leadership(c)
 	wire_ordered_bytes(c)
 	wire_ordered_messages(c)
+	wire_ordered_relative(c)
 	wire_next_wait(c, false)
 	wire_next_wait(c, true)
 	it = {connection = c, stream = "WIRE", consumer = "STOP_AFTER"}
@@ -255,8 +256,11 @@ wire :: proc(c: ^nats.Connection) {
 
 	it = {connection = c, stream = "WIRE", consumer = "RECONNECT"}
 	assert(js.messages_start(&it, {max_messages = 2}) == .None)
+	unknown := js.Messages{connection = c, stream = "OP_CREATE_LOST"}
+	assert(js.ordered_messages_start(&unknown, {start = .New}) == .None)
 	barrier(c)
 	assert(nats.force_reconnect(c) == .None)
+	ordered_terminal(&unknown, nats.Error.Disconnected) // The peer never confirmed this CREATE.
 	read_item(&it, "a", true) // Old socket's queued delivery survives.
 	read_item(&it, "b") // Next waits through reconnect.
 	assert(nats.stats(c).reconnects == 1)

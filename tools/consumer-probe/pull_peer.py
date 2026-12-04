@@ -21,13 +21,16 @@ def serve(conn, session, seen):
     count_sid = None
     next_wait_pull = None
     rejected_at = None
+    late_delete_reply = b""
+    relative_floors = {"OP_LAST": 4, "OP_NEW": 8, "OP_ZERO": 0}
     with conn.makefile("rb") as stream:
         for line in stream:
             cmd, *args = line.decode().split()
             if cmd == "CONNECT":
                 continue
             if cmd == "PING":
-                conn.sendall(b"PONG\r\n")
+                conn.sendall(late_delete_reply + b"PONG\r\n")
+                late_delete_reply = b""
                 continue
             if cmd == "SUB":
                 subs[args[0]] = args[-1]
@@ -105,6 +108,26 @@ def serve(conn, session, seen):
                                 assert config["deliver_policy"] == "by_start_sequence"
                                 assert config["opt_start_seq"] == (2 if attempt == 1 else 7)
                                 assert (seen["OP_UNREAD"], seen["OP_ORDERED_DELETE"]) == (attempt - 1, attempt - 1)
+                            elif name in relative_floors:
+                                floor = relative_floors[name]
+                                assert config["filter_subjects"] == ["test.a", "test.b"]
+                                response["config"] = config
+                                if attempt == 1:
+                                    assert config["deliver_policy"] == ("last" if name == "OP_LAST" else "new")
+                                    assert config.get("opt_start_seq", 0) == 0
+                                    response["delivered"] = {"consumer_seq": 0, "stream_seq": floor}
+                                else:
+                                    assert config["deliver_policy"] == "by_start_sequence"
+                                    assert config["opt_start_seq"] == floor + 1
+                            elif name in ("OP_NO_FLOOR", "OP_OVERFLOW", "OP_CREATE_TIMEOUT", "OP_CREATE_LOST"):
+                                assert session == 1 and attempt == 1 and config.get("opt_start_seq", 0) == 0
+                                assert config["deliver_policy"] == ("last" if name == "OP_CREATE_TIMEOUT" else "new")
+                                if name == "OP_OVERFLOW":
+                                    response["delivered"] = {"consumer_seq": 0, "stream_seq": 2**64}
+                                elif name != "OP_NO_FLOOR":
+                                    # Accept the CREATE but deliberately withhold its reply.
+                                    ordered_consumers[name] = consumer
+                                    continue
                             else:
                                 assert attempt == 1 and name in ("OP_ABORT", "OP_STOP", "OP_CLOSE", "OP_NEXT_WAIT")
                                 assert config["deliver_policy"] == "by_start_sequence" and config["opt_start_seq"] == 1
@@ -115,7 +138,12 @@ def serve(conn, session, seen):
                         assert consumer != ordered_consumers.get(name)
                         ordered_consumers[name] = consumer
                         data = json.dumps(response).encode()
-                conn.sendall(f"MSG {inbox} {sid} {len(data)}\r\n".encode() + data + b"\r\n")
+                frame = f"MSG {inbox} {sid} {len(data)}\r\n".encode() + data + b"\r\n"
+                if action == "DELETE" and name in relative_floors and seen[name] == 2:
+                    assert not late_delete_reply
+                    late_delete_reply = frame
+                else:
+                    conn.sendall(frame)
                 continue
             if (subject == "$JS.API.CONSUMER.MSG.NEXT.WIRE.NEXT_WAIT" or
                     subject.startswith("$JS.API.CONSUMER.MSG.NEXT.OP_NEXT_WAIT.")):
@@ -162,6 +190,12 @@ def serve(conn, session, seen):
                     assert session == 1 and attempt <= 2 and attempt == seen[name]
                     assert request["batch"] == 3 - attempt
                     conn.sendall(prefetch(12, 1, "a") + prefetch(14, 3, "x") if attempt == 1 else prefetch(13, 1, "b"))
+                elif name in relative_floors:
+                    assert session == 1 and attempt <= 2 and attempt == seen[name] and request["batch"] == 1
+                    if attempt == 1:
+                        conn.sendall(status_frame(inbox, sid, 409, "Consumer Deleted"))
+                    else:
+                        conn.sendall(prefetch(relative_floors[name] + 1, 1, "b" if name == "OP_NEW" else "a"))
                 elif name == "OP_STOP":
                     assert session == 1 and attempt == 1 and request["batch"] == 2
                     conn.sendall(prefetch(1, 1, "a") + prefetch(2, 2, "b"))
@@ -429,6 +463,12 @@ if __name__ == "__main__":
                     "O_BYTES": 4, "O_BYTES_PULL": 4,
                     "OP_ORDERED": 2, "OP_ORDERED_PULL": 3, "OP_ORDERED_DELETE": 2, "OP_UNREAD": 1,
                     "OP_GAP": 2, "OP_GAP_PULL": 2, "OP_GAP_DELETE": 2,
+                    "OP_LAST": 2, "OP_LAST_PULL": 2, "OP_LAST_DELETE": 2,
+                    "OP_NEW": 2, "OP_NEW_PULL": 2, "OP_NEW_DELETE": 2,
+                    "OP_ZERO": 2, "OP_ZERO_PULL": 2, "OP_ZERO_DELETE": 2,
+                    "OP_OVERFLOW": 1, "OP_OVERFLOW_DELETE": 1,
+                    "OP_NO_FLOOR": 1, "OP_NO_FLOOR_DELETE": 1, "OP_CREATE_TIMEOUT": 1, "OP_CREATE_TIMEOUT_DELETE": 1,
+                    "OP_CREATE_LOST": 1,
                     "OP_ABORT": 1, "OP_ABORT_DELETE": 1, "OP_STOP": 1, "OP_STOP_PULL": 1, "OP_STOP_DELETE": 1,
                     "OP_BAD": 1, "OP_BAD_DELETE": 1, "OP_CLOSE": 1, "OP_CLOSE_PULL": 1,
                     "NEXT_WAIT_PULL": 1, "NEXT_WAIT_RELEASE": 2,

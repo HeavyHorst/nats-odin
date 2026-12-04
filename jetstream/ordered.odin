@@ -5,7 +5,9 @@ import "base:runtime"
 import "core:crypto"
 import "core:encoding/hex"
 import "core:encoding/json"
+import "core:mem"
 import "core:nbio"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 
@@ -105,13 +107,14 @@ ordered_fetch_no_wait :: proc(c: ^nats.Connection, stream: string, batch: int,
 // Start a persistent ordered prefetch iterator. Initialize Messages with a
 // connection, stream and optional route, leaving consumer empty. Use the
 // usual messages_next, messages_stop and messages_drain after a successful start.
-// Relative and per-subject start policies cannot be reproduced after a lost
-// CREATE reply or consumer. Use an absolute sequence, time, or .All instead.
+// Last and New keep the stream boundary from the initial CREATE reply. If
+// that outcome is unknown, Next reports the CREATE error without recreating
+// at a later boundary. Last_Per_Subject is not supported.
 ordered_messages_start :: proc(it: ^Messages, ordered: Ordered_Options = {}, options: Messages_Options = {},
 	expires := time.Second, timeout := DEFAULT_TIMEOUT) -> nats.Error {
 	if it == nil || it.connection == nil || !valid_name(it.stream) || it.consumer != "" ||
 	   !ordered_options_valid(ordered, expires, false) || timeout <= expires || options.priority != {} ||
-	   ordered.start == .Last || ordered.start == .New || ordered.start == .Last_Per_Subject { return .Invalid_Argument }
+	   ordered.start == .Last_Per_Subject { return .Invalid_Argument }
 	if it.state != nil || it.closed || it.connection.state != .Ready { return .Invalid_State }
 	p := ordered_new(it.connection, it.stream, ordered, expires, timeout, it.route)
 	if p == nil { return .Invalid_Argument }
@@ -248,7 +251,24 @@ ordered_drain :: proc(c: ^nats.Connection, id: Ordered_ID) -> nats.Error {
 @(private) Ordered_Create_Info :: struct {
 	stream_name, name: string,
 	config: struct { filter_subjects: []string },
-	delivered: struct { stream_seq: Maybe(u64) },
+	initial_floor: Maybe(u64) `json:"-"`,
+}
+
+@(private)
+decode_ordered_create_info :: proc(data: []byte, info: ^Ordered_Create_Info, allocator: mem.Allocator) -> bool {
+	if json.unmarshal(data, info, .JSON, allocator) != nil || info.stream_name == "" || info.name == "" { return false }
+	// Typed JSON decoding can silently truncate an oversized u64. Keep a
+	// missing or invalid boundary unset; zero is a valid confirmed floor.
+	body, ok := raw_json_fields(string(data), allocator)
+	if !ok { return false }
+	delivered, valid := raw_json_fields(body["delivered"].value, allocator)
+	if valid {
+		seq := delivered["stream_seq"].value
+		if valid_object_wire_uint(seq, max(u64)) {
+			if floor, parsed := strconv.parse_u64(seq, 10); parsed { info.initial_floor = floor }
+		}
+	}
+	return true
 }
 
 @(private, thread_local) ordered_serial: Ordered_ID
@@ -306,6 +326,12 @@ on_ordered_create :: proc(_: ^nats.Connection, info: Ordered_Create_Info, err: E
 		ordered_recover(p, err)
 		return
 	}
+	// A disconnect while the initial relative CREATE is in flight can lose
+	// only the reply. Starting another consumer could silently skip messages.
+	if err == Error(nats.Error.Disconnected) && p.iterator != nil && (p.start == .New || p.start == .Last) {
+		ordered_finish(p, err)
+		return
+	}
 	if err == Error(nats.Error.Disconnected) || p.recovering && err == Error(nats.Error.No_Responders) { ordered_recover(p, err); return }
 	if err != nil { ordered_finish(p, err); return }
 	if info.stream_name != p.stream || info.name != string(p.name[:]) ||
@@ -315,7 +341,7 @@ on_ordered_create :: proc(_: ^nats.Connection, info: Ordered_Create_Info, err: E
 	if p.draining { ordered_finish(p, nil); return }
 	if p.start == .New || p.start == .Last {
 		// Do not move a confirmed initial boundary if recovery precedes the first delivery.
-		floor, ok := info.delivered.stream_seq.?
+		floor, ok := info.initial_floor.?
 		if !ok { ordered_finish(p, Client_Error.Invalid_Response); return }
 		p.revision, p.start = floor, .By_Start_Sequence
 		if p.cursor != nil { p.cursor.revision = floor }
