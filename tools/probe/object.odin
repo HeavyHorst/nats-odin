@@ -12,6 +12,8 @@ import "core:slice"
 import "core:strings"
 import "core:time"
 
+OBJECT_PROBE_WIRE_KEY :: "key\x00\"\\\U0010FFFF"
+
 Object_Probe_Result :: struct {
 	done, deleted: bool,
 	err: js.Object_Store_Error,
@@ -45,9 +47,10 @@ object_probe_value :: proc(_: ^nats.Connection, result: js.Object_Result, err: j
 }
 
 object_probe_check_go_metadata :: proc(info: js.Object_Info) {
-	assert(info.description == "Go metadata" && len(info.metadata) == 5 && len(info.headers) == 6)
+	assert(info.description == "Go metadata" && len(info.metadata) == 6 && len(info.headers) == 7)
 	assert(info.metadata[""] == "empty key" && slice.equal(info.headers[""], []string{"empty key"}))
 	assert(info.metadata["side"] == "Go" && info.metadata["key\a"] == "control" && info.metadata["key🔑"] == "non-BMP")
+	assert(info.metadata["key\x00🔑"] == "Go\x00🔑" && slice.equal(info.headers["key\x00🔑"], []string{"Go\x00🔑"}))
 	assert(slice.equal(info.headers["X-From"], []string{"Go", "second"}))
 	assert(slice.equal(info.headers["key\a"], []string{"control", "second"}))
 	assert(slice.equal(info.headers["key🔑"], []string{"non-BMP"}))
@@ -192,15 +195,29 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 	assert(js.object_delete(&c, bucket, "absent", object_probe_deleted, &r) == .None)
 	object_probe_wait(&r, js.Object_Error.Not_Found)
 	name :: "path/é.世界 >"
+	key :: OBJECT_PROBE_WIRE_KEY
+	metadata := make(map[string]string)
+	defer delete(metadata)
+	headers := make(map[string][]string)
+	defer delete(headers)
 	r = {}
-	assert(js.object_put(&c, bucket, name, value, object_probe_value, &r) == .None)
+	metadata["\xff"] = "invalid key"
+	assert(js.object_put(&c, bucket, name, value, object_probe_value, &r, meta = {metadata = metadata}) == .Invalid_Argument && !r.done)
+	delete_key(&metadata, "\xff")
+	metadata[key] = "Put\x00🔑"
+	headers[key] = {"Put\x00🔑", "second"}
+	assert(js.object_put(&c, bucket, name, value, object_probe_value, &r, meta = {headers = headers, metadata = metadata}) == .None)
 	value[0] = 0 // The submitted data must be owned by Put before it returns.
 	object_probe_wait(&r)
 	assert(r.size == u64(len(value)) && r.chunks == 4)
 	v := r.revision
 	value[0] = 9
 	r = {}
-	assert(js.object_info(&c, bucket, name, object_probe_value, &r) == .None)
+	assert(js.object_info(&c, bucket, name, proc(c: ^nats.Connection, result: js.Object_Result, err: js.Object_Store_Error, data: rawptr) {
+		assert(err == nil && len(result.info.metadata) == 1 && len(result.info.headers) == 1)
+		assert(result.info.metadata[key] == "Put\x00🔑" && slice.equal(result.info.headers[key], []string{"Put\x00🔑", "second"}))
+		object_probe_value(c, result, err, data)
+	}, &r) == .None)
 	object_probe_wait(&r)
 	assert(r.revision == v && r.size == u64(len(value)) && r.chunks == 4)
 	r = {want = value, check_value = true}
@@ -397,6 +414,7 @@ object_probe_meta_done :: proc(c: ^nats.Connection, r: js.Object_Meta_Result, er
 
 object_probe_meta_interop :: proc(c: ^nats.Connection, bucket: js.Object_Bucket, value: []byte) {
 	Source :: "go-source"
+	Key :: OBJECT_PROBE_WIRE_KEY
 	r: Object_Probe_Result
 	assert(js.object_put(c, bucket, "odin-source", value, object_probe_value, &r) == .None)
 	object_probe_wait(&r)
@@ -409,7 +427,8 @@ object_probe_meta_interop :: proc(c: ^nats.Connection, bucket: js.Object_Bucket,
 			i := r.info
 			if s.updated {
 				assert(r.revision > s.revision && i.size == s.size && i.chunks == s.chunks && i.nuid == s.nuid && i.digest == s.digest)
-				assert(i.description == "" && len(i.metadata) == 0 && slice.equal(i.headers["X-Rename"], []string{"first", "second"}))
+				assert(i.description == "" && len(i.metadata) == 1 && i.metadata[Key] == "Update\x00🔑")
+				assert(len(i.headers) == 1 && slice.equal(i.headers[Key], []string{"Update\x00🔑", "second"}))
 			} else if s.nuid == "" {
 				s.nuid, s.digest = strings.clone(i.nuid), strings.clone(i.digest)
 				s.revision, s.size, s.chunks = r.revision, i.size, i.chunks
@@ -434,19 +453,23 @@ object_probe_meta_interop :: proc(c: ^nats.Connection, bucket: js.Object_Bucket,
 	}
 	assert(js.object_update_meta(c, bucket, Source, {name = Source, description = "\xff"}, unreachable_callback) == .Invalid_Argument)
 	assert(js.object_update_meta(c, bucket, Source, {name = Source, headers = bad_header}, unreachable_callback) == .Invalid_Argument)
-	for key in ([2]string{"bad\vkey", "supplementary 😀"}) {
-		bad_key[key] = "value"
-		assert(js.object_update_meta(c, bucket, Source, {name = Source, metadata = bad_key}, unreachable_callback) == .Invalid_Argument)
-		delete_key(&bad_key, key)
-	}
+	bad_key["\xff"] = "value"
+	assert(js.object_update_meta(c, bucket, Source, {name = Source, metadata = bad_key}, unreachable_callback) == .Invalid_Argument)
+	delete_key(&bad_header, "X-Bad")
+	bad_header["\xff"] = {"value"}
+	assert(js.object_update_meta(c, bucket, Source, {name = Source, headers = bad_header}, unreachable_callback) == .Invalid_Argument)
 	read(c, bucket, &before)
+	metadata := make(map[string]string)
+	defer delete(metadata)
 	for target, i in ([2]string{Source, "Odin renamed 世界"}) {
 		meta: Object_Probe_Meta
-		values := [2]string{"first", "second"}
+		values := [2]string{"Update\x00🔑", "second"}
 		headers := make(map[string][]string)
-		headers["X-Rename"] = values[:]
-		assert(js.object_update_meta(c, bucket, Source, {name = target, headers = headers}, object_probe_meta_done, &meta) == .None)
-		headers["X-Rename"][0] = "changed after start"
+		headers[Key] = values[:]
+		metadata[Key] = "Update\x00🔑"
+		assert(js.object_update_meta(c, bucket, Source, {name = target, headers = headers, metadata = metadata}, object_probe_meta_done, &meta) == .None)
+		headers[Key][0] = "changed after start"
+		metadata[Key] = "changed after start"
 		delete(headers)
 		object_probe_wait(&meta.result)
 		assert(meta.target == .Confirmed && meta.target_revision > 0)

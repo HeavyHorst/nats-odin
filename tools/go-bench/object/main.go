@@ -47,11 +47,13 @@ func seedRenameOverlap(ctx context.Context, js jetstream.JetStream, bucket jetst
 func main() {
 	const name = "path/é.世界 >"
 	const controlKey, nonBMPKey = "key\a", "key🔑"
+	const goNULKey, goNULValue = "key\x00🔑", "Go\x00🔑"
+	const odinKey = "key\x00\"\\\U0010FFFF"
 	// Go writes this 22 KB key as UTF-8. Escaping each rune as a surrogate
 	// pair would exceed Odin's 64 KiB object metadata limit.
 	largeKey := strings.Repeat("🔑", 5500)
-	goMetadata := map[string]string{"": "empty key", "side": "Go", controlKey: "control", nonBMPKey: "non-BMP", largeKey: "large"}
-	goHeaders := nats.Header{"": {"empty key"}, "X-From": {"Go", "second"}, controlKey: {"control", "second"}, nonBMPKey: {"non-BMP"}, "X-Null": nil, "X-Empty": {}}
+	goMetadata := map[string]string{"": "empty key", "side": "Go", controlKey: "control", nonBMPKey: "non-BMP", goNULKey: goNULValue, largeKey: "large"}
+	goHeaders := nats.Header{"": {"empty key"}, "X-From": {"Go", "second"}, controlKey: {"control", "second"}, nonBMPKey: {"non-BMP"}, goNULKey: {goNULValue}, "X-Null": nil, "X-Empty": {}}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if os.Args[2] == "route-setup" || os.Args[2] == "route-verify" {
@@ -165,6 +167,11 @@ func main() {
 	require(bytes.Equal(must(sealed.GetBytes(ctx, "item")), value), "Go reads an Odin-sealed object")
 	bucket := must(js.ObjectStore(ctx, "ODIN_OBJ"))
 	require(bytes.Equal(must(bucket.GetBytes(ctx, name)), value), "Go read of Odin object")
+	checkOdinMaps := func(info *jetstream.ObjectInfo, value string) {
+		require(len(info.Metadata) == 1 && info.Metadata[odinKey] == value, "Go reads the exact Odin metadata key and value")
+		require(len(info.Headers) == 1 && slices.Equal(info.Headers[odinKey], []string{value, "second"}), "Go reads the exact Odin header key and values")
+	}
+	checkOdinMaps(must(bucket.GetInfo(ctx, name)), "Put\x00🔑")
 	require(bytes.Equal(must(bucket.GetBytes(ctx, "race")), value), "Go read of acknowledged CAS winner")
 	require(len(must(bucket.GetBytes(ctx, "empty"))) == 0, "Go read Odin empty")
 	info := must(bucket.GetInfo(ctx, "remove", jetstream.GetObjectInfoShowDeleted()))
@@ -202,7 +209,9 @@ watchSnapshot:
 	require(errors.Is(lookupErr, jetstream.ErrObjectNotFound), "Odin rename hides the old name in Go")
 	old := must(gb.GetInfo(ctx, "go-source", jetstream.GetObjectInfoShowDeleted()))
 	require(old.Deleted && old.NUID != renamed.NUID && renamed.Chunks == 4, "Odin rename preserves the target chunks but not their NUID on the tombstone")
-	require(renamed.Description == "" && len(renamed.Metadata) == 0 && len(renamed.Headers["X-Rename"]) == 2 && renamed.Headers["X-Rename"][0] == "first" && renamed.Headers["X-Rename"][1] == "second", "Odin replaces metadata and owns input headers")
+	require(renamed.Description == "", "Odin clears the previous description")
+	checkOdinMaps(renamed, "Update\x00🔑")
+	fmt.Println("PASS: Go reads exact NUL and non-BMP keys and values from Odin Put and UpdateMeta")
 	check(gb.Delete(ctx, "go-source"))
 	require(bytes.Equal(must(gb.GetBytes(ctx, "Odin renamed 世界")), value), "Go delete of old name preserves renamed bytes")
 	before := must(gb.GetInfo(ctx, "odin-source"))

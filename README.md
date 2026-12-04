@@ -713,10 +713,9 @@ metadata revision; Go's mutations do not use the same conflict checks.
 
 `object_update_meta` replaces the description, headers, and user metadata
 without writing chunks. Pass a different name to rename within the bucket.
-All strings must be valid UTF-8. Header and metadata keys must also avoid
-characters the Odin JSON encoder cannot escape in keys: code points above
-U+FFFF and control characters below U+0020 other than backspace, form feed,
-line feed, carriage return, and tab. Invalid input fails before the operation starts.
+All strings must be valid UTF-8. Object Put and UpdateMeta encode control
+characters in header and metadata keys as JSON escapes and preserve non-ASCII
+keys. Invalid UTF-8 fails before the operation starts.
 Rename first conditionally writes the target, then conditionally tombstones
 the source. Both names can be visible in between. The callback reports each
 write separately: `Not_Sent` means the publish was never submitted; `Rejected`

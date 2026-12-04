@@ -520,10 +520,8 @@ put_object_chunk :: proc(p: ^Object_Operation) {
 @(private)
 start_object_commit :: proc(p: ^Object_Operation) {
 	p.info.mtime = OBJECT_ZERO_TIME
-	payload: []byte
-	json_err: json.Marshal_Error
-	if p.mode == .Delete { payload, json_err = marshal_object_tombstone(p.info, p.delete_maps) }
-	else { payload, json_err = json.marshal(p.info) }
+	delete_maps := &p.delete_maps if p.mode == .Delete else nil
+	payload, json_err := marshal_object_info(p.info, delete_maps)
 	defer delete(payload)
 	if json_err != nil { finish_object(p, Object_Error.Bad_Object); return }
 	if len(payload) > OBJECT_MAX_META { finish_object(p, nats.Error.Payload_Too_Large); return }

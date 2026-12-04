@@ -5,6 +5,7 @@ import "core:crypto"
 import "core:encoding/hex"
 import "core:encoding/json"
 import "core:fmt"
+import "core:io"
 import "core:mem"
 import "core:strings"
 import "core:unicode/utf8"
@@ -40,21 +41,11 @@ object_update_meta :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: str
 valid_object_meta :: proc(meta: Object_Meta) -> bool {
 	if len(meta.name) > OBJECT_MAX_NAME || !utf8.valid_string(meta.name) || !utf8.valid_string(meta.description) { return false }
 	for key, values in meta.headers {
-		if !valid_object_meta_key(key) { return false }
+		if !utf8.valid_string(key) { return false }
 		for value in values { if !utf8.valid_string(value) { return false } }
 	}
 	for key, value in meta.metadata {
-		if !valid_object_meta_key(key) || !utf8.valid_string(value) { return false }
-	}
-	return true
-}
-
-@(private)
-valid_object_meta_key :: proc(key: string) -> bool {
-	if !utf8.valid_string(key) { return false }
-	// Odin's map-key writer uses Go-style escapes for these runes, not JSON escapes.
-	for r in key {
-		if r > 0xffff || r < 32 && r != '\b' && r != '\f' && r != '\n' && r != '\r' && r != '\t' { return false }
+		if !utf8.valid_string(key) || !utf8.valid_string(value) { return false }
 	}
 	return true
 }
@@ -102,24 +93,78 @@ parse_object_delete_maps :: proc(body: string, a: mem.Allocator) -> (Object_Dele
 	return {strings.clone(fields["headers"].member, a), strings.clone(fields["metadata"].member, a)}, true
 }
 
-// Copy validated map members verbatim: a typed round trip can conflate null
-// with [] and inflate a large UTF-8 key past the metadata limit.
 @(private)
-marshal_object_tombstone :: proc(info: Object_Info, maps: Object_Delete_Maps) -> (payload: []byte, err: json.Marshal_Error) {
+marshal_object_info :: proc(info: Object_Info, delete_maps: ^Object_Delete_Maps = nil) -> (payload: []byte, err: json.Marshal_Error) {
 	wire := info
 	wire.headers, wire.metadata = nil, nil
 	b := strings.builder_make()
 	defer if err != nil { strings.builder_destroy(&b) }
 	opt: json.Marshal_Options
 	json.marshal_to_builder(&b, wire, &opt) or_return
+	if delete_maps == nil && len(info.headers) == 0 && len(info.metadata) == 0 { return b.buf[:], nil }
 	_ = pop(&b.buf) // Replace the closing brace.
-	for member in ([2]string{maps.headers, maps.metadata}) {
-		if member == "" { continue }
-		strings.write_byte(&b, ',')
-		strings.write_string(&b, member)
+	w := strings.to_writer(&b)
+	if delete_maps != nil {
+		// Copy validated map members verbatim. A typed round trip can conflate null with [].
+		for member in ([2]string{delete_maps.headers, delete_maps.metadata}) {
+			if member == "" { continue }
+			io.write_byte(w, ',') or_return
+			io.write_string(w, member) or_return
+		}
+	} else {
+		write_object_info_map(&b, "headers", info.headers, &opt) or_return
+		write_object_info_map(&b, "metadata", info.metadata, &opt) or_return
 	}
-	strings.write_byte(&b, '}')
+	io.write_byte(w, '}') or_return
 	return b.buf[:], nil
+}
+
+@(private)
+write_object_info_map :: proc(b: ^strings.Builder, field: string, entries: map[string]$T, opt: ^json.Marshal_Options) -> (err: json.Marshal_Error) {
+	if len(entries) == 0 { return nil }
+	w := strings.to_writer(b)
+	io.write_string(w, `,"`) or_return
+	io.write_string(w, field) or_return
+	io.write_string(w, `":{`) or_return
+	first := true
+	for key, value in entries {
+		if !first { io.write_byte(w, ',') or_return }
+		first = false
+		write_object_info_key(w, key) or_return
+		io.write_byte(w, ':') or_return
+		json.marshal_to_builder(b, value, opt) or_return
+	}
+	io.write_byte(w, '}') or_return
+	return nil
+}
+
+// Odin's generic map writer uses non-JSON escapes for some keys. The keys
+// here are already validated UTF-8; leave non-ASCII bytes intact so a long
+// key does not inflate past the wire limit. The standard decoder handles them.
+@(private)
+write_object_info_key :: proc(w: io.Writer, key: string) -> (err: io.Error) {
+	io.write_byte(w, '"') or_return
+	start := 0
+	for c, i in transmute([]byte)key {
+		if c >= ' ' && c != '"' && c != '\\' { continue }
+		io.write_string(w, key[start:i]) or_return
+		start = i + 1
+		switch c {
+		case '"': io.write_string(w, `\"`) or_return
+		case '\\': io.write_string(w, `\\`) or_return
+		case '\b': io.write_string(w, `\b`) or_return
+		case '\f': io.write_string(w, `\f`) or_return
+		case '\n': io.write_string(w, `\n`) or_return
+		case '\r': io.write_string(w, `\r`) or_return
+		case '\t': io.write_string(w, `\t`) or_return
+		case:
+			hex_digits := "0123456789abcdef"
+			escape := [6]byte{'\\', 'u', '0', '0', hex_digits[c >> 4], hex_digits[c & 15]}
+			io.write(w, escape[:]) or_return
+		}
+	}
+	io.write_string(w, key[start:]) or_return
+	return io.write_byte(w, '"')
 }
 
 @(private) Object_Meta_Update :: struct {
@@ -178,7 +223,7 @@ on_object_meta_target :: proc(_: ^nats.Connection, reply: Stored_KV_Response, er
 publish_object_meta_update :: proc(p: ^Object_Operation, info: Object_Info, subject: string, expected: u64, source: bool) {
 	info := info
 	info.mtime = OBJECT_ZERO_TIME
-	wire, json_err := json.marshal(info)
+	wire, json_err := marshal_object_info(info)
 	defer delete(wire)
 	if json_err != nil { finish_object(p, Object_Error.Bad_Object); return }
 	if len(wire) > OBJECT_MAX_META { finish_object(p, nats.Error.Payload_Too_Large); return }
