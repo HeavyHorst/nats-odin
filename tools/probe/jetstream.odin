@@ -56,9 +56,9 @@ js_result :: proc(data: rawptr, err: js.Error) {
 	r.done = true
 }
 
-js_wait :: proc(r: ^JS_Result, api_code := 0) {
-	assert(nbio.run_until(&r.done) == nil && r.done)
-	assert(r.err == nil && r.api_code == api_code, fmt.aprintf("JetStream error %v / API %d (wanted %d)", r.err, r.api_code, api_code))
+js_wait :: proc(r: ^JS_Result, api_code := 0, loc := #caller_location) {
+	assert(nbio.run_until(&r.done) == nil && r.done, loc = loc)
+	assert(r.err == nil && r.api_code == api_code, fmt.aprintf("JetStream error %v / API %d (wanted %d)", r.err, r.api_code, api_code), loc = loc)
 }
 
 JS_Batch :: struct {
@@ -123,172 +123,133 @@ js_send :: proc(c: ^nats.Connection, text: string, seq: u64, msg_id := "", dupli
 	assert(r.sequence == seq && r.duplicate == duplicate)
 }
 
-integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
+// Run on a plain Core broker so the fake API responder is the only responder.
+integration_jetstream_stored_wire :: proc(endpoint: net.Endpoint) {
 	c: nats.Connection
-	if mode == "reconnect" {
-		assert(nats.connect(&c, endpoint, reconnect = nats.Reconnect_Options{max_attempts = 10, wait = 50 * time.Millisecond}) == .None)
-		wait_for_ready(&c)
-		Ordered_Probe :: struct { id: js.Ordered_ID, received, completions: int, first, done: bool }
-		ordered: Ordered_Probe
-		ordered_err: nats.Error
-		ordered.id, ordered_err = js.ordered_consume(&c, JS_Stream, 4, proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
-			p := (^Ordered_Probe)(data)
-			p.received += 1
-			if p.received == 1 {
-				assert(string(msg.data) == "from go" && nats.stats(c).reconnects == 0)
-				p.first = true
-			} else {
-				assert(p.received == 2 && string(msg.data) == "after restart" && nats.stats(c).reconnects == 1)
-				assert(js.ordered_stop(c, p.id) == .None && !p.done)
+	connect(&c, endpoint)
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	Probe :: struct { done: bool, response: string, request: string }
+	p: Probe
+	for subject in ([4]string{"$JS.API.STREAM.MSG.GET.STORED", "mgmt.STREAM.MSG.DELETE.STORED", "mgmt.STREAM.LIST", "mgmt.CONSUMER.LIST.STORED"}) {
+		_, err := nats.subscribe(&c, subject, proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+			p := (^Probe)(data)
+			if msg.subject == "mgmt.STREAM.MSG.DELETE.STORED" {
+				wire: struct { seq: u64, no_erase: Maybe(bool) }
+				assert(json.unmarshal(msg.data, &wire) == nil)
+				no_erase, found := wire.no_erase.?
+				assert(wire.seq == 42 && found && no_erase == (p.request == "delete"))
 			}
-		}, proc(_: ^nats.Connection, err: js.Error, data: rawptr) {
-			p := (^Ordered_Probe)(data)
-			assert(p.received == 2 && !p.done && err == js.Error(nats.Error.Cancelled), fmt.tprintf("ordered shutdown completion: %v", err))
-			p.completions += 1
-			p.done = true
-		}, &ordered, options = {start_sequence = 7}, expires = 4 * time.Second)
-		assert(ordered_err == .None && nbio.run_until(&ordered.first) == nil && ordered.first)
-		waiting: JS_Batch
-		_, start_err := js.fetch(&c, JS_Stream, JS_Consumer, 4, js_message, js_done, &waiting)
-		assert(start_err == .None)
-		flush(&c)
-		fmt.println("PULL_WAITING")
-		assert(nbio.run_until(&waiting.done) == nil && waiting.done && waiting.end == .Failed && (waiting.err == .Disconnected || waiting.status == 409),
-			fmt.tprintf("interrupted pull: %v", waiting))
-		// A graceful server can send the pull failure before closing the socket.
-		for nats.stats(&c).reconnects == 0 {
-			assert(c.state != .Closed && nbio.tick(time.Millisecond) == nil)
+			assert(nats.publish(c, msg.reply, transmute([]byte)p.response) == .None)
+		}, &p)
+		assert(err == .None)
+	}
+	flush(&c)
+	route, route_err := js.route_prefix("mgmt")
+	assert(route_err == .None)
+	for response in ([3]string{
+		`{"message":{"time":"2026-12-01T00:00:00Z","seq":42,"subject":"data.actual","data":"A"}}`,
+		`{"message":{"time":"2026-12-01T00:00:00Z","seq":42,"subject":"data.actual","hdrs":"A"}}`,
+		`{"message":{"time":"2026-12-01T00:00:00Z","seq":42,"subject":"unrelated.subject"}}`,
+	}) {
+		p = {response = response}
+		{
+			context.allocator = mem.tracking_allocator(&tracker)
+			_, err := js.stream_get_message(&c, "STORED", proc(_: ^nats.Connection, message: js.Stored_Message, err: js.Error, data: rawptr) {
+				p := (^Probe)(data)
+				assert(!p.done && err == js.Error(js.Client_Error.Invalid_Response) && message.revision == 0)
+				p.done = true
+			}, &p, last_by_subject = "data.*")
+			assert(err == .None)
 		}
-		wait_for_ready(&c)
-		waiting = {}
-		_, start_err = js.next_no_wait(&c, JS_Stream, JS_Consumer, js_message, js_done, &waiting)
-		assert(start_err == .None)
-		js_wait_batch(&c, &waiting, .Exhausted)
-		js_send(&c, "after restart", 8)
-		after := JS_Batch{expected = {"after restart"}}
-		_, start_err = js.next(&c, JS_Stream, JS_Consumer, js_message, js_done, &after)
-		assert(start_err == .None)
-		js_wait_batch(&c, &after, .Filled)
-		assert(nbio.run_until(&ordered.done) == nil && ordered.done && ordered.completions == 1)
-		r: JS_Result
-		_, err := js.consumer_delete(&c, JS_Stream, JS_Consumer, js_delete_result, &r)
-		assert(err == .None)
-		js_wait(&r)
-		r = {}
-		_, err = js.stream_delete(&c, JS_Stream, js_delete_result, &r)
-		assert(err == .None)
-		js_wait(&r)
-		close(&c)
-		fmt.println("PASS: ordered cursor resumed after graceful broker restart without replay or extra completion")
-		fmt.println("PASS: pending pull failed once on disconnect; File stream and durable cursor survived broker restart")
-		return
+		assert(nbio.run_until(&p.done) == nil && p.done)
 	}
-	connect(&c, endpoint)
-	defer close(&c)
-	if mode == "go-reply" {
-		b := JS_Batch{expected = {"from go"}}
-		_, err := js.next(&c, JS_Stream, JS_Consumer, js_message, js_done, &b)
+	for operation in ([2]string{"delete", "erase"}) {
+		p = {request = operation, response = `{"success":true}`}
+		_, err := js.stream_delete_message(&c, "STORED", 42, proc(_: ^nats.Connection, value: js.Delete_Result, err: js.Error, data: rawptr) {
+			p := (^Probe)(data)
+			assert(!p.done && err == nil && value.success)
+			p.done = true
+		}, &p, erase = operation == "erase", route = route)
 		assert(err == .None)
-		js_wait_batch(&c, &b, .Filled)
-		return
+		assert(nbio.run_until(&p.done) == nil && p.done)
 	}
-	assert(mode == "core")
-	integration_jetstream_ordered(&c, endpoint)
-	integration_jetstream_push(&c)
-	integration_jetstream_push_reconnect(endpoint)
-	integration_jetstream_pull(&c)
-	integration_jetstream_consume(&c)
-	integration_jetstream_messages_reconnect(&c, endpoint)
-	integration_jetstream_publish_group(&c)
-	r: JS_Result
-	_, err := js.stream_info(&c, JS_Stream, js_stream_result, &r)
-	assert(err == .None)
-	js_wait(&r, 10059) // JetStream stream not found.
-	r = {}
-	_, err = js.stream_create(&c, {name = JS_Stream, subjects = {JS_Subject}}, js_stream_result, &r)
-	assert(err == .None)
-	js_wait(&r)
-	integration_jetstream_consumer_upsert(&c)
-	r = {}
-	_, err = js.consumer_create(&c, JS_Stream, {name = JS_Consumer, filter_subject = "jet.*"}, js_consumer_result, &r)
-	assert(err == .None)
-	js_wait(&r)
-	integration_jetstream_management(&c)
-	before_close: JS_Batch
-	stale, start_err := js.next(&c, JS_Stream, JS_Consumer, js_message, js_done, &before_close)
-	assert(start_err == .None)
+	for response in ([5]string{`{"limit":256}`, `{"offset":0,"limit":256,"streams":[],"consumers":[]}`,
+		`{"total":0,"limit":256,"streams":[],"consumers":[]}`, `{"total":0,"offset":0,"limit":256,"streams":null,"consumers":null}`,
+		`{"total":0,"offset":0,"limit":256}`}) {
+		p = {response = response}
+		_, err := js.stream_list(&c, 0, proc(_: ^nats.Connection, _: js.Streams_Page, err: js.Error, data: rawptr) {
+			assert(err == js.Error(js.Client_Error.Invalid_Response))
+			(^Probe)(data).done = true
+		}, &p, route = route)
+		assert(err == .None && nbio.run_until(&p.done) == nil && p.done)
+		p.done = false
+		_, err = js.consumer_list(&c, "STORED", 0, proc(_: ^nats.Connection, _: js.Consumers_Page, err: js.Error, data: rawptr) {
+			assert(err == js.Error(js.Client_Error.Invalid_Response))
+			(^Probe)(data).done = true
+		}, &p, route = route)
+		assert(err == .None && nbio.run_until(&p.done) == nil && p.done)
+	}
+	p = {response = `{"total":1,"offset":0,"limit":256,"consumers":[],"missing":["C"],"offline":{"C":"unavailable"}}`}
+	_, err := js.consumer_list(&c, "STORED", 0, proc(_: ^nats.Connection, page: js.Consumers_Page, err: js.Error, data: rawptr) {
+		assert(err == nil && page.total == 1 && len(page.consumers) == 0)
+		assert(len(page.missing) == 1 && page.missing[0] == "C" && page.offline["C"] == "unavailable")
+		(^Probe)(data).done = true
+	}, &p, route = route)
+	assert(err == .None && nbio.run_until(&p.done) == nil && p.done)
+	integration_jetstream_pause_wire(&c)
 	close(&c)
-	assert(before_close.done && before_close.end == .Failed && before_close.err == .Disconnected)
-	connect(&c, endpoint)
-	js_send(&c, "first", 1, "first")
-	js_send(&c, "duplicate body must not replace first", 1, "first", duplicate = true)
-	r = {}
-	_, err = js.publish(&c, JS_Subject, nil, js_publish_result, &r, expected_stream = "WRONG")
+	assert(tracker.total_allocation_count > 0 && len(tracker.allocation_map) == 0)
+	fmt.println("PASS: routed management, malformed and partial pages, stored-message validation and delete/erase flags")
+	integration_ordered_recovery_wire(endpoint)
+}
+
+integration_jetstream_pause_wire :: proc(c: ^nats.Connection) {
+	Probe :: struct { response, stamp: string, remaining: i64, done: bool }
+	p: Probe
+	_, err := nats.subscribe(c, "mgmt.CONSUMER.PAUSE.STORED.C", proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		assert(string(msg.data) == "{}")
+		assert(nats.publish(c, msg.reply, transmute([]byte)(^Probe)(data).response) == .None)
+	}, &p)
 	assert(err == .None)
-	js_wait(&r, 10060)
-	js_send(&c, "", 2)
-	js_send(&c, "third", 3)
-	r = {}
-	_, err = js.stream_info(&c, JS_Stream, js_stream_result, &r)
-	assert(err == .None)
-	js_wait(&r)
-	assert(r.count == 3)
-	full := JS_Batch{expected = {"first", ""}}
-	part := JS_Batch{expected = {"third"}}
-	_, err = js.fetch(&c, JS_Stream, JS_Consumer, 2, js_message, js_done, &full)
-	assert(err == .None)
-	assert(js.cancel_fetch(&c, stale) == .Invalid_Argument, "a fetch ID from before close must not cancel a new pull")
-	js_wait_batch(&c, &full, .Filled)
-	_, err = js.fetch_no_wait(&c, JS_Stream, JS_Consumer, 3, js_message, js_done, &part)
-	assert(err == .None)
-	js_wait_batch(&c, &part, .Exhausted)
-	// On the same connection, the empty response must only finish the No-Wait pull.
-	waiting: JS_Batch
-	_, err = js.fetch(&c, JS_Stream, JS_Consumer, 2, js_message, js_done, &waiting, timeout = time.Second)
-	assert(err == .None)
-	empty: JS_Batch
-	_, err = js.next_no_wait(&c, JS_Stream, JS_Consumer, js_message, js_done, &empty)
-	assert(err == .None)
-	js_wait_batch(&c, &empty, .Exhausted)
-	assert(!waiting.done)
-	js_wait_batch(&c, &waiting, .Failed, .Timeout)
-	js_send(&c, "redeliver", 4)
-	partial_timeout := JS_Batch{expected = {"redeliver"}}
-	_, err = js.fetch(&c, JS_Stream, JS_Consumer, 2, js_message, js_done, &partial_timeout, timeout = 100 * time.Millisecond)
-	assert(err == .None)
-	js_wait_batch(&c, &partial_timeout, .Failed, .Timeout)
-	js_send(&c, "nak", 5)
-	negative := JS_Batch{expected = {"nak"}, nak = true}
-	_, err = js.next(&c, JS_Stream, JS_Consumer, js_message, js_done, &negative)
-	assert(err == .None)
-	js_wait_batch(&c, &negative, .Filled)
-	redelivery := JS_Batch{expected = {"nak"}, cancel = true}
-	redelivery.id, err = js.next(&c, JS_Stream, JS_Consumer, js_message, js_done, &redelivery)
-	assert(err == .None)
-	js_wait_batch(&c, &redelivery, .Failed, .Cancelled)
-	assert(js.cancel_fetch(&c, redelivery.id) == .Invalid_Argument)
-	r = {}
-	_, err = js.stream_delete_message(&c, JS_Stream, 2, js_delete_result, &r)
-	assert(err == .None)
-	js_wait(&r)
-	r = {}
-	_, err = js.stream_get_message(&c, JS_Stream, proc(_: ^nats.Connection, _: js.Stored_Message, err: js.Error, data: rawptr) {
-		js_result(data, err)
-	}, &r, sequence = 2)
-	assert(err == .None)
-	js_wait(&r, 10037)
-	r = {}
-	_, err = js.stream_delete_message(&c, JS_Stream, 1, js_delete_result, &r, erase = true)
-	assert(err == .None)
-	js_wait(&r)
-	r = {}
-	_, err = js.stream_get_message(&c, JS_Stream, proc(_: ^nats.Connection, _: js.Stored_Message, err: js.Error, data: rawptr) {
-		js_result(data, err)
-	}, &r, sequence = 1)
-	assert(err == .None)
-	js_wait(&r, 10037)
-	js_send(&c, "from odin", 6)
-	fmt.println("PASS: full, partial, empty and concurrent pulls; deadline, cancellation, redelivery, headers and PubAck dedup")
+	flush(c)
+	route, route_err := js.route_prefix("mgmt")
+	assert(route_err == .None)
+	STAMP :: "2028-02-29T02:03:04.123456789+01:30"
+	for test in ([]Probe{
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":-17}`, stamp = STAMP, remaining = -17},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":-9223372036854775808}`, stamp = STAMP, remaining = min(i64)},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":9223372036854775807}`, stamp = STAMP, remaining = max(i64)},
+		{response = `{"paused":false,"pause_until":"0001-01-01T00:00:00Z"}`, stamp = "0001-01-01T00:00:00Z"},
+		{response = `{"paused":true,"pause_until":"tomorrow"}`},
+		{response = `{"paused":true,"pause_until":"2027-02-29T02:03:04Z"}`},
+		{response = `{"paused":true,"pause_until":"2028-02-29T02:03:04.1"}`},
+		{response = `{"paused":true,"pause_until":"2028-02-29T02:03:04+01:60"}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":"123"}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":null}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":1.0}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":9223372036854775808}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":-9223372036854775809}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `","pause_remaining":01}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `",}`},
+		{response = `{"paused":true,"pause_until":"` + STAMP + `"}` + "\x00junk"},
+	}) {
+		p = test
+		_, err = js.consumer_resume(c, "STORED", "C", proc(_: ^nats.Connection, value: js.Consumer_Pause, err: js.Error, data: rawptr) {
+			p := (^Probe)(data)
+			assert(!p.done)
+			if p.stamp == "" {
+				assert(err == js.Error(js.Client_Error.Invalid_Response) && value == {})
+			} else {
+				assert(err == nil && value.pause_until == p.stamp && i64(value.pause_remaining) == p.remaining)
+				assert(value.paused == (p.stamp != "0001-01-01T00:00:00Z"))
+			}
+			p.done = true
+		}, &p, route = route)
+		assert(err == .None && nbio.run_until(&p.done) == nil && p.done)
+	}
+	fmt.println("PASS: routed resume validates pause timestamps and preserves signed nanosecond durations")
 }
 
 // Plain NATS broker: control the CREATE and pull responses independently.
@@ -496,6 +457,277 @@ integration_ordered_shutdown :: proc(endpoint: net.Endpoint) {
 	close(&c)
 	assert(r.done == 1)
 	fmt.println("PASS: Ordered handles 409 before disconnect and keeps the recovery deadline after reconnect")
+}
+
+integration_jetstream_replicas :: proc(endpoint: net.Endpoint) {
+	c: nats.Connection
+	connect(&c, endpoint)
+	defer close(&c)
+	Stream :: "REPLICATED"
+	Probe :: struct { result: JS_Result, size: i64, replicas: int }
+	handler := proc(_: ^nats.Connection, info: js.Stream_Info, err: js.Error, data: rawptr) {
+		p := (^Probe)(data)
+		if err == nil {
+			assert(info.config.name == Stream)
+			p.size, p.replicas = info.config.max_msg_size, info.config.num_replicas
+		}
+		js_result(&p.result, err)
+	}
+	config := js.Stream_Config{name = Stream, subjects = {"jet.replicated"}, max_msg_size = 2048, num_replicas = 3}
+	// A follower can report the metadata election before the leader can serve
+	// requests or place all three replicas. Retry only this identical CREATE
+	// (safe if the previous request succeeded without a reply), within one budget.
+	deadline := time.tick_add(time.tick_now(), js.DEFAULT_TIMEOUT)
+	p: Probe
+	for remaining := js.DEFAULT_TIMEOUT; remaining > 0; remaining = time.tick_diff(time.tick_now(), deadline) {
+		p = {}
+		_, err := js.stream_create(&c, config, handler, &p, timeout = min(remaining, time.Second))
+		assert(err == .None, "start R3 stream create")
+		assert(nbio.run_until(&p.result.done) == nil && p.result.done, "wait for R3 stream create")
+		// 10005: no suitable peers. 10008: cluster temporarily unavailable.
+		retry := p.result.err == .Timeout || p.result.err == .No_Responders || p.result.api_code == 10005 || p.result.api_code == 10008
+		if !retry { break }
+		time.sleep(min(max(time.tick_diff(time.tick_now(), deadline), 0), 50 * time.Millisecond))
+	}
+	js_wait(&p.result) // R3 create readiness; surface the last result if the budget expired.
+	assert(p.replicas == 3 && p.size == 2048)
+	p = {}
+	config.num_replicas, config.max_msg_size = 0, 1024
+	id, start := js.stream_update(&c, config, handler, &p)
+	assert(id == 0 && start == .Invalid_Argument && !p.result.done)
+	_, err := js.stream_info(&c, Stream, handler, &p)
+	assert(err == .None)
+	js_wait(&p.result)
+	assert(p.replicas == 3 && p.size == 2048)
+	config.num_replicas = p.replicas
+	p = {}
+	_, err = js.stream_update(&c, config, handler, &p)
+	assert(err == .None)
+	js_wait(&p.result)
+	p = {}
+	_, err = js.stream_info(&c, Stream, handler, &p)
+	assert(err == .None)
+	js_wait(&p.result)
+	assert(p.replicas == 3 && p.size == 1024)
+	fmt.println("PASS: replacing stream limits preserves explicitly selected replicas on an R3 stream")
+}
+
+integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
+	c: nats.Connection
+	if mode == "reconnect" {
+		assert(nats.connect(&c, endpoint, reconnect = nats.Reconnect_Options{max_attempts = 10, wait = 50 * time.Millisecond}) == .None)
+		wait_for_ready(&c)
+		Ordered_Probe :: struct { id: js.Ordered_ID, received, completions: int, first, done: bool }
+		ordered: Ordered_Probe
+		ordered_err: nats.Error
+		ordered.id, ordered_err = js.ordered_consume(&c, JS_Stream, 4, proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+			p := (^Ordered_Probe)(data)
+			p.received += 1
+			if p.received == 1 {
+				assert(string(msg.data) == "from go" && nats.stats(c).reconnects == 0)
+				p.first = true
+			} else {
+				assert(p.received == 2 && string(msg.data) == "after restart" && nats.stats(c).reconnects == 1)
+				assert(js.ordered_stop(c, p.id) == .None && !p.done)
+			}
+		}, proc(_: ^nats.Connection, err: js.Error, data: rawptr) {
+			p := (^Ordered_Probe)(data)
+			assert(p.received == 2 && !p.done && err == js.Error(nats.Error.Cancelled), fmt.tprintf("ordered shutdown completion: %v", err))
+			p.completions += 1
+			p.done = true
+		}, &ordered, options = {start_sequence = 7}, expires = 4 * time.Second)
+		assert(ordered_err == .None && nbio.run_until(&ordered.first) == nil && ordered.first)
+		waiting: JS_Batch
+		_, start_err := js.fetch(&c, JS_Stream, JS_Consumer, 4, js_message, js_done, &waiting)
+		assert(start_err == .None)
+		flush(&c)
+		fmt.println("PULL_WAITING")
+		assert(nbio.run_until(&waiting.done) == nil && waiting.done && waiting.end == .Failed && (waiting.err == .Disconnected || waiting.status == 409),
+			fmt.tprintf("interrupted pull: %v", waiting))
+		// A graceful server can send the pull failure before closing the socket.
+		for nats.stats(&c).reconnects == 0 {
+			assert(c.state != .Closed && nbio.tick(time.Millisecond) == nil)
+		}
+		wait_for_ready(&c)
+		waiting = {}
+		_, start_err = js.next_no_wait(&c, JS_Stream, JS_Consumer, js_message, js_done, &waiting)
+		assert(start_err == .None)
+		js_wait_batch(&c, &waiting, .Exhausted)
+		js_send(&c, "after restart", 8)
+		after := JS_Batch{expected = {"after restart"}}
+		_, start_err = js.next(&c, JS_Stream, JS_Consumer, js_message, js_done, &after)
+		assert(start_err == .None)
+		js_wait_batch(&c, &after, .Filled)
+		assert(nbio.run_until(&ordered.done) == nil && ordered.done && ordered.completions == 1)
+		r: JS_Result
+		_, err := js.consumer_delete(&c, JS_Stream, JS_Consumer, js_delete_result, &r)
+		assert(err == .None)
+		js_wait(&r)
+		r = {}
+		_, err = js.stream_delete(&c, JS_Stream, js_delete_result, &r)
+		assert(err == .None)
+		js_wait(&r)
+		close(&c)
+		fmt.println("PASS: ordered cursor resumed after graceful broker restart without replay or extra completion")
+		fmt.println("PASS: pending pull failed once on disconnect; File stream and durable cursor survived broker restart")
+		return
+	}
+	connect(&c, endpoint)
+	defer close(&c)
+	if mode == "go-reply" {
+		b := JS_Batch{expected = {"from go"}}
+		_, err := js.next(&c, JS_Stream, JS_Consumer, js_message, js_done, &b)
+		assert(err == .None)
+		js_wait_batch(&c, &b, .Filled)
+		return
+	}
+	assert(mode == "core")
+	integration_jetstream_ordered(&c, endpoint)
+	integration_jetstream_push(&c)
+	integration_jetstream_push_reconnect(endpoint)
+	integration_jetstream_pull(&c)
+	integration_jetstream_consume(&c)
+	integration_jetstream_messages_reconnect(&c, endpoint)
+	integration_jetstream_publish_group(&c)
+	r: JS_Result
+	_, err := js.stream_info(&c, JS_Stream, js_stream_result, &r)
+	assert(err == .None)
+	js_wait(&r, 10059) // JetStream stream not found.
+	r = {}
+	_, err = js.stream_create(&c, {name = JS_Stream, subjects = {JS_Subject}}, js_stream_result, &r)
+	assert(err == .None)
+	js_wait(&r)
+	integration_jetstream_consumer_upsert(&c)
+	r = {}
+	id, start := js.stream_update(&c, {name = JS_Stream, subjects = {JS_Subject}, max_msg_size = 1024}, js_stream_result, &r)
+	assert(id == 0 && start == .Invalid_Argument && !r.done)
+	_, err = js.stream_update(&c, {name = JS_Stream, subjects = {JS_Subject}, max_msg_size = 1024, num_replicas = 1},
+		proc(_: ^nats.Connection, info: js.Stream_Info, err: js.Error, data: rawptr) {
+			if err == nil { assert(info.config.name == JS_Stream && info.config.max_msg_size == 1024 && info.config.num_replicas == 1) }
+			js_result(data, err)
+		}, &r)
+	assert(err == .None)
+	js_wait(&r)
+	r = {}
+	_, err = js.consumer_create(&c, JS_Stream, {name = JS_Consumer, filter_subject = "jet.*"}, js_consumer_result, &r)
+	assert(err == .None)
+	js_wait(&r)
+	r = {}
+	_, err = js.consumer_update(&c, JS_Stream, {name = "MISSING"}, js_consumer_result, &r)
+	assert(err == .None)
+	js_wait(&r, 10149)
+	r = {}
+	_, err = js.consumer_update(&c, JS_Stream, {name = JS_Consumer, filter_subject = "jet.*", max_deliver = 10}, js_consumer_result, &r)
+	assert(err == .None)
+	js_wait(&r)
+	r = {}
+	_, err = js.consumer_info(&c, JS_Stream, JS_Consumer, proc(_: ^nats.Connection, info: js.Consumer_Info, err: js.Error, data: rawptr) {
+		if err == nil { assert(info.config.max_deliver == 10 && info.config.filter_subject == "jet.*") }
+		js_result(data, err)
+	}, &r)
+	assert(err == .None)
+	js_wait(&r)
+	before_close: JS_Batch
+	stale, start_err := js.next(&c, JS_Stream, JS_Consumer, js_message, js_done, &before_close)
+	assert(start_err == .None)
+	close(&c)
+	assert(before_close.done && before_close.end == .Failed && before_close.err == .Disconnected)
+	connect(&c, endpoint)
+	js_send(&c, "first", 1, "first")
+	js_send(&c, "duplicate body must not replace first", 1, "first", duplicate = true)
+	r = {}
+	_, err = js.publish(&c, JS_Subject, nil, js_publish_result, &r, expected_stream = "WRONG")
+	assert(err == .None)
+	js_wait(&r, 10060)
+	js_send(&c, "", 2)
+	js_send(&c, "third", 3)
+	r = {}
+	_, err = js.stream_info(&c, JS_Stream, js_stream_result, &r)
+	assert(err == .None)
+	js_wait(&r)
+	assert(r.count == 3)
+	for sequence in ([2]u64{2, 0}) {
+		r = {}
+		_, err = js.stream_get_message(&c, JS_Stream, proc(_: ^nats.Connection, message: js.Stored_Message, err: js.Error, data: rawptr) {
+			if err == nil {
+				assert(message.subject == JS_Subject && message.created != "")
+				if message.revision == 2 {
+					header, found := nats.header_value({headers = message.headers}, "X-Probe")
+					assert(len(message.value) == 0 && found && header == "empty", fmt.tprintf("stored headers: %q, value: %q", message.headers, message.value))
+				}
+				else { assert(message.revision == 3 && string(message.value) == "third") }
+				(^JS_Result)(data).sequence = message.revision
+			}
+			js_result(data, err)
+		}, &r, sequence = sequence, last_by_subject = JS_Subject if sequence == 0 else "")
+		assert(err == .None)
+		js_wait(&r)
+		assert(r.sequence == (3 if sequence == 0 else sequence))
+	}
+	r = {}
+	_, err = js.account_info(&c, proc(_: ^nats.Connection, info: js.Account_Info, err: js.Error, data: rawptr) {
+		if err == nil {
+			api, found := info.api.?
+			assert(info.streams == 1 && info.consumers == 1 && info.storage > 0 && found && api.total > 1 && api.errors > 0)
+		}
+		js_result(data, err)
+	}, &r)
+	assert(err == .None)
+	js_wait(&r)
+	integration_jetstream_management(&c)
+	r = {}
+	_, err = js.stream_purge(&c, JS_Stream, proc(_: ^nats.Connection, result: js.Purge_Result, err: js.Error, data: rawptr) {
+		if err == nil { assert(result.success && result.purged == 0) }
+		js_result(data, err)
+	}, &r, filter = "jet.unused")
+	assert(err == .None)
+	js_wait(&r)
+	full := JS_Batch{expected = {"first", ""}}
+	part := JS_Batch{expected = {"third"}}
+	_, err = js.fetch(&c, JS_Stream, JS_Consumer, 2, js_message, js_done, &full)
+	assert(err == .None)
+	assert(js.cancel_fetch(&c, stale) == .Invalid_Argument, "a fetch ID from before close must not cancel a new pull")
+	js_wait_batch(&c, &full, .Filled)
+	_, err = js.fetch_no_wait(&c, JS_Stream, JS_Consumer, 3, js_message, js_done, &part)
+	assert(err == .None)
+	js_wait_batch(&c, &part, .Exhausted)
+	// On the same connection, the empty response must only finish the No-Wait pull.
+	waiting: JS_Batch
+	_, err = js.fetch(&c, JS_Stream, JS_Consumer, 2, js_message, js_done, &waiting, timeout = time.Second)
+	assert(err == .None)
+	empty: JS_Batch
+	_, err = js.next_no_wait(&c, JS_Stream, JS_Consumer, js_message, js_done, &empty)
+	assert(err == .None)
+	js_wait_batch(&c, &empty, .Exhausted)
+	assert(!waiting.done)
+	js_wait_batch(&c, &waiting, .Failed, .Timeout)
+	js_send(&c, "redeliver", 4)
+	partial_timeout := JS_Batch{expected = {"redeliver"}}
+	_, err = js.fetch(&c, JS_Stream, JS_Consumer, 2, js_message, js_done, &partial_timeout, timeout = 100 * time.Millisecond)
+	assert(err == .None)
+	js_wait_batch(&c, &partial_timeout, .Failed, .Timeout)
+	js_send(&c, "nak", 5)
+	negative := JS_Batch{expected = {"nak"}, nak = true}
+	_, err = js.next(&c, JS_Stream, JS_Consumer, js_message, js_done, &negative)
+	assert(err == .None)
+	js_wait_batch(&c, &negative, .Filled)
+	redelivery := JS_Batch{expected = {"nak"}, cancel = true}
+	redelivery.id, err = js.next(&c, JS_Stream, JS_Consumer, js_message, js_done, &redelivery)
+	assert(err == .None)
+	js_wait_batch(&c, &redelivery, .Failed, .Cancelled)
+	assert(js.cancel_fetch(&c, redelivery.id) == .Invalid_Argument)
+	r = {}
+	_, err = js.stream_delete_message(&c, JS_Stream, 2, js_delete_result, &r)
+	assert(err == .None)
+	js_wait(&r)
+	r = {}
+	_, err = js.stream_get_message(&c, JS_Stream, proc(_: ^nats.Connection, _: js.Stored_Message, err: js.Error, data: rawptr) {
+		js_result(data, err)
+	}, &r, sequence = 2)
+	assert(err == .None)
+	js_wait(&r, 10037)
+	js_send(&c, "from odin", 6)
+	fmt.println("PASS: full, partial, empty and concurrent pulls; deadline, cancellation, redelivery, headers and PubAck dedup")
 }
 
 integration_jetstream_ordered :: proc(c: ^nats.Connection, endpoint: net.Endpoint) {
@@ -1074,4 +1306,181 @@ integration_jetstream_consumer_upsert :: proc(c: ^nats.Connection) {
 	assert(err == .None)
 	js_wait(&r)
 	fmt.println("PASS: filtered consumer create and update each use one request")
+}
+
+integration_jetstream_management :: proc(c: ^nats.Connection) {
+	Stream :: "PURGE"
+	Other_Consumer :: "Z_OTHER"
+	Purge_Subject :: "purge.match"
+	Other_Subject :: "purge.other"
+	stream_result := proc(_: ^nats.Connection, value: js.Stream_Info, err: js.Error, data: rawptr) {
+		if err == nil { assert(value.config.name == Stream); (^JS_Result)(data).count = value.state.messages }
+		js_result(data, err)
+	}
+	purge_result := proc(_: ^nats.Connection, value: js.Purge_Result, err: js.Error, data: rawptr) {
+		if err == nil { assert(value.success); (^JS_Result)(data).count = value.purged }
+		js_result(data, err)
+	}
+	r: JS_Result
+	_, err := js.stream_create(c, {name = Stream, subjects = {Purge_Subject, Other_Subject}, deny_delete = true}, stream_result, &r)
+	assert(err == .None)
+	js_wait(&r)
+	r = {}
+	_, err = js.consumer_create(c, JS_Stream, {name = Other_Consumer}, proc(_: ^nats.Connection, info: js.Consumer_Info, err: js.Error, data: rawptr) {
+		if err == nil { assert(info.stream_name == JS_Stream && info.name == Other_Consumer) }
+		js_result(data, err)
+	}, &r)
+	assert(err == .None)
+	js_wait(&r)
+	for offset in 0..=2 {
+		Page_Check :: struct { result: JS_Result, offset: int, consumer: bool }
+		page_result := proc(_: ^nats.Connection, page: js.Names_Page, err: js.Error, data: rawptr) {
+			check := (^Page_Check)(data)
+			if err == nil {
+				names := page.consumers if check.consumer else page.streams
+				expected := [2]string{JS_Consumer, Other_Consumer} if check.consumer else [2]string{JS_Stream, Stream}
+				assert(page.total == 2 && page.offset == check.offset && page.limit > 2)
+				assert(len(names) == 2 - check.offset)
+				for name, i in names { assert(name == expected[check.offset+i]) }
+			}
+			js_result(&check.result, err)
+		}
+		check := Page_Check{offset = offset}
+		_, err = js.stream_names(c, offset, page_result, &check)
+		assert(err == .None)
+		js_wait(&check.result)
+		check = {offset = offset, consumer = true}
+		_, err = js.consumer_names(c, JS_Stream, offset, page_result, &check)
+		assert(err == .None)
+		js_wait(&check.result)
+	}
+	r = {}
+	_, err = js.stream_list(c, 0, proc(_: ^nats.Connection, page: js.Streams_Page, err: js.Error, data: rawptr) {
+		if err == nil {
+			assert(page.total == 1 && page.offset == 0 && page.limit > 0 && len(page.streams) == 1)
+			assert(page.streams[0].config.name == Stream && len(page.streams[0].config.subjects) == 2)
+		}
+		js_result(data, err)
+	}, &r, filter = "purge.*")
+	assert(err == .None)
+	js_wait(&r)
+	for filter in ([2]string{"purge.*", "no.match"}) {
+		Name_Check :: struct { result: JS_Result, matches: bool }
+		check := Name_Check{matches = filter == "purge.*"}
+		_, err = js.stream_names(c, 0, proc(_: ^nats.Connection, page: js.Names_Page, err: js.Error, data: rawptr) {
+			check := (^Name_Check)(data)
+			if err == nil {
+				assert(page.offset == 0 && page.total == int(check.matches) && len(page.streams) == page.total)
+				if check.matches { assert(page.streams[0] == Stream) }
+			}
+			js_result(&check.result, err)
+		}, &check, filter = filter)
+		assert(err == .None)
+		js_wait(&check.result)
+	}
+	Pause_Check :: struct { result: JS_Result, until: time.Time, paused: bool }
+	pause_result := proc(_: ^nats.Connection, value: js.Consumer_Pause, err: js.Error, data: rawptr) {
+		check := (^Pause_Check)(data)
+		if err == nil {
+			assert(value.paused == check.paused)
+			if check.paused {
+				stamp, ok := time.time_to_rfc3339(check.until)
+				defer delete(stamp)
+				assert(ok && value.pause_until == stamp && value.pause_remaining > 0 && value.pause_remaining <= time.Minute)
+			} else { assert(value.pause_remaining == 0 && value.pause_until == "0001-01-01T00:00:00Z") }
+		}
+		js_result(&check.result, err)
+	}
+	pause := Pause_Check{until = time.time_add(time.now(), time.Minute), paused = true}
+	_, err = js.consumer_pause(c, JS_Stream, Other_Consumer, pause.until, pause_result, &pause)
+	assert(err == .None)
+	js_wait(&pause.result)
+	pause = {}
+	_, err = js.consumer_resume(c, JS_Stream, Other_Consumer, pause_result, &pause)
+	assert(err == .None)
+	js_wait(&pause.result)
+	pause = {}
+	_, err = js.consumer_resume(c, JS_Stream, "MISSING", pause_result, &pause)
+	assert(err == .None)
+	js_wait(&pause.result, 10014)
+	r = {}
+	_, err = js.consumer_list(c, JS_Stream, 1, proc(_: ^nats.Connection, page: js.Consumers_Page, err: js.Error, data: rawptr) {
+		if err == nil {
+			assert(page.total == 2 && page.offset == 1 && page.limit > 1 && len(page.consumers) == 1)
+			assert(page.consumers[0].stream_name == JS_Stream && page.consumers[0].name == Other_Consumer)
+		}
+		js_result(data, err)
+	}, &r)
+	assert(err == .None)
+	js_wait(&r)
+	r = {}
+	_, err = js.stream_list(c, 1, proc(_: ^nats.Connection, page: js.Streams_Page, err: js.Error, data: rawptr) {
+		if err == nil { assert(page.total == 1 && page.offset == 1 && len(page.streams) == 0 && len(page.missing) == 0) }
+		js_result(data, err)
+	}, &r, filter = "purge.*")
+	assert(err == .None)
+	js_wait(&r)
+	r = {}
+	_, err = js.consumer_list(c, JS_Stream, 2, proc(_: ^nats.Connection, page: js.Consumers_Page, err: js.Error, data: rawptr) {
+		if err == nil { assert(page.total == 2 && page.offset == 2 && len(page.consumers) == 0 && len(page.missing) == 0) }
+		js_result(data, err)
+	}, &r)
+	assert(err == .None)
+	js_wait(&r)
+	r = {}
+	_, err = js.consumer_delete(c, JS_Stream, Other_Consumer, js_delete_result, &r)
+	assert(err == .None)
+	js_wait(&r)
+	for subject, i in ([3]string{Purge_Subject, Other_Subject, Purge_Subject}) {
+		r = {}
+		_, err = js.publish(c, subject, {byte(i+1)}, proc(_: ^nats.Connection, ack: js.Pub_Ack, err: js.Error, data: rawptr) {
+			if err == nil { assert(ack.stream == Stream); (^JS_Result)(data).sequence = ack.sequence }
+			js_result(data, err)
+		}, &r)
+		assert(err == .None)
+		js_wait(&r)
+		assert(r.sequence == u64(i+1))
+	}
+	r = {}
+	_, err = js.stream_delete_message(c, Stream, 2, js_delete_result, &r, erase = true)
+	assert(err == .None)
+	js_wait(&r, 10057)
+	r = {}
+	_, err = js.stream_get_message(c, Stream, proc(_: ^nats.Connection, message: js.Stored_Message, err: js.Error, data: rawptr) {
+		if err == nil { assert(message.subject == Other_Subject && message.revision == 2) }
+		js_result(data, err)
+	}, &r, last_by_subject = Other_Subject)
+	assert(err == .None)
+	js_wait(&r)
+	r = {}
+	_, err = js.stream_purge(c, Stream, purge_result, &r, filter = Purge_Subject, keep = 1)
+	assert(err == .None)
+	js_wait(&r)
+	assert(r.count == 1)
+	for sequence in 1..=3 {
+		r = {}
+		_, err = js.stream_get_message(c, Stream, proc(_: ^nats.Connection, message: js.Stored_Message, err: js.Error, data: rawptr) {
+			if err == nil {
+				assert(len(message.value) == 1 && message.value[0] == byte(message.revision))
+				assert(message.subject == (Other_Subject if message.revision == 2 else Purge_Subject))
+			}
+			js_result(data, err)
+		}, &r, sequence = u64(sequence))
+		assert(err == .None)
+		js_wait(&r, 10037 if sequence == 1 else 0)
+	}
+	r = {}
+	_, err = js.stream_purge(c, Stream, purge_result, &r)
+	assert(err == .None)
+	js_wait(&r)
+	assert(r.count == 2)
+	r = {}
+	_, err = js.stream_info(c, Stream, stream_result, &r)
+	assert(err == .None)
+	js_wait(&r)
+	assert(r.count == 0)
+	r = {}
+	_, err = js.stream_delete(c, Stream, js_delete_result, &r)
+	assert(err == .None)
+	js_wait(&r)
 }

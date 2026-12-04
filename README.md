@@ -394,7 +394,6 @@ Preserve `deliver_group` on update and upsert, and create a new durable to switc
 groups. NATS Server 2.15.3 can accept a group change but keep waiting for
 subscribers in the old group.
 
-
 ### Key/Value
 
 Use `bucket_create` or `bucket_open` to obtain a copyable `Bucket`, then pass it

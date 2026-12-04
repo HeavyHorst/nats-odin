@@ -221,10 +221,10 @@ EOF
         exit
     fi
     timeout 15 "$scratch/odin" jetstream "$endpoint" core
-    (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" ./jetstream)
     timeout 15 "$scratch/odin" jetstream-stream-options "$endpoint"
-    timeout 10 "$scratch/go" "$endpoint"
+    (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" ./jetstream)
     timeout 10 "$scratch/go" "$endpoint" stream-options
+    timeout 10 "$scratch/go" "$endpoint"
     timeout 10 "$scratch/odin" jetstream "$endpoint" go-reply
     timeout 15 "$scratch/odin" jetstream "$endpoint" reconnect >"$scratch/probe.log" 2>&1 &
     probe_pid=$!
@@ -237,8 +237,7 @@ EOF
     wait "$probe_pid" || result=$?
     probe_pid=
     cat "$scratch/probe.log"
-    if [[ $result != 0 ]]; then cat "$scratch/server.log" >&2; fi
-    if [[ $result != 0 ]]; then exit "$result"; fi
+    if [[ $result != 0 ]]; then cat "$scratch/server.log" >&2; exit "$result"; fi
     timeout 15 "$scratch/odin" jetstream-consume-disconnect "$endpoint" >"$scratch/probe.log" 2>&1 &
     probe_pid=$!
     wait_for_log CONSUME_WAITING "$scratch/probe.log" "$probe_pid"
@@ -248,24 +247,23 @@ EOF
     wait "$probe_pid" || { cat "$scratch/probe.log" >&2; exit 1; }
     probe_pid=
     cat "$scratch/probe.log"
-    python3 tools/jetstream_pull_peer.py "$((port + 1))" push >"$scratch/push.log" 2>&1 &
-    proxy_pid=$!
-    wait_for_log LISTENING "$scratch/push.log" "$proxy_pid"
-    timeout 10 "$scratch/odin" jetstream-push-script "127.0.0.1:$((port + 1))" || { cat "$scratch/push.log" >&2; exit 1; }
-    wait "$proxy_pid" || { cat "$scratch/push.log" >&2; exit 1; }
-    proxy_pid=
+    "$server" -a 127.0.0.1 -p "$port" >"$scratch/server.log" 2>&1 &
+    server_pid=$!
+    wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
+    timeout 10 "$scratch/odin" jetstream-stored-wire "$endpoint"
+    timeout 10 "$scratch/odin" jetstream-stream-options-wire "$endpoint"
     python3 tools/jetstream_pull_peer.py "$((port + 1))" >"$scratch/pull.log" 2>&1 &
     proxy_pid=$!
     wait_for_log LISTENING "$scratch/pull.log" "$proxy_pid"
     timeout 10 "$scratch/odin" jetstream-pull-script "127.0.0.1:$((port + 1))" || { cat "$scratch/pull.log" >&2; exit 1; }
     wait "$proxy_pid" || { cat "$scratch/pull.log" >&2; exit 1; }
     proxy_pid=
-    "$server" -a 127.0.0.1 -p "$port" >"$scratch/ordered.log" 2>&1 &
-    server_pid=$!
-    wait_for_log 'Server is ready' "$scratch/ordered.log" "$server_pid"
-    timeout 10 "$scratch/odin" jetstream-ordered-script "$endpoint"
-    timeout 10 "$scratch/odin" jetstream-stored-wire "$endpoint"
-    timeout 10 "$scratch/odin" jetstream-stream-options-wire "$endpoint"
+    python3 tools/jetstream_pull_peer.py "$((port + 1))" push >"$scratch/push.log" 2>&1 &
+    proxy_pid=$!
+    wait_for_log LISTENING "$scratch/push.log" "$proxy_pid"
+    timeout 10 "$scratch/odin" jetstream-push-script "127.0.0.1:$((port + 1))" || { cat "$scratch/push.log" >&2; exit 1; }
+    wait "$proxy_pid" || { cat "$scratch/push.log" >&2; exit 1; }
+    proxy_pid=
     python3 tools/jetstream_pull_peer.py "$((port + 1))" ordered-shutdown >"$scratch/ordered-shutdown.log" 2>&1 &
     proxy_pid=$!
     wait_for_log LISTENING "$scratch/ordered-shutdown.log" "$proxy_pid"
