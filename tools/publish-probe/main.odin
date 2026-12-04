@@ -287,6 +287,81 @@ test_group :: proc(c: ^nats.Connection) {
 	assert(js.publish_group_cleanup(&s.group) == .None)
 }
 
+test_group_writable :: proc(c: ^nats.Connection) {
+	Held :: "publisher.writable"
+	Target :: "publisher.writable.target"
+	create_stream(c, "PUBLISH_WRITABLE", Target)
+	State :: struct {
+		group: js.Publish_Group,
+		reply: string,
+		seen, notices: int,
+		body: [1]byte,
+		first, retry, lost: Pub_Result,
+		timed_out: bool,
+	}
+	s := State{body = {42}}
+	defer delete(s.reply)
+	sid, err := nats.subscribe(c, Held, proc(_: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		s := (^State)(data)
+		s.seen += 1
+		delete(s.reply)
+		s.reply = strings.clone(msg.reply)
+	}, &s)
+	assert(err == .None)
+	defer assert(nats.unsubscribe(c, sid) == .None)
+	s.group, err = js.publish_group_open(c, 1)
+	assert(err == .None)
+	_, err = js.publish_group_send(&s.group, Held, nil, pub_result, &s.first)
+	assert(err == .None)
+	barrier(c)
+	assert(s.seen == 1 && !s.first.done)
+	before := nats.stats(c).out_messages
+	id, full := js.publish_group_send(&s.group, Target, s.body[:], unexpected)
+	assert(id == 0 && full == .Backpressure && nats.stats(c).out_messages == before)
+	assert(js.publish_group_when_writable(&s.group, proc(_: ^nats.Connection, err: nats.Error, data: rawptr) {
+		s := (^State)(data)
+		assert(err == .None && s.notices == 0 && s.first.done && s.first.err == nil && s.first.seq == 90)
+		assert(js.publish_group_pending(&s.group) == 0)
+		s.notices += 1
+		_, send_err := js.publish_group_send(&s.group, Target, s.body[:], pub_result, &s.retry)
+		assert(send_err == .None)
+	}, &s, stall_wait = time.Second) == .None)
+	barrier(c)
+	assert(s.seen == 1 && s.notices == 0 && nats.stats(c).out_messages == before)
+	assert(nats.publish(c, s.reply, transmute([]byte)string(`{"stream":"HELD","seq":90}`)) == .None)
+	assert(nbio.run_until(&s.retry.done) == nil)
+	assert(s.notices == 1 && s.retry.err == nil && s.retry.seq == 1 && nats.stats(c).out_messages == before + 2)
+
+	_, err = js.publish_group_send(&s.group, Held, nil, pub_result, &s.lost)
+	assert(err == .None)
+	barrier(c)
+	before = nats.stats(c).out_messages
+	assert(js.publish_group_when_writable(&s.group, proc(_: ^nats.Connection, err: nats.Error, data: rawptr) {
+		s := (^State)(data)
+		assert(err == .Timeout && !s.timed_out && !s.lost.done && js.publish_group_pending(&s.group) == 1)
+		s.timed_out = true
+	}, &s, stall_wait = 20 * time.Millisecond) == .None)
+	assert(nbio.run_until(&s.timed_out) == nil && nats.stats(c).out_messages == before)
+	assert(s.seen == 2 && !s.lost.done)
+
+	assert(js.publish_group_when_writable(&s.group, proc(_: ^nats.Connection, err: nats.Error, data: rawptr) {
+		s := (^State)(data)
+		assert(err == .Disconnected && s.notices == 1 && s.lost.done && s.lost.err == js.Error(nats.Error.Disconnected))
+		s.notices += 1
+	}, &s, stall_wait = time.Second) == .None)
+	assert(nats.force_reconnect(c) == .None && s.notices == 2)
+	await_ready := time.tick_add(time.tick_now(), 3 * time.Second)
+	for c.state != .Ready {
+		assert(c.state != .Closed && time.tick_diff(time.tick_now(), await_ready) > 0)
+		assert(nbio.tick(10 * time.Millisecond) == nil)
+	}
+	assert(js.publish_group_when_writable(&s.group, proc(_: ^nats.Connection, err: nats.Error, data: rawptr) {
+		s := (^State)(data)
+		assert(err == .None && s.notices == 2)
+		s.notices += 1
+	}, &s) == .None && s.notices == 3)
+}
+
 test_lookup :: proc(c: ^nats.Connection) {
 	Result :: struct { done: bool, want: string }
 	result := proc(_: ^nats.Connection, name: string, err: js.Error, data: rawptr) {
@@ -332,7 +407,8 @@ main :: proc() {
 	defer assert(len(tracker.allocation_map) == 0, fmt.tprintf("leaked allocations: %v", tracker.allocation_map))
 	context.allocator = mem.tracking_allocator(&tracker)
 	c: nats.Connection
-	assert(nats.connect_urls(&c, {os.args[1]}) == .None)
+	reconnect := nats.Reconnect_Options{max_attempts = 3, wait = 10 * time.Millisecond}
+	assert(nats.connect_urls(&c, {os.args[1]}, reconnect = reconnect) == .None)
 	for c.state != .Ready && c.state != .Closed { assert(nbio.tick(time.Millisecond) == nil) }
 	assert(c.state == .Ready)
 	test_lookup(&c)
@@ -340,6 +416,7 @@ main :: proc() {
 	test_retries(&c)
 	test_retry_budget(&c)
 	test_group(&c)
+	test_group_writable(&c)
 	// Closing the connection during backoff reports the ordinary disconnect
 	// synchronously, with no timer or copy surviving the connection.
 	r: Pub_Result

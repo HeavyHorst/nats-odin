@@ -287,6 +287,14 @@ the group at a stable address on the connection's event loop until completion.
 Use `publish_group_when_idle` for the same notification without sealing the
 group. The callback may run inline. While an idle notification is pending,
 another registration or a call to `publish_group_finish` returns `.Invalid_State`.
+
+Use `publish_group_when_writable` to wait without blocking for a free group
+slot. One waiter per group is allowed. Keep the unsent message and retry in
+the callback: a successful notification does not reserve the slot or guarantee
+that Core can accept the send. The wait has its own deadline, separate from
+the later ACK timeout. Finish and cleanup cancel a pending wait; connection
+loss ends it without carrying it into the next session.
+
 Both publish calls accept `conditions` for an expected last stream sequence,
 subject sequence or message ID, and a per-message TTL of at least one second. Set a
 sequence explicitly to zero to assert no previous message. The stream must
