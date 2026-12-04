@@ -79,11 +79,25 @@ publish_group_cleanup :: proc(group: ^Publish_Group) -> nats.Error {
 	return .None
 }
 
+// Notify once when no publishes are pending, all result callbacks have
+// returned, and no cleanup is in progress. The callback can run inline and
+// does not seal the group. A nil callback returns .Invalid_Argument; an
+// unopened or sealed group or a second pending waiter returns .Invalid_State.
+publish_group_when_idle :: proc(group: ^Publish_Group, on_idle: Publish_Group_Done, data: rawptr = nil) -> nats.Error {
+	if on_idle == nil { return .Invalid_Argument }
+	if group.connection == nil || group.sealed || group.on_done != nil { return .Invalid_State }
+	group.on_done, group.done_data = on_idle, data
+	publish_group_maybe_done(group)
+	return .None
+}
+
 // Seal the group. The callback runs once after all accepted publishes have
 // reported their results, including failures. It runs inline if already idle.
+// If an idle waiter is pending, return .Invalid_State without sealing or
+// replacing it. The idle callback may call finish after its waiter is removed.
 publish_group_finish :: proc(group: ^Publish_Group, on_done: Publish_Group_Done, data: rawptr = nil) -> nats.Error {
 	if on_done == nil { return .Invalid_Argument }
-	if group.connection == nil || group.sealed { return .Invalid_State }
+	if group.connection == nil || group.sealed || group.on_done != nil { return .Invalid_State }
 	group.sealed = true
 	group.on_done, group.done_data = on_done, data
 	publish_group_maybe_done(group)
@@ -105,6 +119,7 @@ publish_group_maybe_done :: proc(group: ^Publish_Group) {
 	if group.on_done != nil && group.pending == 0 && group.notifying == 0 && !group.cleaning {
 		on_done, data := group.on_done, group.done_data
 		group.on_done, group.done_data = nil, nil
+		// The callback can register another notification or release the group.
 		on_done(group.connection, data)
 	}
 }

@@ -227,7 +227,7 @@ test_retry_budget :: proc(c: ^nats.Connection) {
 }
 
 test_group :: proc(c: ^nats.Connection) {
-	State :: struct { group: js.Publish_Group, cleaned: int, finished: bool }
+	State :: struct { group: js.Publish_Group, cleaned: int, finished, idle: bool, ack: Pub_Result }
 	s: State
 	err: nats.Error
 	s.group, err = js.publish_group_open(c, 2)
@@ -266,9 +266,14 @@ test_group :: proc(c: ^nats.Connection) {
 	assert(late_reply != "" && nats.publish(c, late_reply, transmute([]byte)string(`{"stream":"A_PUBLISH","seq":90}`)) == .None)
 	barrier(c)
 	assert(s.cleaned == 2)
-	r: Pub_Result
-	_, err = js.publish_group_send(&s.group, "publisher.record.a", nil, pub_result, &r)
-	assert(err == .None && nbio.run_until(&r.done) == nil && r.done && r.err == nil && r.seq == 1)
+	_, err = js.publish_group_send(&s.group, "publisher.record.a", nil, pub_result, &s.ack)
+	assert(err == .None)
+	assert(js.publish_group_when_idle(&s.group, proc(_: ^nats.Connection, data: rawptr) {
+		s := (^State)(data)
+		assert(!s.idle && s.ack.done && s.ack.err == nil && s.ack.seq == 1 && js.publish_group_pending(&s.group) == 0)
+		s.idle = true
+	}, &s) == .None)
+	assert(!s.idle && nbio.run_until(&s.idle) == nil && s.idle)
 
 	s.cleaned = 1
 	_, err = js.publish_group_send(&s.group, "publisher.held", nil, result, &s)

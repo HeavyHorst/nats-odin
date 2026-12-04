@@ -269,6 +269,9 @@ are outstanding, open a group with `publish_group_open`, then use
 `publish_group_finish` after the last submission to seal the group and get one
 completion callback after all per-message callbacks, including failures. Keep
 the group at a stable address on the connection's event loop until completion.
+Use `publish_group_when_idle` for the same notification without sealing the
+group. The callback may run inline. While an idle notification is pending,
+another registration or a call to `publish_group_finish` returns `.Invalid_State`.
 Both publish calls accept `conditions` for an expected last stream sequence,
 subject sequence or message ID, and a per-message TTL of at least one second. Set a
 sequence explicitly to zero to assert no previous message. The stream must
