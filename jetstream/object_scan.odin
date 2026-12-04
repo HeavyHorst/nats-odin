@@ -18,13 +18,14 @@ Object_Scan_Entry :: struct {
 }
 Object_Watch_Options :: struct {
 	updates_only, include_history, ignore_deletes, auto_recover: bool,
+	resume_from_revision: u64, // Inclusive; nonzero overrides the history or updates-only start policy.
 }
 Object_Scan_Handler :: #type proc(^nats.Connection, Object_Scan_Entry, rawptr)
 Object_Snapshot_Handler :: #type proc(^nats.Connection, rawptr)
 Object_Scan_Done :: #type proc(^nats.Connection, Object_Store_Error, rawptr)
 
 // Observe retained metadata, then live updates. on_snapshot fires once, even
-// for an empty bucket or updates_only. Recovery resumes after the last observed
+// when no retained metadata matches the start rule. Recovery resumes after the last observed
 // revision (including ignored tombstones), and cannot replay removed metadata.
 // timeout bounds creation and recovery setup; each pull has its own deadline.
 // Keep c alive and do not reuse it until on_done. All callbacks run on its loop.
@@ -80,7 +81,7 @@ start_object_scan :: proc(c: ^nats.Connection, bucket: Object_Bucket, scan: Obje
 		mode = .Watch if s.on_snapshot != nil else .Keys, timeout = timeout,
 		deadline = time.tick_add(time.tick_now(), timeout), stream = fmt.aprintf("OBJ_%s", name),
 		route = b.route, prefix = fmt.aprintf("$O.%s.M.", name), on_raw = on_object_scan_entry,
-		options = {updates_only = options.updates_only, auto_recover = options.auto_recover},
+		options = {auto_recover = options.auto_recover, resume_from_revision = options.resume_from_revision},
 		on_snapshot = proc(c: ^nats.Connection, data: rawptr) {
 			s := (^Object_Scan)(data)
 			s.on_snapshot(c, s.data)
@@ -91,6 +92,10 @@ start_object_scan :: proc(c: ^nats.Connection, bucket: Object_Bucket, scan: Obje
 		}})
 	p.config = {ack_policy = "none", filter_subject = fmt.aprintf("%s>", p.prefix),
 		deliver_policy = "new" if options.updates_only else "all" if options.include_history else "last_per_subject"}
+	if options.resume_from_revision != 0 {
+		p.config.deliver_policy = "by_start_sequence"
+		p.config.opt_start_seq = options.resume_from_revision
+	}
 	id, err := register_kv_scan(p)
 	if err != .None { free(s) }
 	return Object_Scan_ID(id), err

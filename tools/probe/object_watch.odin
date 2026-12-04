@@ -89,13 +89,16 @@ object_probe_watch :: proc(endpoint: net.Endpoint) {
 		return r.revision
 	}
 	seed := put(&writer, b, "seed")
-	watch, updates, terminal: Object_Scan_Probe
+	watch, updates, terminal, resumed: Object_Scan_Probe
 	for p in ([3]^Object_Scan_Probe{&watch, &updates, &terminal}) {
 		p.id, err = js.object_watch(&watcher, b, object_scan_entry, object_scan_snapshot, object_scan_done, p,
 			options = {auto_recover = p != &terminal, updates_only = p == &updates, ignore_deletes = p == &updates})
 		assert(err == .None && nbio.run_until(&p.snapshot) == nil && p.snapshot && !p.done)
 	}
 	assert(watch.entries == 1 && watch.revisions[0] == seed && updates.entries == 0)
+	resumed.id, err = js.object_watch(&watcher, b, object_scan_entry, object_scan_snapshot, object_scan_done, &resumed,
+		options = {resume_from_revision = seed + 1, auto_recover = true, include_history = true})
+	assert(err == .None && nbio.run_until(&resumed.snapshot) == nil && resumed.entries == 0 && !resumed.done)
 	assert(nats.force_reconnect(&watcher) == .None)
 	for watcher.state != .Reconnecting { assert(nbio.tick(5 * time.Millisecond) == nil) }
 	assert(terminal.done && terminal.err == js.Object_Store_Error(nats.Error.Disconnected))
@@ -107,17 +110,23 @@ object_probe_watch :: proc(endpoint: net.Endpoint) {
 	wait_for_ready(&watcher)
 	live := put(&writer, b, "live")
 	limit := time.tick_add(time.tick_now(), js.DEFAULT_TIMEOUT)
-	for (watch.entries < 4 || updates.entries < 2) && time.tick_diff(time.tick_now(), limit) > 0 {
-		assert(!watch.done && !updates.done && nbio.tick(5 * time.Millisecond) == nil)
+	for (watch.entries < 4 || updates.entries < 2 || resumed.entries < 3) && time.tick_diff(time.tick_now(), limit) > 0 {
+		assert(!watch.done && !updates.done && !resumed.done && nbio.tick(5 * time.Millisecond) == nil)
 	}
 	assert(watch.entries == 4 && watch.deleted == 1 && slice.equal(watch.revisions[:4], []u64{seed, seed + 1, gap, live}))
 	assert(updates.entries == 2 && updates.deleted == 0 && slice.equal(updates.revisions[:2], []u64{gap, live}))
-	for p in ([2]^Object_Scan_Probe{&watch, &updates}) {
+	assert(resumed.entries == 3 && resumed.deleted == 1 && slice.equal(resumed.revisions[:3], []u64{seed + 1, gap, live}))
+	retained: Object_Scan_Probe
+	retained.id, err = js.object_watch(&watcher, b, object_scan_entry, object_scan_snapshot, object_scan_done, &retained,
+		options = {resume_from_revision = gap, updates_only = true})
+	assert(err == .None && nbio.run_until(&retained.snapshot) == nil && !retained.done)
+	assert(retained.entries == 2 && slice.equal(retained.revisions[:2], []u64{gap, live}))
+	for p in ([4]^Object_Scan_Probe{&watch, &updates, &resumed, &retained}) {
 		assert(js.object_scan_stop(&watcher, p.id) == .None)
 		assert(nbio.run_until(&p.done) == nil && p.done && p.err == js.Object_Store_Error(nats.Error.Cancelled))
 		assert(js.object_scan_stop(&watcher, p.id) == .Invalid_Argument)
 	}
-	fmt.println("PASS: Object Watch replays retained gap updates once, filters tombstones and stops exactly once")
+	fmt.println("PASS: Object Watch resumes inclusively, replays reconnect gaps once, filters tombstones and stops exactly once")
 }
 
 object_probe_scan_script :: proc(endpoint: net.Endpoint) {

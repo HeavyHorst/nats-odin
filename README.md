@@ -719,7 +719,11 @@ bucket reclaims its storage.
 objects by default. Concurrent writes can change what the listing sees. An empty
 listing succeeds. `object_watch` emits an initial
 snapshot, calls `on_snapshot` once, and then reports live updates. It can start
-with retained history or report only new updates. Watch includes tombstones
+with retained history or report only new updates. To restart from a saved
+position, set `resume_from_revision` to the first stream revision to include.
+A nonzero revision overrides the history or updates-only start policy. This
+option is an Odin extension for Object Store: nats.go v1.47.0 ignores
+`ResumeFromRevision` on Object Store watches. Watch includes tombstones
 unless `ignore_deletes` is set. Neither operation reads chunks or follows links.
 Use `modified_unix_ns` for the broker timestamp and copy callback data if needed
 after the callback returns.
