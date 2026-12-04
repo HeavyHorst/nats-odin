@@ -200,6 +200,10 @@ integration_kv :: proc(endpoint: net.Endpoint, mode: string) {
 	r = {}
 	assert(js.purge(&c, b, "purge-for-go", kv_written, &r) == .None)
 	kv_wait(&r)
+	r = {}
+	assert(js.put_string(&c, b, "string-for-go", "Grüße\x00Ω", kv_written, &r) == .None)
+	kv_wait(&r)
+	kv_check(&c, b, "string-for-go", {'G', 'r', 0xc3, 0xbc, 0xc3, 0x9f, 'e', 0, 0xce, 0xa9}, revision = r.revision)
 
 	r = {}
 	assert(js.bucket_create(&c, {name = "TEMP", storage = .Memory, ttl = 250 * time.Millisecond}, kv_opened, &r) == .None)
@@ -216,8 +220,8 @@ integration_kv :: proc(endpoint: net.Endpoint, mode: string) {
 	defer delete(large)
 	large[0], large[js.KV_MAX_VALUE - 1] = 255, 1
 	r = {}
-	assert(js.put(&c, b, "bound", large, kv_written, &r) == .Payload_Too_Large && !r.done)
-	assert(js.put(&c, b, "bound", large[:js.KV_MAX_VALUE], kv_written, &r) == .None)
+	assert(js.put_string(&c, b, "bound", transmute(string)large, kv_written, &r) == .Payload_Too_Large && !r.done)
+	assert(js.put_string(&c, b, "bound", transmute(string)large[:js.KV_MAX_VALUE], kv_written, &r) == .None)
 	kv_wait(&r)
 	kv_check(&c, b, "bound", large[:js.KV_MAX_VALUE])
 	fmt.println("PASS: Go KV read/write, CAS races, tombstone races, revision isolation, purge, history, TTL and size limits")

@@ -281,6 +281,9 @@ func main() {
 		if !bytes.Equal(entry.Value(), []byte{10, 0, 255}) {
 			log.Fatalf("Odin put: %v", entry.Value())
 		}
+		if got := must(o.Get(ctx, "string-for-go")).Value(); string(got) != "Grüße\x00Ω" {
+			log.Fatalf("Odin PutString: %q", got)
+		}
 		must(o.Update(ctx, "persist", []byte("updated by Go"), entry.Revision()))
 		for _, key := range []string{"delete-for-go", "purge-for-go"} {
 			if _, err := o.Get(ctx, key); !errors.Is(err, jetstream.ErrKeyNotFound) {

@@ -476,11 +476,13 @@ stream updates.
 
 All operations take a timeout; `create` uses one deadline for its conditional
 publish, marker lookup and conditional retry. Writes return the acknowledged
-revision. A timeout or disconnect can leave a write's outcome unknown. Values,
-timestamps, and error descriptions in callbacks are borrowed; copy them to
-retain them. Start errors never invoke a callback. Core publish permission
-violations are reported through `nats.set_server_error_handler`; a request
-with no correlated reply still expires at its deadline.
+revision. `put_string` stores the string's bytes, including any embedded NUL,
+and uses the same byte limits as `put`. A timeout or disconnect can leave a
+write's outcome unknown. Values, timestamps, and error descriptions in callbacks
+are borrowed; copy them to retain them. Start errors never invoke a callback.
+Core publish permission violations are reported through
+`nats.set_server_error_handler`; a request with no correlated reply still
+expires at its deadline.
 
 Buckets can use file or memory storage, 1–64 retained revisions per key, and a
 bucket TTL.

@@ -385,6 +385,12 @@ put :: proc(c: ^nats.Connection, bucket: Bucket, key: string, value: []byte, han
 	return kv_mutate(c, bucket, key, value, .Put, nil, handler, data, timeout)
 }
 
+// Like put, but stores the string's bytes without text conversion.
+put_string :: proc(c: ^nats.Connection, bucket: Bucket, key, value: string, handler: KV_Write_Handler,
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	return put(c, bucket, key, transmute([]byte)value, handler, data, timeout)
+}
+
 update :: proc(c: ^nats.Connection, bucket: Bucket, key: string, value: []byte, revision: u64, handler: KV_Write_Handler,
 	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
 	return kv_mutate(c, bucket, key, value, .Put, revision, handler, data, timeout)
