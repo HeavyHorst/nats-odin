@@ -219,12 +219,19 @@ treating a short or empty page as the end. A name can appear both in the
 results and in the diagnostics, so don't add their counts to compute the
 next offset. Retry an incomplete page or look up affected entries individually.
 
-The broker sets the page size. A detailed reply larger than the Core receive
-limit (1 MiB) closes the connection with `.Protocol`; changing the offset
-does not lower the page size. For large inventories, use `stream_names` or
-`consumer_names` and retrieve details individually. Use `stream_names` with
-`filter = "orders.eu"` and offset zero to find streams for a subject without
-fetching their configurations. No matches returns an empty page.
+Use `stream_list_names`, `stream_list_all`, `consumer_list_names`, or
+`consumer_list_all` to walk all pages under one deadline. Entries are borrowed
+during the callback. The walk is not a snapshot, and an error can follow
+entries already delivered. An incomplete detail page stops the walk; use
+`management_list_cancel` to stop it yourself.
+
+The broker sets the page size. The automatic detail walkers accept up to 4 MiB
+per active reply, including headers. The name walkers and single-page APIs
+keep the Core limit of 1 MiB. The limit is chosen when Core accepts the frame
+header; an oversized frame closes the connection with `.Protocol`. Changing
+the offset does not lower the page size. If detail pages are too large, list
+names and look up individual entries. Pass `filter = "orders.eu"` to list
+streams for a subject without fetching unrelated configurations.
 
 `consumer_pause` takes an absolute `time.Time`; the broker uses its wall clock
 to decide when delivery resumes. `consumer_resume` clears the pause. Neither
