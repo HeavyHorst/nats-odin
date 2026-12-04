@@ -514,8 +514,9 @@ stream_config_wire :: proc(config: Stream_Config) -> Stream_Config_Wire {
 	return wire
 }
 
-// Request optional deleted sequences and a page of per-subject counts. Pass
-// offset + len(info.state.subjects) for the next page, up to info.total.
+// Request optional deleted sequences and a single page of per-subject counts.
+// The reply is borrowed until handler returns. Use stream_list_subjects to
+// traverse all subject pages, or pass offset + len(info.state.subjects) manually.
 stream_info :: proc(c: ^nats.Connection, stream: string, handler: Stream_Handler, data: rawptr = nil,
 	timeout := DEFAULT_TIMEOUT, route: Route = {}, deleted_details := false, subjects_filter := "", offset := 0) -> (nats.Request_ID, nats.Error) {
 	if !valid_name(stream) || offset < 0 || (subjects_filter == "" && offset != 0) ||
@@ -840,9 +841,7 @@ rpc_until :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []b
 		allocator = context.allocator, confirm_config = confirm_config, upsert_update = upsert_update})
 	when T == Pub_Ack { p.publish_response = publish_retry != nil }
 	when T == Stream_Info { if confirm_config { p.config_payload = slice.clone(payload) } }
-	retry := publish_retry.? or_else Publish_Retry{}
-	id, err := nats.request_until_with_retry(c, subject, payload, deadline, {retry.attempts, retry.wait},
-		proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
+	on_reply := proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
 		p := (^RPC(T))(data)^
 		free((^RPC(T))(data), p.allocator)
 		defer delete(p.expected_stream, p.allocator)
@@ -873,7 +872,7 @@ rpc_until :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []b
 					return
 				}
 			}
-			when T == Stream_Info {
+			when T == Stream_Info || T == Stream_Subjects_Page {
 				// A stream-not-found response can trigger CREATE in an upsert.
 				if p.expected_stream != "" && api_error.err_code == 10059 {
 					a := mem.dynamic_arena_allocator(&arena)
@@ -902,7 +901,15 @@ rpc_until :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []b
 			}
 			p.handler(c, value, nil, p.data)
 		}
-	}, p, headers)
+	}
+	id: nats.Request_ID
+	err: nats.Error
+	when T == Stream_Subjects_Page {
+		id, err = nats.request_until_large_reply(c, subject, payload, deadline, on_reply, p, headers)
+	} else {
+		retry := publish_retry.? or_else Publish_Retry{}
+		id, err = nats.request_until_with_retry(c, subject, payload, deadline, {retry.attempts, retry.wait}, on_reply, p, headers)
+	}
 	if err != .None { delete(p.expected_stream); delete(p.config_payload); free(p) }
 	return id, err
 }
@@ -939,7 +946,9 @@ pub_ack_fields :: proc(body: string, allocator: mem.Allocator) -> (map[string]Bu
 
 @(private)
 decode_response :: proc(data: []byte, value: ^$T, expected_stream: string, allocator: mem.Allocator) -> bool {
-	when T == Streams_Page || T == Consumers_Page {
+	when T == Stream_Subjects_Page {
+		return decode_stream_subjects_page(data, value, expected_stream, allocator)
+	} else when T == Streams_Page || T == Consumers_Page {
 		// Zero is a legitimate offset or total. Maybe distinguishes a missing
 		// field (or null) from an explicit zero or empty array.
 		wire: struct {

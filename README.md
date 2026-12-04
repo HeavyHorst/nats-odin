@@ -253,10 +253,18 @@ oversized configuration returns `Payload_Too_Large` before sending a request.
 There is no fixed subject-count limit. The budget leaves room for repeated
 configuration fields but does not bound broker-generated reply data.
 
-`stream_info` can return deleted sequences and paged counts for a subject
-filter. Advance by the number of subjects returned and stop at `total` or an
-empty page. Pages are not a snapshot if writers are active. Use
-`stream_get_message` with `next_by_subject` to find the first match at or after
+`stream_info` can return deleted sequences and one page of counts for a subject
+filter. Use `stream_list_subjects` to visit counts across all pages under one
+deadline. Pass `>` for all subjects. Subject strings are borrowed, and a
+later page can fail after earlier callbacks have run. The traversal is not a
+snapshot: concurrent writes can change counts or cause misses or duplicates.
+The broker controls page size. Core accepts up to 4 MiB per reply frame while
+the request is active. If the frame header arrives after the deadline, the
+normal 1 MiB limit applies. Exceeding the applicable limit closes the connection
+with `.Protocol`. A frame admitted before the deadline is read to completion
+even if the request times out; its late reply is not delivered. Narrow the filter
+for very large streams.
+Use `stream_get_message` with `next_by_subject` to find the first match at or after
 `sequence`. Set `direct = true` to use Direct Get on an enabled stream; a
 replica may serve stale results, and its response includes broker metadata
 headers. `stream_purge` with `sequence` removes matches strictly before that

@@ -199,6 +199,8 @@ EOF
     timeout 15 "$scratch/odin" jetstream-stream-options "$endpoint"
     (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" ./jetstream)
     timeout 10 "$scratch/go" "$endpoint" stream-options
+    timeout 10 "$scratch/go" "$endpoint" seed-subject-pages
+    timeout 15 "$scratch/odin" jetstream-subject-pages "$endpoint"
     timeout 10 "$scratch/go" "$endpoint"
     timeout 10 "$scratch/odin" jetstream "$endpoint" go-reply
     odin build tools/publish-probe -out:"$scratch/publish-probe"

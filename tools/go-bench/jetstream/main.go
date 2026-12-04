@@ -18,6 +18,24 @@ func main() {
 	c := must(nats.Connect("nats://"+os.Args[1], nats.Timeout(5*time.Second)))
 	defer c.Close()
 	js := must(jetstream.New(c))
+	if len(os.Args) > 2 && os.Args[2] == "seed-subject-pages" {
+		stream := must(js.CreateStream(ctx, jetstream.StreamConfig{
+			Name: "SUBJECT_PAGES", Subjects: []string{"paging.*"}, Storage: jetstream.MemoryStorage,
+		}))
+		for i := 0; i < 100_001; i++ {
+			if err := c.Publish(fmt.Sprintf("paging.%06d", i), nil); err != nil {
+				log.Fatal(err)
+			}
+		}
+		if err := c.FlushWithContext(ctx); err != nil {
+			log.Fatal(err)
+		}
+		info := must(stream.Info(ctx, jetstream.WithSubjectFilter("paging.*")))
+		if len(info.State.Subjects) != 100_001 || info.State.Subjects["paging.100000"] != 1 {
+			log.Fatalf("unexpected subject counts: %d", len(info.State.Subjects))
+		}
+		return
+	}
 	if len(os.Args) > 2 && os.Args[2] == "stream-options" {
 		stream := must(js.Stream(ctx, "PARITY_STREAM"))
 		info := must(stream.Info(ctx, jetstream.WithDeletedDetails(true), jetstream.WithSubjectFilter("parity.hit")))

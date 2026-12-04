@@ -2,9 +2,12 @@ package main
 
 import "../../nats"
 import js "../../jetstream"
+import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:nbio"
 import "core:net"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 
@@ -203,6 +206,22 @@ integration_jetstream_stream_options :: proc(endpoint: net.Endpoint) {
 	}, &r, deleted_details = true, subjects_filter = Hit)
 	assert(err == .None)
 	js_wait(&r)
+	subjects_done := proc(_: ^nats.Connection, err: js.Error, data: rawptr) { js_result(data, err) }
+	for filter in ([2]string{Hit, "parity.absent"}) {
+		r = {}
+		assert(js.stream_list_subjects(&c, Stream, filter, proc(_: ^nats.Connection, subject: string, count: u64, data: rawptr) {
+			r := (^JS_Result)(data)
+			assert(!r.done && r.sequence == 0 && subject == Hit && count == 1)
+			r.sequence += 1
+		}, subjects_done, &r) == .None)
+		js_wait(&r)
+		assert(r.sequence == u64(filter == Hit))
+	}
+	r = {}
+	assert(js.stream_list_subjects(&c, "PARITY_MISSING", ">", proc(_: ^nats.Connection, _: string, _: u64, _: rawptr) {
+		panic("missing stream must not deliver subject counts")
+	}, subjects_done, &r) == .None)
+	js_wait(&r, 10059)
 	publish_result := proc(_: ^nats.Connection, ack: js.Pub_Ack, err: js.Error, data: rawptr) {
 		if err == nil {
 			assert(ack.stream == Stream && !ack.duplicate)
@@ -240,7 +259,7 @@ integration_jetstream_stream_options :: proc(endpoint: net.Endpoint) {
 	}
 	nats.close(&c)
 	assert(nbio.run() == nil)
-	fmt.println("PASS: JetStream upsert, mirror configuration, stream details, Direct Get and bounded purge")
+	fmt.println("PASS: JetStream upsert, mirror configuration, stream details and subject counts, Direct Get and bounded purge")
 }
 
 // Run on a Core-only broker. Observe the fallback on the wire rather than
@@ -332,7 +351,7 @@ integration_jetstream_stream_options_wire :: proc(endpoint: net.Endpoint) {
 	assert(nats.unsubscribe(&c, upsert_sub) == .None)
 	_, err = nats.subscribe(&c, "custom.STREAM.INFO.WIRE", proc(c: ^nats.Connection, msg: nats.Message, _: rawptr) {
 		assert(strings.contains(string(msg.data), `"offset":4`) && strings.contains(string(msg.data), `"subjects_filter":">"`))
-		body := `{"config":{"name":"WIRE"},"state":{"subjects":{"wire.e":19}},"offset":4,"total":5,"limit":4}`
+		body := `{"config":{"name":"WIRE"},"state":{"subjects":{"wire.e":19}},"offset":4,"total":6,"limit":4}`
 		assert(nats.publish(c, msg.reply, transmute([]byte)body) == .None)
 	})
 	assert(err == .None)
@@ -351,11 +370,12 @@ integration_jetstream_stream_options_wire :: proc(endpoint: net.Endpoint) {
 	flush(&c)
 	p = {}
 	_, err = js.stream_info(&c, "WIRE", proc(_: ^nats.Connection, info: js.Stream_Info, e: js.Error, data: rawptr) {
-		assert(e == nil && info.offset == 4 && info.total == 5 && info.limit == 4 && info.state.subjects["wire.e"] == 19)
+		assert(e == nil && info.offset == 4 && info.total == 6 && info.limit == 4 && info.state.subjects["wire.e"] == 19)
 		js_result(data, e)
 	}, &p.result, route = route, subjects_filter = ">", offset = 4)
 	assert(err == .None)
 	js_wait(&p.result)
+	check_stream_subjects_wire(&c, route)
 	p = {}
 	_, err = js.account_info(&c, proc(_: ^nats.Connection, info: js.Account_Info, e: js.Error, data: rawptr) {
 		assert(e == nil && info.reserved_memory == 23 && info.reserved_storage == 42 && info.limits.max_memory == -1 && info.limits.max_streams == 12)
@@ -420,5 +440,127 @@ integration_jetstream_stream_options_wire :: proc(endpoint: net.Endpoint) {
 		else { assert(p.result.err == js.Error(js.Client_Error.Invalid_Response) && direct.reads == 1) }
 	}
 	close(&c)
-	fmt.println("PASS: stream upsert types and shared deadline, source/consumer configuration confirmation, account and pagination decoding, Direct Get metadata")
+	fmt.println("PASS: stream upsert types and shared deadline, source/consumer configuration confirmation, subject traversal and account decoding, Direct Get metadata")
+}
+
+check_stream_subjects_wire :: proc(c: ^nats.Connection, route: js.Route) {
+	First :: string(`{"config":{"name":"SUBJECTS"},"state":{"subjects":{"wire.a":2,"wire.b":3}},"offset":0,"total":4,"limit":3}`)
+	Second :: string(`{"config":{"name":"SUBJECTS"},"state":{"subjects":{"wire.a":4}},"offset":2,"total":4,"limit":3}`)
+	Third :: string(`{"config":{"name":"SUBJECTS"},"state":{"subjects":{"wire.c":18446744073709551615}},"offset":3,"total":4,"limit":3}`)
+	Probe :: struct { pages: [3]string, requests, visits: int, result: JS_Result, hold_first: bool, held: string }
+	p: Probe
+	sub, err := nats.subscribe(c, "custom.STREAM.INFO.SUBJECTS", proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		p := (^Probe)(data)
+		offsets := [3]int{0, 2, 3}
+		index := p.requests
+		p.requests += 1
+		wire: struct { offset: Maybe(int), subjects_filter: string }
+		assert(json.unmarshal(msg.data, &wire, .JSON) == nil)
+		defer delete(wire.subjects_filter)
+		assert(index < len(offsets) && wire.offset.? == offsets[index] && wire.subjects_filter == "wire.*")
+		if p.hold_first && index == 0 { p.held = strings.clone(msg.reply); return }
+		if p.pages[index] != "" { assert(nats.publish(c, msg.reply, transmute([]byte)p.pages[index]) == .None) }
+	}, &p)
+	assert(err == .None)
+	flush(c)
+	on_subject := proc(_: ^nats.Connection, subject: string, count: u64, data: rawptr) {
+		p := (^Probe)(data)
+		assert(!p.result.done)
+		switch p.visits {
+		case 0, 1:
+			assert(subject == "wire.a" && count == 2 || subject == "wire.b" && count == 3)
+			p.result.sequence += count
+		case 2: assert(subject == "wire.a" && count == 4)
+		case 3: assert(subject == "wire.c" && count == max(u64))
+		case: panic("unexpected subject row")
+		}
+		p.visits += 1
+	}
+	on_done := proc(_: ^nats.Connection, err: js.Error, data: rawptr) {
+		r := &(^Probe)(data).result
+		assert(!r.done)
+		r.done, r.err = true, err
+	}
+	assert(js.stream_list_subjects(c, "SUBJECTS", "", on_subject, on_done, &p, route = route) == .Invalid_Argument)
+	assert(!p.result.done)
+	p = {pages = {First, Second, Third}}
+	assert(js.stream_list_subjects(c, "SUBJECTS", "wire.*", on_subject, on_done, &p, route = route) == .None)
+	js_wait(&p.result)
+	flush(c)
+	assert(p.requests == 3 && p.visits == 4 && p.result.sequence == 5)
+	for final_page in ([2]string{
+		`{"config":{"name":"SUBJECTS"},"state":{},"offset":0,"total":0,"limit":0}`,
+		`{"config":{"name":"SUBJECTS"},"state":{},"offset":2,"total":1,"limit":3}`,
+	}) {
+		p = {pages = {First, final_page, ""}}
+		assert(js.stream_list_subjects(c, "SUBJECTS", "wire.*", on_subject, on_done, &p, route = route) == .None)
+		js_wait(&p.result)
+		flush(c)
+		assert(p.requests == 2 && p.visits == 2 && p.result.sequence == 5)
+	}
+	for malformed in ([8]string{
+		`{"config":{"name":"SUBJECTS"},"state":{},"offset":2,"total":4,"limit":3}`,
+		`{"config":{"name":"SUBJECTS"},"state":{"subjects":{"wire.a":4}},"offset":0,"total":4,"limit":3}`,
+		`{"config":{"name":"SUBJECTS"},"state":{"subjects":{"wire.a":4}},"offset":2,"total":4}`,
+		`{"config":{"name":"SUBJECTS"},"state":{"subjects":{"wire.a":4,"wire.b":5}},"offset":2,"total":4,"limit":1}`,
+		`{"config":{"name":"SUBJECTS"},"state":{"subjects":{"wire.a":4,"wire.b":5}},"offset":2,"total":3,"limit":3}`,
+		`{"config":{"name":"SUBJECTS"},"state":{"subjects":{"wire.a":-1}},"offset":2,"total":4,"limit":3}`,
+		`{"config":{"name":"SUBJECTS"},"state":{"subjects":{"wire.a":4,"wire.a":5}},"offset":2,"total":4,"limit":3}`,
+		`{"config":{"name":"OTHER"},"state":{"subjects":{"wire.a":4}},"offset":2,"total":4,"limit":3}`,
+	}) {
+		p = {pages = {First, malformed, ""}}
+		assert(js.stream_list_subjects(c, "SUBJECTS", "wire.*", on_subject, on_done, &p, route = route) == .None)
+		assert(nbio.run_until(&p.result.done) == nil && p.result.err == js.Error(js.Client_Error.Invalid_Response))
+		flush(c)
+		assert(p.requests == 2 && p.visits == 2 && p.result.sequence == 5)
+	}
+	p = {hold_first = true}
+	start := time.tick_now()
+	assert(js.stream_list_subjects(c, "SUBJECTS", "wire.*", on_subject, on_done, &p, 400 * time.Millisecond, route) == .None)
+	for p.held == "" || time.tick_since(start) < 260 * time.Millisecond {
+		assert(nbio.tick(time.Millisecond) == nil && !p.result.done)
+	}
+	assert(nats.publish(c, p.held, transmute([]byte)First) == .None)
+	delete(p.held)
+	assert(nbio.run_until(&p.result.done) == nil && p.result.err == js.Error(nats.Error.Timeout))
+	assert(time.tick_since(start) < 560 * time.Millisecond)
+	flush(c)
+	assert(p.requests == 2 && p.visits == 2)
+	assert(nats.unsubscribe(c, sub) == .None)
+}
+
+integration_jetstream_subject_pages :: proc(endpoint: net.Endpoint) {
+	c: nats.Connection
+	connect(&c, endpoint)
+	defer close(&c)
+	Probe :: struct { seen: [100_001]bool, visits: int, result: JS_Result }
+	p: Probe
+	{
+		// This is the connection's first request. Neither the input strings,
+		// traversal nor the shared inbox may depend on this short-lived arena.
+		arena: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&arena)
+		defer mem.dynamic_arena_destroy(&arena)
+		context.allocator = mem.dynamic_arena_allocator(&arena)
+		assert(js.stream_list_subjects(&c, strings.clone("SUBJECT_PAGES"), strings.clone("paging.*"),
+			proc(_: ^nats.Connection, subject: string, count: u64, data: rawptr) {
+				p := (^Probe)(data)
+				assert(len(subject) == len("paging.000000") && strings.has_prefix(subject, "paging.") && count == 1)
+				i, ok := strconv.parse_int(subject[len("paging."):], 10)
+				assert(ok && i >= 0 && i < len(p.seen) && !p.seen[i])
+				p.seen[i], p.visits = true, p.visits + 1
+			}, proc(_: ^nats.Connection, err: js.Error, data: rawptr) {
+				js_result(&(^Probe)(data).result, err)
+			}, &p, timeout = 8 * time.Second) == .None)
+	}
+	js_wait(&p.result)
+	assert(p.visits == len(p.seen) && p.seen[100_000] && c.state == .Ready)
+	r: JS_Result
+	_, err := js.stream_delete(&c, "SUBJECT_PAGES", proc(_: ^nats.Connection, reply: js.Delete_Result, err: js.Error, data: rawptr) {
+		assert(err == nil && reply.success)
+		js_result(data, err)
+	}, &r)
+	assert(err == .None)
+	js_wait(&r)
+	fmt.println("PASS: 100001 broker subjects across two pages, cold inbox survives caller allocator, connection reusable")
 }

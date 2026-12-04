@@ -26,6 +26,7 @@ main :: proc() {
 	case "jetstream-stored-wire": integration_jetstream_stored_wire(endpoint)
 	case "jetstream-stream-options": integration_jetstream_stream_options(endpoint)
 	case "jetstream-stream-options-wire": integration_jetstream_stream_options_wire(endpoint)
+	case "jetstream-subject-pages": integration_jetstream_subject_pages(endpoint)
 	case "jetstream-pull-script": integration_jetstream_pull_script(endpoint)
 	case "jetstream-push-script": integration_jetstream_push_script(endpoint)
 	case "jetstream-ordered-shutdown": integration_ordered_shutdown(endpoint)
