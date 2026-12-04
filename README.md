@@ -681,19 +681,6 @@ For generated binary payloads, chunk sizes, short reads and EOF conventions:
 NRC_ROOT=/path/to/nrc bash tools/hegel/object/run.sh
 ```
 
-## Micro services
-
-Import `micro` to register a service and up to 16 endpoints on a Core
-connection. `micro.start` subscribes to the standard `$SRV` PING, INFO and
-STATS subjects; `micro.add_endpoint` registers another endpoint. An endpoint
-can respond with bytes, JSON, or standard service-error headers. Keep the
-`Service` at a stable address and use it on the connection's `nbio` thread.
-`micro.stop` removes its subscriptions without draining or closing the shared
-connection. After registration or reconnect, flush before relying on discovery.
-Discovery omits endpoints with a correlated broker permission rejection;
-flush does not acknowledge each subscription individually. Groups and lifecycle
-hooks are not implemented.
-
 ## Test and benchmark
 
 Tested on Linux x86-64 with Odin `dev-2026-10-nightly:84bc3fc`. The scripts start
@@ -715,7 +702,6 @@ bash tools/verify.sh jetstream-replicas
 bash tools/verify.sh kv
 bash tools/verify-route.sh
 bash tools/verify.sh object
-bash tools/verify.sh micro
 bash tools/verify.sh bench
 ```
 

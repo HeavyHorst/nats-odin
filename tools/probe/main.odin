@@ -32,9 +32,6 @@ main :: proc() {
 	case "jetstream-consume-disconnect": integration_jetstream_consume_disconnect(endpoint)
 	case "jetstream-route": integration_jetstream_route(endpoint, os.args[3], os.args[4])
 	case "kv": integration_kv(endpoint, os.args[3])
-	case "micro": integration_micro(endpoint)
-	case "micro-permissions": integration_micro_permissions(endpoint)
-	case "micro-go": integration_micro_go(endpoint)
 	case "object": integration_object(endpoint, os.args[3])
 	case "ws-close":
 		assert(len(os.args) == 4 || len(os.args) == 5)
