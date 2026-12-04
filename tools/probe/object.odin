@@ -37,12 +37,22 @@ object_probe_value :: proc(_: ^nats.Connection, result: js.Object_Result, err: j
 		if r.check_value { assert(result.info.mtime != "" && slice.equal(result.value, r.want)) }
 		else { assert(len(result.value) == 0) }
 		if r.check_metadata {
-			assert(result.info.description == "Go metadata" && result.info.metadata["side"] == "Go")
-			assert(slice.equal(result.info.headers["X-From"], []string{"Go", "second"}))
+			object_probe_check_go_metadata(result.info)
 		}
 		if r.want_description != "" { assert(result.info.description == r.want_description) }
 	} else { assert(result.revision == 0 && result.info.name == "" && len(result.value) == 0) }
 	r.done, r.err, r.revision, r.size, r.chunks, r.deleted = true, err, result.revision, result.info.size, result.info.chunks, result.info.deleted
+}
+
+object_probe_check_go_metadata :: proc(info: js.Object_Info) {
+	assert(info.description == "Go metadata" && len(info.metadata) == 5 && len(info.headers) == 6)
+	assert(info.metadata[""] == "empty key" && slice.equal(info.headers[""], []string{"empty key"}))
+	assert(info.metadata["side"] == "Go" && info.metadata["key\a"] == "control" && info.metadata["key🔑"] == "non-BMP")
+	assert(slice.equal(info.headers["X-From"], []string{"Go", "second"}))
+	assert(slice.equal(info.headers["key\a"], []string{"control", "second"}))
+	assert(slice.equal(info.headers["key🔑"], []string{"non-BMP"}))
+	assert("X-Null" in info.headers && len(info.headers["X-Null"]) == 0)
+	assert("X-Empty" in info.headers && len(info.headers["X-Empty"]) == 0)
 }
 
 object_probe_deleted :: proc(_: ^nats.Connection, err: js.Object_Store_Error, data: rawptr) {
@@ -65,7 +75,7 @@ object_probe_payload :: proc() -> []byte {
 // Both modes use disposable bucket names. For "go", use nats.go v1.47.0 to
 // create default GO_OBJ, then seed:
 // - "path/é.世界 >": object_probe_payload's bytes, default chunk size, description
-//   "Go metadata", metadata {"side":"Go"}, header X-From values "Go", "second".
+//   "Go metadata", with ordinary, control and non-BMP map keys in both maps.
 // - "empty": Put(ObjectMeta{Name: "empty"}, nil); "link": AddLink to the path.
 // - "missing-chunk": PutBytes of the same payload, then purge its chunk subject.
 // - "bad-digest": PutBytes of the same payload, then roll up its metadata with
@@ -125,7 +135,6 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 		object_probe_wait(&r)
 		go_bucket := r.bucket
 		object_probe_go_listing(&c, go_bucket)
-		object_probe_meta_interop(&c, go_bucket, value)
 		r = {want = value, check_value = true, check_metadata = true}
 		assert(js.object_get(&c, go_bucket, "path/é.世界 >", object_probe_value, &r) == .None)
 		object_probe_wait(&r)
@@ -149,6 +158,8 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 		assert(js.object_info(&c, go_bucket, "path/é.世界 >", object_probe_value, &r, show_deleted = true) == .None)
 		object_probe_wait(&r)
 		assert(r.deleted)
+		object_probe_go_listing(&c, go_bucket, path_deleted = true)
+		object_probe_meta_interop(&c, go_bucket, value)
 		r = {}
 		assert(js.object_put(&c, go_bucket, "revive", {9, 8}, object_probe_value, &r) == .None)
 		object_probe_wait(&r)
@@ -319,11 +330,52 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 	object_probe_wait(&r, js.Object_Error.Not_Found)
 	object_probe_allocators(&c)
 	if mode == "local" {
+		object_probe_delete_invalid_metadata(&c, bucket)
 		r = {}
 		assert(js.object_bucket_delete(&c, "ODIN_OBJ", object_probe_deleted, &r) == .None)
 		object_probe_wait(&r)
 	}
 	fmt.println("PASS: Object Store buckets, chunked and empty objects, metadata, tombstones, CAS and partial-write rejection")
+}
+
+object_probe_delete_invalid_metadata :: proc(c: ^nats.Connection, bucket: js.Object_Bucket) {
+	Subject :: "$O.ODIN_OBJ.M.aW52YWxpZA==" // invalid
+	Prefix :: `{"name":"invalid","bucket":"ODIN_OBJ","nuid":"original",`
+	for tail in ([]string{
+		`"headers":{"X-Test":["value",]}}`,
+		`"headers":{"X-Test":42}}`,
+		`"headers":{"X-Test":["first"],"\u0058-Test":["second"]}}`,
+		`"metadata":{"":"first","":"second"}}`,
+		`"size":"0"}`,
+		`"size":18446744073709551616}`,
+		`"chunks":4294967296}`,
+		`"chunks":-1}`,
+		`"deleted":"false"}`,
+		`"mtime":0}`,
+		`"options":{"max_chunk_size":"0"}}`,
+		`"options":{"max_chunk_size":4294967296}}`,
+	}) {
+		body := transmute([]byte)fmt.tprintf("%s%s", Prefix, tail)
+		sequence: u64
+		_, err := js.publish(c, Subject, body, proc(_: ^nats.Connection, ack: js.Pub_Ack, err: js.Error, data: rawptr) {
+			assert(err == nil && ack.sequence > 0)
+			(^u64)(data)^ = ack.sequence
+		}, &sequence, headers = {{"Nats-Rollup", "sub"}}, expected_stream = "OBJ_ODIN_OBJ")
+		assert(err == .None)
+		for sequence == 0 { assert(nbio.tick(time.Millisecond) == nil) }
+
+		r: Object_Probe_Result
+		assert(js.object_delete(c, bucket, "invalid", object_probe_deleted, &r) == .None)
+		object_probe_wait(&r, js.Object_Error.Bad_Object)
+		check := struct { done: bool, body: []byte, revision: u64 }{false, body, sequence}
+		_, err = js.stream_get_message(c, "OBJ_ODIN_OBJ", proc(_: ^nats.Connection, msg: js.Stored_Message, err: js.Error, data: rawptr) {
+			check := (^struct { done: bool, body: []byte, revision: u64 })(data)
+			assert(err == nil && msg.revision == check.revision && slice.equal(msg.value, check.body))
+			check.done = true
+		}, &check, last_by_subject = Subject)
+		assert(err == .None && nbio.run_until(&check.done) == nil && check.done)
+	}
+	fmt.println("PASS: Object Delete rejects invalid metadata without replacing it")
 }
 
 Object_Probe_Meta :: struct {

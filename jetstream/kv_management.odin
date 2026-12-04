@@ -287,6 +287,8 @@ merge_stream_config :: proc(body, changes: string, allocator: mem.Allocator, dup
 
 @(private)
 raw_json_fields :: proc(body: string, allocator: mem.Allocator) -> (map[string]Bucket_Raw_Field, bool) {
+	// parse_value uses the ambient allocator when destroying temporary values.
+	context.allocator = allocator
 	p := json.make_parser(body, .JSON, allocator = allocator)
 	if json.expect_token(&p, .Open_Brace) != nil { return nil, false }
 	fields := make(map[string]Bucket_Raw_Field, allocator)

@@ -8,7 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -43,6 +46,12 @@ func seedRenameOverlap(ctx context.Context, js jetstream.JetStream, bucket jetst
 
 func main() {
 	const name = "path/é.世界 >"
+	const controlKey, nonBMPKey = "key\a", "key🔑"
+	// Go writes this 22 KB key as UTF-8. Escaping each rune as a surrogate
+	// pair would exceed Odin's 64 KiB object metadata limit.
+	largeKey := strings.Repeat("🔑", 5500)
+	goMetadata := map[string]string{"": "empty key", "side": "Go", controlKey: "control", nonBMPKey: "non-BMP", largeKey: "large"}
+	goHeaders := nats.Header{"": {"empty key"}, "X-From": {"Go", "second"}, controlKey: {"control", "second"}, nonBMPKey: {"non-BMP"}, "X-Null": nil, "X-Empty": {}}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	c := must(nats.Connect("nats://" + os.Args[1]))
@@ -116,7 +125,7 @@ func main() {
 			Bucket: "GO_OBJ", Description: "Created by Go", MaxBytes: 8_000_123,
 			Compression: true, Metadata: map[string]string{"fixture": "Go"},
 		}))
-		info := must(bucket.Put(ctx, jetstream.ObjectMeta{Name: name, Description: "Go metadata", Headers: nats.Header{"X-From": {"Go", "second"}}, Metadata: map[string]string{"side": "Go"}}, bytes.NewReader(value)))
+		info := must(bucket.Put(ctx, jetstream.ObjectMeta{Name: name, Description: "Go metadata", Headers: goHeaders, Metadata: goMetadata}, bytes.NewReader(value)))
 		require(info.Chunks == 4, "Go chunks")
 		must(bucket.Put(ctx, jetstream.ObjectMeta{Name: "go-source", Description: "remove me", Metadata: map[string]string{"old": "value"}}, bytes.NewReader(value)))
 		must(bucket.Put(ctx, jetstream.ObjectMeta{Name: "empty"}, nil))
@@ -200,7 +209,21 @@ watchSnapshot:
 	fresh := must(js.ObjectStore(ctx, "NEW_MGMT"))
 	require(must(fresh.Status(ctx)).Description() == "Updated existing bucket", "Go opens Odin upserted bucket")
 	info = must(gb.GetInfo(ctx, name, jetstream.GetObjectInfoShowDeleted()))
-	require(info.Deleted && info.Description == "Go metadata" && info.Metadata["side"] == "Go" && len(info.Headers["X-From"]) == 2, "Go metadata preserved by Odin delete")
+	checkGoTombstone := func(info *jetstream.ObjectInfo) {
+		require(info.Deleted && info.Size == 0 && info.Chunks == 0 && info.Digest == "" && info.Description == "Go metadata", "Go reads Odin tombstone")
+		require(maps.Equal(info.Metadata, goMetadata) && maps.EqualFunc(info.Headers, goHeaders, slices.Equal[[]string]), "Go metadata and header keys preserved by Odin delete")
+		require(info.Headers["X-Null"] == nil && info.Headers["X-Empty"] != nil, "Go null and empty header values remain distinct")
+	}
+	checkGoTombstone(info)
+	foundTombstone := false
+	for _, entry := range must(gb.List(ctx, jetstream.ListObjectsShowDeleted())) {
+		if entry.Name == name {
+			checkGoTombstone(entry)
+			foundTombstone = true
+		}
+	}
+	require(foundTombstone, "Go List sees the Odin tombstone with the original metadata")
+	fmt.Println("PASS: Go reads exact empty, control and large non-BMP keys, and distinct null/empty headers, after Odin Delete")
 	require(bytes.Equal(must(gb.GetBytes(ctx, "revive")), []byte{9, 8}), "Go read the Odin replacement of a tombstone")
 	stream = must(js.Stream(ctx, "OBJ_GO_OBJ"))
 	must(stream.GetLastMsgForSubject(ctx, "$O.GO_OBJ.C.old-revive-id"))

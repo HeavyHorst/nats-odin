@@ -59,6 +59,69 @@ valid_object_meta_key :: proc(key: string) -> bool {
 	return true
 }
 
+@(private) Object_Delete_Maps :: struct { headers, metadata: string }
+
+// Validate types the generic decoder can coerce. Go accepts null for these
+// fields (leaving their zero values), so treat it like omission here.
+@(private)
+parse_object_delete_maps :: proc(body: string, a: mem.Allocator) -> (Object_Delete_Maps, bool) {
+	if !strict_json_tokens(body) { return {}, false }
+	fields, valid := raw_json_fields(body, a)
+	if !valid { return {}, false }
+	for name, field in fields {
+		value := field.value
+		if value == "null" { continue }
+		switch name {
+		case "name", "bucket", "nuid", "mtime", "description", "digest":
+			if value[0] != '"' { return {}, false }
+		case "size":
+			if !valid_object_wire_uint(value, max(u64)) { return {}, false }
+		case "chunks":
+			if !valid_object_wire_uint(value, u64(max(u32))) { return {}, false }
+		case "deleted":
+			if value != "true" && value != "false" { return {}, false }
+		case "headers", "metadata":
+			// Parse members explicitly: the generic JSON value parser does
+			// not store empty keys, so it can miss duplicate empty keys.
+			if _, ok := raw_json_fields(value, a); !ok { return {}, false }
+		case "options":
+			options, ok := raw_json_fields(value, a)
+			if !ok { return {}, false }
+			if chunk_size, present := options["max_chunk_size"]; present && chunk_size.value != "null" &&
+			   !valid_object_wire_uint(chunk_size.value, u64(max(u32))) { return {}, false }
+			if link, present := options["link"]; present && link.value != "null" {
+				link_fields, link_ok := raw_json_fields(link.value, a)
+				if !link_ok { return {}, false }
+				for key in ([2]string{"bucket", "name"}) {
+					if field, found := link_fields[key]; found && field.value != "null" && field.value[0] != '"' { return {}, false }
+				}
+			}
+		}
+	}
+	// These members borrow body; keep only their bytes in the operation arena.
+	return {strings.clone(fields["headers"].member, a), strings.clone(fields["metadata"].member, a)}, true
+}
+
+// Copy validated map members verbatim: a typed round trip can conflate null
+// with [] and inflate a large UTF-8 key past the metadata limit.
+@(private)
+marshal_object_tombstone :: proc(info: Object_Info, maps: Object_Delete_Maps) -> (payload: []byte, err: json.Marshal_Error) {
+	wire := info
+	wire.headers, wire.metadata = nil, nil
+	b := strings.builder_make()
+	defer if err != nil { strings.builder_destroy(&b) }
+	opt: json.Marshal_Options
+	json.marshal_to_builder(&b, wire, &opt) or_return
+	_ = pop(&b.buf) // Replace the closing brace.
+	for member in ([2]string{maps.headers, maps.metadata}) {
+		if member == "" { continue }
+		strings.write_byte(&b, ',')
+		strings.write_string(&b, member)
+	}
+	strings.write_byte(&b, '}')
+	return b.buf[:], nil
+}
+
 @(private) Object_Meta_Update :: struct {
 	handler: Object_Meta_Handler,
 	meta: Object_Meta,

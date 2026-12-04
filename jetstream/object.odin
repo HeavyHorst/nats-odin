@@ -241,6 +241,7 @@ object_delete :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, 
 	count: u32,
 	revision, last_chunk_revision: u64,
 	info: Object_Info,
+	delete_maps: Object_Delete_Maps,
 	value: []byte,
 	arena: mem.Dynamic_Arena,
 	bad_chunk, changed_count: bool,
@@ -340,7 +341,8 @@ on_object_meta :: proc(_: ^nats.Connection, reply: Stored_KV_Response, err: Erro
 		else { finish_object(p, mapped) }
 		return
 	}
-	if parse_err := parse_object_meta(p, reply, &p.info); parse_err != nil { finish_object(p, parse_err); return }
+	delete_maps := &p.delete_maps if p.mode == .Delete else nil
+	if parse_err := parse_object_meta(p, reply, &p.info, delete_maps = delete_maps); parse_err != nil { finish_object(p, parse_err); return }
 	p.revision = reply.message.seq
 	if p.info.deleted && p.mode != .Put && p.mode != .Delete && p.mode != .Link && !p.show_deleted { finish_object(p, Object_Error.Not_Found); return }
 	switch p.mode {
@@ -359,15 +361,22 @@ on_object_meta :: proc(_: ^nats.Connection, reply: Stored_KV_Response, err: Erro
 }
 
 @(private)
-parse_object_meta :: proc(p: ^Object_Operation, reply: Stored_KV_Response, info: ^Object_Info, subject := "", name := "") -> Object_Store_Error {
+parse_object_meta :: proc(p: ^Object_Operation, reply: Stored_KV_Response, info: ^Object_Info, subject := "", name := "",
+	delete_maps: ^Object_Delete_Maps = nil) -> Object_Store_Error {
 	m := reply.message
 	if m.subject != (p.meta_subject if subject == "" else subject) || m.time == "" { return Client_Error.Invalid_Response }
 	if len(m.data) > ((OBJECT_MAX_META + 2) / 3) * 4 { return nats.Error.Payload_Too_Large }
 	payload, decode_err := base64.decode(m.data)
 	defer delete(payload)
 	if len(payload) > OBJECT_MAX_META { return nats.Error.Payload_Too_Large }
+	if decode_err != nil { return Object_Error.Bad_Object }
 	a := mem.dynamic_arena_allocator(&p.arena)
-	if decode_err != nil || json.unmarshal(payload, info, .JSON, a) != nil || info.name != (p.name if name == "" else name) || !valid_object_info(info^, p.bucket, a) {
+	if delete_maps != nil {
+		maps, valid := parse_object_delete_maps(string(payload), a)
+		if !valid { return Object_Error.Bad_Object }
+		delete_maps^ = maps
+	}
+	if json.unmarshal(payload, info, .JSON, a) != nil || info.name != (p.name if name == "" else name) || !valid_object_info(info^, p.bucket, a) {
 		return Object_Error.Bad_Object
 	}
 	info.mtime = strings.clone(m.time, a)
@@ -447,7 +456,10 @@ put_object_chunk :: proc(p: ^Object_Operation) {
 @(private)
 start_object_commit :: proc(p: ^Object_Operation) {
 	p.info.mtime = OBJECT_ZERO_TIME
-	payload, json_err := json.marshal(p.info)
+	payload: []byte
+	json_err: json.Marshal_Error
+	if p.mode == .Delete { payload, json_err = marshal_object_tombstone(p.info, p.delete_maps) }
+	else { payload, json_err = json.marshal(p.info) }
 	defer delete(payload)
 	if json_err != nil { finish_object(p, Object_Error.Bad_Object); return }
 	if len(payload) > OBJECT_MAX_META { finish_object(p, nats.Error.Payload_Too_Large); return }

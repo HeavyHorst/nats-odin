@@ -25,7 +25,7 @@ object_scan_entry :: proc(_: ^nats.Connection, e: js.Object_Scan_Entry, data: ra
 	p.entries += 1
 	if e.info.deleted { p.deleted += 1 }
 	if e.info.name == "path/é.世界 >" {
-		assert(e.info.metadata["side"] == "Go" && len(e.info.headers["X-From"]) == 2)
+		object_probe_check_go_metadata(e.info)
 		p.go_header += 1
 	}
 	if e.info.name == "link" {
@@ -46,12 +46,14 @@ object_scan_done :: proc(_: ^nats.Connection, err: js.Object_Store_Error, data: 
 	p.done, p.err = true, err
 }
 
-object_probe_go_listing :: proc(c: ^nats.Connection, b: js.Object_Bucket) {
+object_probe_go_listing :: proc(c: ^nats.Connection, b: js.Object_Bucket, path_deleted := false) {
 	for show in ([2]bool{false, true}) {
 		p: Object_Scan_Probe
 		_, err := js.object_list(c, b, object_scan_entry, object_scan_done, &p, show_deleted = show)
 		assert(err == .None && nbio.run_until(&p.done) == nil && p.done && p.err == nil)
-		assert(p.entries == (12 if show else 11) && p.deleted == int(show) && p.go_header == 1 && p.go_link == 1,
+		deleted := int(show) * (1 + int(path_deleted))
+		assert(p.entries == (12 if show else 11 - int(path_deleted)) && p.deleted == deleted &&
+			p.go_header == int(show || !path_deleted) && p.go_link == 1,
 			fmt.tprintf("Go inventory: %v", p))
 	}
 	fmt.println("PASS: Odin lists Go metadata, Unicode names, links and optional tombstones without reading chunks")
