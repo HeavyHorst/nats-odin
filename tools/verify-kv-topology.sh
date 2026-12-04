@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run KV topology, permissions, and Go interoperability against loopback NATS.
 # Usage: NATS_SERVER=/path/to/nats-server NATS_PORT=7260 bash tools/verify-kv-topology.sh
-# Uses five consecutive ports starting at NATS_PORT.
+# Uses six consecutive ports starting at NATS_PORT.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -76,3 +76,11 @@ timeout 15 "$scratch/go" "$leaf_endpoint" topology-external-go domain
 timeout 20 "$scratch/odin" kv "$leaf_endpoint" topology-domain
 timeout 15 "$scratch/go" "$hub_endpoint" topology-origin-verify
 timeout 15 "$scratch/go" "$leaf_endpoint" topology-target-verify
+
+wire_port=$((port + 5))
+python3 tools/kv_topology_peer.py "$wire_port" >"$scratch/wire.log" 2>&1 &
+wire_pid=$!
+pids+=("$wire_pid")
+wait_for_log LISTENING "$scratch/wire.log" "$wire_pid"
+timeout 10 "$scratch/odin" kv "127.0.0.1:$wire_port" topology-script
+wait "$wire_pid"

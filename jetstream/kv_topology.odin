@@ -32,6 +32,7 @@ Stream_Origin :: struct {
 
 @(private)
 valid_kv_origins :: proc(config: Bucket_Config) -> bool {
+	if config.clear_sources && (config.mirror != nil || len(config.sources) != 0) { return false }
 	if mirror, exists := config.mirror.?; exists {
 		return len(config.sources) == 0 && valid_kv_origin(mirror, config.name)
 	}
@@ -150,32 +151,34 @@ kv_edge_namespace :: proc(edge: Stream_Origin, stored: string) -> (string, bool)
 }
 
 // These wire edges initially use the nominal origin name. The preflight
-// rebases them to the actual subject namespace before sending STREAM.CREATE.
+// rebases them to the actual subject namespace before sending CREATE or UPDATE.
 @(private)
-kv_topology_config :: proc(config: Bucket_Config) -> (topology: KV_Topology) {
-	make_origin :: proc(origin: KV_Origin, dest: string, mirror: bool) -> (edge: Stream_Origin) {
-		edge = {name = fmt.tprintf("KV_%s", origin.bucket), opt_start_seq = origin.start_revision,
-			opt_start_time = origin.start_time, external = origin.external}
-		if origin.domain != "" { edge.external = Stream_External{api = fmt.tprintf("$JS.%s.API", origin.domain)} }
+kv_topology_config :: proc(config: Bucket_Config, allocator: mem.Allocator) -> (topology: KV_Topology) {
+	make_origin :: proc(origin: KV_Origin, dest: string, mirror: bool, a: mem.Allocator) -> (edge: Stream_Origin) {
+		edge = {name = fmt.aprintf("KV_%s", origin.bucket, allocator = a), opt_start_seq = origin.start_revision,
+			opt_start_time = strings.clone(origin.start_time, a)}
+		if ext, set := origin.external.?; set { edge.external = Stream_External{strings.clone(ext.api, a), strings.clone(ext.deliver, a)} }
+		if origin.domain != "" { edge.external = Stream_External{api = fmt.aprintf("$JS.%s.API", origin.domain, allocator = a)} }
 		if !mirror || origin.rewrite_subjects {
 			filter := origin.filter if origin.filter != "" else ">"
-			edge.subject_transforms = make([]Stream_Subject_Transform, 1, context.temp_allocator)
-			edge.subject_transforms[0] = {fmt.tprintf("$KV.%s.%s", origin.bucket, filter), kv_source_dest(dest, filter, context.temp_allocator)}
+			edge.subject_transforms = make([]Stream_Subject_Transform, 1, a)
+			edge.subject_transforms[0] = {fmt.aprintf("$KV.%s.%s", origin.bucket, filter, allocator = a), kv_source_dest(dest, filter, a)}
 		} else if origin.filter != "" {
-			edge.filter_subject = fmt.tprintf("$KV.%s.%s", origin.bucket, origin.filter)
+			edge.filter_subject = fmt.aprintf("$KV.%s.%s", origin.bucket, origin.filter, allocator = a)
 		}
 		return
 	}
-	if origin, exists := config.mirror.?; exists { topology.mirror = make_origin(origin, config.name, true) }
+	if origin, exists := config.mirror.?; exists { topology.mirror = make_origin(origin, config.name, true, allocator) }
 	if len(config.sources) != 0 {
-		topology.sources = make([]Stream_Origin, len(config.sources), context.temp_allocator)
-		for origin, i in config.sources { topology.sources[i] = make_origin(origin, config.name, false) }
+		topology.sources = make([]Stream_Origin, len(config.sources), allocator)
+		for origin, i in config.sources { topology.sources[i] = make_origin(origin, config.name, false, allocator) }
 	}
 	return
 }
 
 @(private) KV_Origin_Frame :: struct {
 	bucket: Bucket,
+	created: Maybe(string), // nil only for a root without existing stream INFO.
 	edges: []Stream_Origin,
 	index: int,
 	mirror, remote: bool,
@@ -194,27 +197,28 @@ kv_topology_config :: proc(config: Bucket_Config) -> (topology: KV_Topology) {
 }
 
 // Resolve each path bottom-up, using one deadline for destination and origin
-// operations. Stream names are scoped to their reachable API endpoint.
+// operations. Route prefixes can alias the same broker stream.
 @(private)
 check_kv_origins :: proc(c: ^nats.Connection, target: Bucket, topology: KV_Topology,
-	deadline: time.Tick, done: KV_Origin_Done, data: rawptr, build := false) -> Error {
+	deadline: time.Tick, done: KV_Origin_Done, data: rawptr, build := false, created: Maybe(string) = nil) -> Error {
 	p := new_clone(KV_Origin_Check{deadline = deadline, build = build, done = done, data = data, allocator = context.allocator})
 	mem.dynamic_arena_init(&p.arena, block_size = 4096)
 	// A custom destination endpoint may itself be an account import. Do
 	// not resolve an origin's account-relative API from that connection.
-	push_kv_origin(p, target, topology, target.route.length != 0)
+	push_kv_origin(p, target, topology, target.route.length != 0, created)
 	err := request_kv_origin(c, p)
 	if err != nil { free_kv_origin_check(p) }
 	return err
 }
 
 @(private)
-push_kv_origin :: proc(p: ^KV_Origin_Check, bucket: Bucket, topology: KV_Topology, remote: bool) {
+push_kv_origin :: proc(p: ^KV_Origin_Check, bucket: Bucket, topology: KV_Topology, remote: bool, created: Maybe(string)) {
 	a := mem.dynamic_arena_allocator(&p.arena)
 	edges := topology.sources
 	mirror, mirrored := topology.mirror.?
 	if mirrored { edges = {mirror} }
 	f := new_clone(KV_Origin_Frame{bucket = bucket, edges = make([]Stream_Origin, len(edges), a), mirror = mirrored, remote = remote}, a)
+	if stamp, known := created.?; known { f.created = strings.clone(stamp, a) }
 	for edge, i in edges {
 		out := &f.edges[i]
 		out^ = edge
@@ -257,6 +261,16 @@ request_kv_origin :: proc(c: ^nats.Connection, p: ^KV_Origin_Check) -> Error {
 	return err if err != .None else nil
 }
 
+// STREAM.INFO does not expose a universal stream ID. For same-named streams
+// seen via different routes, require distinct broker creation timestamps.
+// Equal timestamps (including collisions) or missing/noncanonical timestamps
+// are ambiguous and fail closed. NATS emits creation timestamps in UTC.
+@(private)
+valid_kv_identity_time :: proc(stamp: string) -> bool {
+	return valid_rfc3339_nano(stamp) && strings.has_suffix(stamp, "Z") && stamp != "0001-01-01T00:00:00Z" &&
+		(len(stamp) == 20 || stamp[len(stamp) - 2] != '0') // Go's RFC3339Nano trims fractional trailing zeros.
+}
+
 @(private)
 on_kv_origin :: proc(c: ^nats.Connection, info: Stream_Info, err: Error, data: rawptr) {
 	p := (^KV_Origin_Check)(data)
@@ -270,10 +284,18 @@ on_kv_origin :: proc(c: ^nats.Connection, info: Stream_Info, err: Error, data: r
 	name_len := copy(name[:], f.edges[f.index].name[3:])
 	b, valid := bucket_from_info(info, name, name_len)
 	if !valid { finish_kv_origins(c, p, KV_Error.Bad_Bucket); return }
+	for ancestor in p.stack[:p.depth] {
+		stamp, exists := ancestor.created.?
+		if !exists || ancestor.bucket.name_len != name_len || ancestor.bucket.name_bytes != name { continue }
+		if stamp == info.created || !valid_kv_identity_time(stamp) || !valid_kv_identity_time(info.created) {
+			finish_kv_origins(c, p, KV_Error.Bad_Bucket)
+			return
+		}
+	}
 	route, remote, _ := kv_edge_route(f)
 	b.route = route
 	if info.config.mirror != nil || len(info.config.sources) != 0 {
-		push_kv_origin(p, b, {info.config.mirror, info.config.sources}, remote)
+		push_kv_origin(p, b, {info.config.mirror, info.config.sources}, remote, info.created)
 	} else {
 		// Complete this edge, then unwind any fully resolved ancestors.
 		for p.depth > 0 {

@@ -32,8 +32,9 @@ Bucket_Config :: struct {
 	metadata: Maybe(map[string]string), // Replaces application metadata; an empty map clears it.
 	limit_marker_ttl: Maybe(time.Duration), // Positive enables message TTLs; zero clears just the marker TTL.
 	allow_msg_ttl: Maybe(bool), // Explicit opt-in without markers; once enabled, cannot be disabled.
-	mirror: Maybe(KV_Origin), // Creation only. Writes issued through the mirror target its origin.
-	sources: []KV_Origin, // Creation only. Source messages are rewritten to this bucket's key subjects.
+	mirror: Maybe(KV_Origin), // Creation only (including upsert of a missing bucket). Writes target the origin.
+	sources: []KV_Origin, // Nonempty replaces the source list; source messages are rewritten to this bucket's key subjects.
+	clear_sources: bool, // Clear all sources on update. With neither sources nor clear_sources, keep existing sources.
 }
 
 // Copyable handle; owns its name and does not retain a Connection.
@@ -70,39 +71,13 @@ bucket_create :: proc(c: ^nats.Connection, config: Bucket_Config, handler: Bucke
 	p := Bucket_Open{handler = handler, data = data, allocator = context.allocator, route = route}
 	p.name_len = copy(p.name[:], config.name)
 	wire := bucket_config_wire(config)
-	topology := kv_topology_config(config)
+	topology := kv_topology_config(config, context.temp_allocator)
 	payload, err := bucket_create_payload(wire, config.name, topology.mirror != nil)
 	if err != nil { return .Invalid_Argument }
-	check_ttl := wire.allow_msg_ttl.? or_else false
-	if topology.mirror == nil && len(topology.sources) == 0 {
-		defer delete(payload)
-		return start_bucket_config_request(c, p, payload, deadline, "CREATE", check_ttl)
-	}
-	Pending :: struct { target: Bucket_Open, payload: []byte, deadline: time.Tick, check_ttl: bool }
-	pending := new_clone(Pending{p, payload, deadline, check_ttl})
-	start_err := check_kv_origins(c, Bucket{name_bytes = p.name, name_len = p.name_len, route = route}, topology, deadline,
-		proc(c: ^nats.Connection, _: Bucket, topology: KV_Topology, err: Error, data: rawptr) {
-		p := (^Pending)(data)
-		defer free(p, p.target.allocator)
-		defer delete(p.payload, p.target.allocator)
-		result := err
-		if result == nil {
-			fields, marshal_err := json.marshal(topology)
-			defer delete(fields)
-			if marshal_err != nil { result = nats.Error.Invalid_Argument }
-			else {
-				payload := fmt.aprintf("%s,%s", string(p.payload[:len(p.payload) - 1]), string(fields[1:]))
-				defer delete(payload)
-				if next := start_bucket_config_request(c, p.target, transmute([]byte)payload, p.deadline, "CREATE", p.check_ttl); next != .None { result = next }
-			}
-		}
-		if result != nil { p.target.handler(c, {}, result, p.target.data) }
-	}, pending, build = true)
-	if start_err == nil { return .None }
-	delete(payload)
-	free(pending)
+	defer delete(payload)
+	start_err := start_bucket_create_request(c, p, payload, topology, deadline, wire.allow_msg_ttl.? or_else false)
 	if err, ok := start_err.(nats.Error); ok { return err }
-	return .Invalid_Argument
+	return .None if start_err == nil else .Invalid_Argument
 }
 
 @(private)
@@ -164,7 +139,7 @@ on_bucket_info :: proc(c: ^nats.Connection, info: Stream_Info, err: Error, data:
 				p := (^Bucket_Open)(data)
 				p.bucket = bucket
 				finish_bucket_open(c, err, p)
-			}, p); start_err != nil {
+			}, p, created = info.created); start_err != nil {
 			finish_bucket_open(c, start_err, p)
 		}
 		return

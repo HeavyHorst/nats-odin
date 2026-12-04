@@ -56,6 +56,10 @@ func main() {
 		if _, err := kv.Get(ctx, "local"); !errors.Is(err, jetstream.ErrKeyNotFound) {
 			log.Fatalf("source unexpectedly wrote back to origin: %v", err)
 		}
+		// The Odin process has completed the same-name source UPDATE. Seed a
+		// new revision now so retained destination data cannot satisfy the check.
+		remoteSource := must(js.KeyValue(ctx, "REMOTE_SOURCE"))
+		must(remoteSource.Put(ctx, "after.update", []byte{27}))
 		fmt.Println("PASS: Go verified Odin external mirror CAS and source-local writes")
 	case "topology-target-verify":
 		// Watch addresses this mirror specifically. Go Direct Get can be
@@ -75,7 +79,27 @@ func main() {
 		if e := must(source.Get(ctx, "local")); !bytes.Equal(e.Value(), []byte{24}) {
 			log.Fatalf("Odin external source: %v", e)
 		}
-		fmt.Println("PASS: Go watched Odin-created external mirror and read external source")
+		sameName := must(js.KeyValue(ctx, "REMOTE_SOURCE"))
+		sameNameWatch := must(sameName.Watch(ctx, "after.update"))
+		defer sameNameWatch.Stop()
+		for {
+			select {
+			case e, ok := <-sameNameWatch.Updates():
+				if !ok {
+					log.Fatal("same-name source watch closed before replication")
+				}
+				if e == nil {
+					continue // Initial snapshot may finish before the new key arrives.
+				}
+				if e.Key() != "after.update" || !bytes.Equal(e.Value(), []byte{27}) {
+					log.Fatalf("same-name source after Odin UPDATE: %v", e)
+				}
+				fmt.Println("PASS: Go watched the external mirror and fresh replication after the same-name source UPDATE")
+				return
+			case <-ctx.Done():
+				log.Fatal(ctx.Err())
+			}
+		}
 	case "topology-local-go":
 		origin := must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "GO_TOPO_ORIGIN", Storage: jetstream.MemoryStorage, History: 4}))
 		must(origin.Put(ctx, "one.first", []byte{31}))

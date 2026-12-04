@@ -494,9 +494,13 @@ all). A newer write on the same key is preserved; the cleanup is not atomic.
 Use `bucket_create` with `mirror` or `sources`. A mirror reads and watches its
 copy and sends writes to its writable origin; replication
 can lag the acknowledged write. A sourced bucket rewrites imported keys under
-its own prefix and accepts local writes. Topology setup is create-only: omit it
-on update to retain it. Chained origins and key-preserving mirror transforms
-are supported, including filters that do not rewrite the subject.
+its own prefix and accepts local writes. Create and upsert of a missing bucket
+accept mirror or source topology. On update, omit `sources` to retain the
+current list, supply a nonempty list to replace it, or set `clear_sources` to
+remove all source links. Updating the source list does not itself purge entries;
+incoming replication can still apply retention limits or roll up prior revisions
+of the same key. An existing mirror's topology cannot be changed. Chained origins
+and key-preserving mirror transforms are supported, including filter-only transforms.
 `KV_Origin.external` or `domain` selects an external origin;
 use the default destination route. Configure the broker routes and allow
 `STREAM.INFO` for every origin, plus a publish route for external mirror writes.

@@ -21,7 +21,7 @@ Bucket_Status :: struct {
 }
 Bucket_Status_Handler :: #type proc(c: ^nats.Connection, status: Bucket_Status, err: Error, data: rawptr)
 
-// Fetch fresh status for an ordinary KV bucket. Strings and metadata are borrowed
+// Fetch fresh status for a KV bucket. Strings and metadata are borrowed
 // until the callback returns. An invalid name fails without invoking the callback.
 bucket_status :: proc(c: ^nats.Connection, name: string, handler: Bucket_Status_Handler, data: rawptr = nil,
 	timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
@@ -33,20 +33,26 @@ bucket_status :: proc(c: ^nats.Connection, name: string, handler: Bucket_Status_
 // for omitted limits. Storage is immutable: pass the bucket's existing storage
 // type. Lowering limits can remove stored revisions. Unset advanced options
 // and unexposed stream settings are retained. A positive TTL can shorten the duplicate window.
+// A nonempty source list replaces the old list; clear_sources stops all sources.
+// Changing source links does not purge directly, but incoming replication can
+// trigger retention limits or roll up a key's history. Omitting both keeps the existing topology.
+// A same-named ancestor reached by another API prefix must have a distinct
+// broker creation timestamp; ambiguous identities fail with Bad_Bucket.
+// Mirrors cannot be added, replaced or cleared by update.
 // Use the returned handle or reopen the bucket; older handles retain their
 // cached value-size limit, read mode and message TTL opt-in. Serialize stream configuration changes
 // and deletion/recreation: the broker does not provide a conditional UPDATE.
 bucket_update :: proc(c: ^nats.Connection, config: Bucket_Config, handler: Bucket_Handler, data: rawptr = nil,
 	timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
-	if handler == nil || config.mirror != nil || len(config.sources) != 0 { return .Invalid_Argument }
+	if handler == nil || config.mirror != nil { return .Invalid_Argument }
 	return start_bucket_management(c, config, handler, nil, data, timeout, false, route)
 }
 
-// As bucket_update, but create with bucket_create defaults on Stream Not Found.
+// As bucket_update, but create with bucket_create defaults and topology on Stream Not Found.
 // A conflicting concurrent create is reported, not retried as a replacement.
 bucket_create_or_update :: proc(c: ^nats.Connection, config: Bucket_Config, handler: Bucket_Handler, data: rawptr = nil,
 	timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
-	if handler == nil || config.mirror != nil || len(config.sources) != 0 { return .Invalid_Argument }
+	if handler == nil { return .Invalid_Argument }
 	return start_bucket_management(c, config, handler, nil, data, timeout, true, route)
 }
 
@@ -54,6 +60,8 @@ bucket_create_or_update :: proc(c: ^nats.Connection, config: Bucket_Config, hand
 	target: Bucket_Open,
 	status: Bucket_Status_Handler,
 	changes, create_payload: []byte,
+	topology: KV_Topology,
+	replace_sources: bool,
 	ttl: time.Duration,
 	allow_msg_ttl: Maybe(bool),
 	deadline: time.Tick,
@@ -83,6 +91,41 @@ bucket_create_payload :: proc(options: Stream_Config_Wire, name: string, mirror 
 	if wire.max_age > 0 { wire.duplicate_window = min(wire.max_age, 2 * time.Minute) }
 	wire.discard, wire.allow_rollup_hdrs, wire.deny_delete, wire.allow_direct = "new", true, true, true
 	return json.marshal(wire)
+}
+
+@(private)
+start_bucket_create_request :: proc(c: ^nats.Connection, target: Bucket_Open, payload: []byte, topology: KV_Topology,
+	deadline: time.Tick, check_ttl: bool) -> Error {
+	if topology.mirror == nil && len(topology.sources) == 0 {
+		err := start_bucket_config_request(c, target, payload, deadline, "CREATE", check_ttl)
+		return err if err != .None else nil
+	}
+	Pending :: struct { target: Bucket_Open, payload: []byte, deadline: time.Tick, check_ttl: bool }
+	p := new_clone(Pending{target, slice.clone(payload), deadline, check_ttl})
+	start_err := check_kv_origins(c, Bucket{name_bytes = target.name, name_len = target.name_len, route = target.route}, topology, deadline,
+		proc(c: ^nats.Connection, _: Bucket, topology: KV_Topology, err: Error, data: rawptr) {
+			p := (^Pending)(data)
+			defer free(p, p.target.allocator)
+			defer delete(p.payload, p.target.allocator)
+			result := err
+			if result == nil {
+				payload, marshal_err := bucket_add_topology(p.payload, topology)
+				defer delete(payload)
+				if marshal_err != nil { result = nats.Error.Invalid_Argument }
+				else if next := start_bucket_config_request(c, p.target, payload, p.deadline, "CREATE", p.check_ttl); next != .None { result = next }
+			}
+			if result != nil { p.target.handler(c, {}, result, p.target.data) }
+		}, p, build = true)
+	if start_err != nil { delete(p.payload); free(p) }
+	return start_err
+}
+
+@(private)
+bucket_add_topology :: proc(base: []byte, topology: any, allocator := context.allocator) -> ([]byte, json.Marshal_Error) {
+	fields, err := json.marshal(topology)
+	defer delete(fields)
+	if err != nil { return nil, err }
+	return transmute([]byte)fmt.aprintf("%s,%s", string(base[:len(base) - 1]), string(fields[1:]), allocator = allocator), nil
 }
 
 // Older brokers ignore unknown fields. Probe the JetStream API level before
@@ -135,12 +178,14 @@ start_bucket_management :: proc(c: ^nats.Connection, config: Bucket_Config, hand
 		pending.changes, marshal_err = json.marshal(wire)
 		if marshal_err != nil { return .Invalid_Argument }
 		if create_missing {
-			pending.create_payload, marshal_err = bucket_create_payload(wire, config.name)
+			pending.create_payload, marshal_err = bucket_create_payload(wire, config.name, config.mirror != nil)
 			if marshal_err != nil { delete(pending.changes); return .Invalid_Argument }
 		}
 	}
 	p := new_clone(pending)
 	mem.dynamic_arena_init(&p.arena, block_size = 4096)
+	p.topology = kv_topology_config(config, mem.dynamic_arena_allocator(&p.arena))
+	p.replace_sources = len(config.sources) != 0 || config.clear_sources
 	_, err := nats.request_until(c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.INFO.KV_%s", config.name), nil,
 		p.deadline, on_bucket_management_info, p)
 	if err != .None { free_bucket_management(p) }
@@ -171,8 +216,8 @@ on_bucket_management_info :: proc(c: ^nats.Connection, msg: nats.Message, err: n
 	}
 	if api, found := response.error.?; found {
 		if api.err_code == 10059 && p.create_payload != nil {
-			start_err := start_bucket_config_request(c, p.target, p.create_payload, p.deadline, "CREATE", p.allow_msg_ttl.? or_else false)
-			if start_err != .None { fail_bucket_management(c, p, start_err) }
+			start_err := start_bucket_create_request(c, p.target, p.create_payload, p.topology, p.deadline, p.allow_msg_ttl.? or_else false)
+			if start_err != nil { fail_bucket_management(c, p, start_err) }
 		} else { fail_bucket_management(c, p, kv_error(api)) }
 		return
 	}
@@ -186,17 +231,25 @@ on_bucket_management_info :: proc(c: ^nats.Connection, msg: nats.Message, err: n
 		fail_bucket_management(c, p, KV_Error.Bad_Bucket)
 		return
 	}
-	if info.config.mirror != nil || len(info.config.sources) != 0 {
+	if p.topology.mirror != nil || (p.replace_sources && info.config.mirror != nil) {
+		fail_bucket_management(c, p, nats.Error.Invalid_Argument)
+		return
+	}
+	topology := KV_Topology{info.config.mirror, info.config.sources}
+	// Check the topology that will remain. Removing an edge must not depend
+	// on INFO access to an origin that may already have been deleted.
+	if p.replace_sources { topology = p.topology }
+	if topology.mirror != nil || len(topology.sources) != 0 {
 		bucket.route = p.target.route
 		p.info = info
 		p.body = slice.clone(msg.data, allocator)
-		if start_err := check_kv_origins(c, bucket, {info.config.mirror, info.config.sources}, p.deadline,
-			proc(c: ^nats.Connection, _: Bucket, _: KV_Topology, err: Error, data: rawptr) {
+		if start_err := check_kv_origins(c, bucket, topology, p.deadline,
+			proc(c: ^nats.Connection, _: Bucket, topology: KV_Topology, err: Error, data: rawptr) {
 				p := (^Bucket_Management)(data)
 				defer free_bucket_management(p)
 				if err != nil { fail_bucket_management(c, p, err); return }
-				finish_bucket_management_info(c, p, p.info, p.body)
-			}, p); start_err != nil { fail_bucket_management(c, p, start_err) }
+				finish_bucket_management_info(c, p, p.info, p.body, topology.sources)
+			}, p, build = p.replace_sources, created = info.created); start_err != nil { fail_bucket_management(c, p, start_err) }
 		else { handed_off = true }
 		return
 	}
@@ -204,7 +257,8 @@ on_bucket_management_info :: proc(c: ^nats.Connection, msg: nats.Message, err: n
 }
 
 @(private)
-finish_bucket_management_info :: proc(c: ^nats.Connection, p: ^Bucket_Management, info: Stream_Info, body: []byte) {
+finish_bucket_management_info :: proc(c: ^nats.Connection, p: ^Bucket_Management, info: Stream_Info, body: []byte,
+	sources: []Stream_Origin = nil) {
 	allocator := mem.dynamic_arena_allocator(&p.arena)
 	name := string(p.target.name[:p.target.name_len])
 	w := info.config
@@ -230,7 +284,15 @@ finish_bucket_management_info :: proc(c: ^nats.Connection, p: ^Bucket_Management
 	}
 	if w.duplicate_window < 0 { fail_bucket_management(c, p, Client_Error.Invalid_Response); return }
 	window := min(w.duplicate_window, p.ttl) if p.ttl > 0 else w.duplicate_window
-	payload, valid := merge_stream_config(string(body), string(p.changes), allocator, window)
+	changes := p.changes
+	if p.replace_sources {
+		// No omitempty: an empty array replaces the old list rather than
+		// letting the merge carry it forward from INFO.
+		marshal_err: json.Marshal_Error
+		changes, marshal_err = bucket_add_topology(changes, struct { sources: []Stream_Origin }{sources}, allocator)
+		if marshal_err != nil { fail_bucket_management(c, p, nats.Error.Invalid_Argument); return }
+	}
+	payload, valid := merge_stream_config(string(body), string(changes), allocator, window)
 	if !valid { fail_bucket_management(c, p, Client_Error.Invalid_Response); return }
 	check_ttl := !w.allow_msg_ttl && (p.allow_msg_ttl.? or_else false)
 	start_err := start_bucket_config_request(c, p.target, payload, p.deadline, "UPDATE", check_ttl)

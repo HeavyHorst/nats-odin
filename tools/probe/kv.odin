@@ -61,6 +61,7 @@ kv_check :: proc(c: ^nats.Connection, bucket: js.Bucket, key: string, expect: []
 integration_kv :: proc(endpoint: net.Endpoint, mode: string) {
 	if mode == "errors" { kv_error_paths(endpoint); return }
 	if mode == "scan-script" { kv_scripted_scans(endpoint); return }
+	if mode == "topology-script" { kv_scripted_topology_management(endpoint); return }
 	if mode == "recover" { integration_kv_recover(endpoint); return }
 	if mode == "config" { integration_kv_config(endpoint); return }
 	if mode == "config-replicas" { integration_kv_config(endpoint, "odin-replica-probe", "kv-eligible"); return }

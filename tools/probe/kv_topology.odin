@@ -2,6 +2,7 @@ package main
 
 import js "../../jetstream"
 import "../../nats"
+import "core:encoding/json"
 import "core:fmt"
 import "core:nbio"
 import "core:net"
@@ -57,6 +58,12 @@ kv_topology_external :: proc(endpoint: net.Endpoint, account: bool) {
 	remote := js.KV_Origin{bucket = "REMOTE"}
 	if account { remote.external = js.Stream_External{api = "ORIGIN.API", deliver = "deliver.kv"} }
 	else { remote.domain = "HUB" }
+	same_name := remote
+	same_name.bucket = "REMOTE_SOURCE"
+	r = {}
+	assert(js.bucket_update(&c, {name = same_name.bucket, storage = .Memory, sources = {same_name}}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	kv_check(&c, r.bucket, "seed", {21})
 	r = {}
 	assert(js.bucket_create(&c, {name = "REMOTE", storage = .Memory, history = 4, mirror = remote}, kv_opened, &r) == .None)
 	kv_wait(&r)
@@ -77,14 +84,55 @@ kv_topology_external :: proc(endpoint: net.Endpoint, account: bool) {
 	kv_wait_visible(&c, mirror, "chained", {26})
 	kv_wait_visible(&c, chain, "chained", {26})
 	r = {}
-	assert(js.bucket_create(&c, {name = "ODIN_EXTERNAL_SOURCE", storage = .Memory,
+	assert(js.bucket_create_or_update(&c, {name = "ODIN_EXTERNAL_SOURCE", storage = .Memory,
 		sources = {remote}}, kv_opened, &r) == .None)
 	kv_wait(&r)
 	kv_wait_visible(&c, r.bucket, "marker", {23})
 	kv_scan_put(&c, r.bucket, "local", 24)
 	kv_check(&c, r.bucket, "local", {24})
 	if account { kv_topology_permission(endpoint, &c, remote) }
+	else { kv_topology_local_alias(&c) }
 	fmt.println("PASS: Go external mirror/source, Odin same-name external mirror CAS, transformed chain and writable external source")
+}
+
+kv_topology_local_alias :: proc(c: ^nats.Connection) {
+	config := js.Bucket_Config{name = "ALIAS_TARGET", storage = .Memory, description = "original"}
+	r: KV_Result
+	assert(js.bucket_create(c, config, kv_opened, &r) == .None)
+	kv_wait(&r)
+	target := r.bucket
+	kv_scan_put(c, target, "local", 61)
+	before := kv_topology_config_snapshot(c, config.name)
+	defer delete(before)
+	alias := js.KV_Origin{bucket = config.name, domain = "LEAF"}
+	r = {}
+	assert(js.bucket_create(c, {name = "ALIAS_HOP", storage = .Memory, sources = {alias}}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	for edge in ([2]js.KV_Origin{alias, {bucket = "ALIAS_HOP"}}) {
+		r = {}
+		config.description, config.sources = "must not be written", {edge}
+		assert(js.bucket_update(c, config, kv_opened, &r) == .None)
+		kv_wait(&r, js.KV_Error.Bad_Bucket)
+		after := kv_topology_config_snapshot(c, config.name)
+		defer delete(after)
+		assert(slice.equal(before, after), string(after))
+	}
+	kv_check(c, target, "local", {61})
+	fmt.println("PASS: direct and chained local-domain aliases rejected without changing stored config")
+}
+
+kv_topology_config_snapshot :: proc(c: ^nats.Connection, bucket: string) -> []byte {
+	result: struct { done: bool, config: []byte }
+	_, err := js.stream_info(c, fmt.tprintf("KV_%s", bucket), proc(_: ^nats.Connection, info: js.Stream_Info, err: js.Error, data: rawptr) {
+		result := (^struct { done: bool, config: []byte })(data)
+		assert(err == nil)
+		marshal_err: json.Marshal_Error
+		result.config, marshal_err = json.marshal(info.config, {sort_maps_by_key = true})
+		assert(marshal_err == nil)
+		result.done = true
+	}, &result)
+	assert(err == .None && nbio.run_until(&result.done) == nil && result.done)
+	return result.config
 }
 
 kv_topology_permission :: proc(endpoint: net.Endpoint, admin: ^nats.Connection, origin: js.KV_Origin) {
@@ -96,7 +144,7 @@ kv_topology_permission :: proc(endpoint: net.Endpoint, admin: ^nats.Connection, 
 	kv_wait(&r, nats.Error.Timeout)
 	assert(nats.last_error(&c) == .Permission_Violation && c.state == .Ready)
 	r = {}
-	assert(js.bucket_create(&c, {name = "FORBIDDEN", storage = .Memory, mirror = origin}, kv_opened, &r,
+	assert(js.bucket_create_or_update(&c, {name = "FORBIDDEN", storage = .Memory, mirror = origin}, kv_opened, &r,
 		timeout = 150 * time.Millisecond) == .None)
 	kv_wait(&r, nats.Error.Timeout)
 	r = {}
@@ -191,6 +239,131 @@ kv_topology_paths :: proc(c: ^nats.Connection) {
 		assert(!slice.contains(listed.names[:], name), name)
 	}
 	kv_topology_durable_rejections(c)
+	kv_source_management_paths(c, origin, second)
+	kv_source_purge_replay(c, origin)
+}
+
+kv_source_purge_replay :: proc(c: ^nats.Connection, origin: js.Bucket) {
+	config := js.Bucket_Config{name = "TOPO_ROLLUP", storage = .Memory, history = 4}
+	r: KV_Result
+	assert(js.bucket_create(c, config, kv_opened, &r) == .None)
+	kv_wait(&r)
+	dest := r.bucket
+	kv_scan_put(c, dest, "rollup.key", 51)
+	first := kv_check(c, dest, "rollup.key", {51})
+	kv_scan_put(c, dest, "rollup.key", 52)
+	second := kv_check(c, dest, "rollup.key", {52})
+	kv_scan_put(c, dest, "local", 53)
+	local_revision := kv_check(c, dest, "local", {53})
+
+	kv_scan_put(c, origin, "rollup.key", 54)
+	r = {}
+	assert(js.purge(c, origin, "rollup.key", kv_written, &r) == .None)
+	kv_wait(&r)
+	kv_scan_put(c, origin, "rollup.after", 55)
+	r = {}
+	config.sources = {js.KV_Origin{bucket = "TOPO_ORIGIN", filter = "rollup.>"}}
+	assert(js.bucket_update(c, config, kv_opened, &r) == .None)
+	kv_wait(&r)
+	kv_wait_visible(c, r.bucket, "rollup.after", {55})
+	kv_check(c, r.bucket, "rollup.key", err = js.KV_Error.Key_Deleted, operation = .Purge)
+	for revision in ([2]u64{first, second}) {
+		kv_check(c, r.bucket, "rollup.key", err = js.KV_Error.Key_Not_Found, revision = revision)
+	}
+	kv_check(c, r.bucket, "local", {53}, revision = local_revision)
+	fmt.println("PASS: source replay of a KV PURGE rolls up same-key local revisions only")
+}
+
+kv_source_management_paths :: proc(c: ^nats.Connection, origin, second: js.Bucket) {
+	first_edge := js.KV_Origin{bucket = "TOPO_ORIGIN", filter = "managed.>"}
+	second_edge := js.KV_Origin{bucket = "TOPO_SECOND", filter = "extra.>"}
+	config := js.Bucket_Config{name = "TOPO_MANAGED", storage = .Memory, history = 4, sources = {first_edge}}
+	r: KV_Result
+	kv_scan_put(c, origin, "managed.initial", 40)
+	assert(js.bucket_create_or_update(c, config, kv_opened, &r) == .None)
+	kv_wait(&r)
+	dest := r.bucket
+	kv_wait_visible(c, dest, "managed.initial", {40})
+	first_revision := kv_check(c, dest, "managed.initial", {40})
+	kv_scan_put(c, dest, "local", 41)
+	local_revision := kv_check(c, dest, "local", {41})
+
+	r = {}
+	config.sources = {first_edge, second_edge}
+	assert(js.bucket_update(c, config, kv_opened, &r) == .None)
+	kv_wait(&r)
+	kv_wait_visible(c, r.bucket, "extra.initial", {8})
+	second_revision := kv_check(c, r.bucket, "extra.initial", {8})
+	kv_scan_put(c, origin, "managed.after.add", 42)
+	kv_wait_visible(c, r.bucket, "managed.after.add", {42})
+
+	r = {}
+	config.sources = {second_edge}
+	assert(js.bucket_create_or_update(c, config, kv_opened, &r) == .None)
+	kv_wait(&r)
+	kv_scan_put(c, origin, "managed.after.remove", 43)
+	kv_scan_put(c, second, "extra.after.remove", 44)
+	kv_wait_visible(c, r.bucket, "extra.after.remove", {44})
+	kv_check(c, r.bucket, "managed.after.remove", err = js.KV_Error.Key_Not_Found)
+
+	r = {}
+	config.sources = nil
+	assert(js.bucket_create_or_update(c, config, kv_opened, &r) == .None)
+	kv_wait(&r)
+	kv_scan_put(c, second, "extra.after.omit", 45)
+	kv_wait_visible(c, r.bucket, "extra.after.omit", {45})
+
+	r = {}
+	config.clear_sources = true
+	assert(js.bucket_update(c, config, kv_opened, &r) == .None)
+	kv_wait(&r)
+	dest = r.bucket
+	kv_scan_put(c, second, "extra.after.clear", 46)
+	kv_scan_put(c, dest, "local.after.clear", 47)
+	kv_check(c, dest, "extra.after.clear", err = js.KV_Error.Key_Not_Found)
+	kv_check(c, dest, "local.after.clear", {47})
+	kv_check(c, dest, "local", {41}, revision = local_revision)
+	kv_check(c, dest, "managed.initial", {40}, revision = first_revision)
+	kv_check(c, dest, "extra.initial", {8}, revision = second_revision)
+
+	r = {}
+	assert(js.bucket_create_or_update(c, {name = "TOPO_MANAGED_MIRROR", storage = .Memory, history = 4,
+		mirror = first_edge}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	kv_wait_visible(c, r.bucket, "managed.initial", {40})
+	for invalid in ([]js.Bucket_Config{
+		{name = "TOPO_MANAGED_MIRROR", mirror = second_edge},
+		{name = "TOPO_MANAGED_MIRROR", sources = {first_edge}},
+		{name = "TOPO_MANAGED_MIRROR", clear_sources = true},
+		{name = config.name, mirror = first_edge},
+	}) {
+		r = {}
+		assert(js.bucket_create_or_update(c, invalid, kv_opened, &r) == .None)
+		kv_wait(&r, nats.Error.Invalid_Argument)
+	}
+	r = {}
+	assert(js.bucket_update(c, {name = "TOPO_MANAGED_MIRROR", storage = .Memory, history = 4}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	kv_scan_put(c, r.bucket, "managed.via.mirror", 48)
+	kv_wait_visible(c, r.bucket, "managed.via.mirror", {48})
+	kv_check(c, origin, "managed.via.mirror", {48})
+
+	// The proposed edge TOPO_ORIGIN -> TOPO_MANAGED_MIRROR would close a cycle.
+	r = {}
+	assert(js.bucket_update(c, {name = "TOPO_ORIGIN", storage = .Memory, history = 4,
+		sources = {js.KV_Origin{bucket = "TOPO_MANAGED_MIRROR"}}}, kv_opened, &r) == .None)
+	kv_wait(&r, js.KV_Error.Bad_Bucket)
+	before_missing := kv_topology_config_snapshot(c, config.name)
+	defer delete(before_missing)
+	r = {}
+	config.clear_sources, config.sources = false, {js.KV_Origin{bucket = "TOPO_NOT_FOUND"}}
+	assert(js.bucket_update(c, config, kv_opened, &r) == .None)
+	kv_wait(&r, js.KV_Error.Bad_Bucket)
+	after_missing := kv_topology_config_snapshot(c, config.name)
+	defer delete(after_missing)
+	assert(slice.equal(before_missing, after_missing), string(after_missing))
+	kv_check(c, dest, "local", {41}, revision = local_revision)
+	fmt.println("PASS: KV topology upsert, source add/remove/omit/clear, preserved revisions, immutable mirrors and validation")
 }
 
 kv_topology_empty_api :: proc(c: ^nats.Connection) {
