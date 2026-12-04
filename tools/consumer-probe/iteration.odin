@@ -199,6 +199,7 @@ wire :: proc(c: ^nats.Connection) {
 	wire_leadership(c)
 	wire_ordered_leadership(c)
 	wire_ordered_bytes(c)
+	wire_ordered_messages(c)
 
 	r = {}
 	_, err = js.ordered_fetch_no_wait(c, "CAP", 1, fail_message, proc(_: ^nats.Connection, result: js.Fetch_Result, data: rawptr) {
@@ -228,6 +229,8 @@ wire :: proc(c: ^nats.Connection) {
 
 	closed_it := js.Messages{connection = c, stream = "WIRE", consumer = "CLOSED"}
 	assert(js.messages_start(&closed_it, {max_messages = 1}) == .None)
+	ordered_it := js.Messages{connection = c, stream = "OP_CLOSE"}
+	assert(js.ordered_messages_start(&ordered_it, options = {max_messages = 1}) == .None)
 	it = {connection = c, stream = "WIRE", consumer = "CLOSE"}
 	assert(js.messages_start(&it, {max_messages = 1}) == .None)
 	barrier(c)
@@ -236,8 +239,13 @@ wire :: proc(c: ^nats.Connection) {
 		assert(err == js.Error(nats.Error.Disconnected))
 		(^Result)(data).count += 1
 	}, &r) == .None)
+	assert(js.messages_next(&ordered_it, proc(_: ^nats.Connection, _: nats.Message, err: js.Error, data: rawptr) {
+		assert(err == js.Error(nats.Error.Disconnected))
+		(^Result)(data).count += 1
+	}, &r) == .None)
+	barrier(c) // Ensure close hits an active ordered pull, not just CREATE.
 	nats.close(c)
-	assert(nbio.run() == nil && r.count == 1 && c.state == .Closed)
+	assert(nbio.run() == nil && r.count == 2 && ordered_it.closed && c.state == .Closed)
 	r = {}
 	assert(js.messages_next(&closed_it, proc(c: ^nats.Connection, _: nats.Message, err: js.Error, data: rawptr) {
 		assert(c.state == .Closed && err == js.Error(nats.Error.Disconnected))

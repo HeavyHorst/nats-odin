@@ -1,5 +1,7 @@
 """Deterministic wire peer for consumer-probe's `wire` mode."""
+import base64
 import collections
+import hashlib
 import json
 import socket
 import sys
@@ -37,6 +39,11 @@ def serve(conn, session, seen):
                 assert seen["COUNT"] == 1
                 conn.sendall(f"MSG test {count_sid} $JS.ACK.WIRE.COUNT.1.4.4.1.0 1\r\nd\r\n".encode())
                 continue
+            if args == ["ordered.unread", "0"]:
+                assert stream.read(2) == b"\r\n"
+                assert seen["OP_ORDERED"] == 1 and seen["OP_ORDERED_PULL"] == 2
+                seen["OP_UNREAD"] += 1
+                continue
             subject, inbox, length = args
             request = json.loads(stream.read(int(length))) if int(length) else None
             assert stream.read(2) == b"\r\n"
@@ -44,6 +51,9 @@ def serve(conn, session, seen):
                 _, _, _, action, name, consumer = subject.split(".")
                 sid, = (sid for sub, sid in subs.items() if sub.endswith("*") and inbox.startswith(sub[:-1]))
                 if action == "DELETE":
+                    if name.startswith("OP_"):
+                        assert consumer == ordered_consumers[name]
+                        seen[name + "_DELETE"] += 1
                     data = b'{"success":true}'
                 else:
                     seen[name] += 1
@@ -51,6 +61,9 @@ def serve(conn, session, seen):
                     assert attempt <= (4 if name == "O_BYTES" else 2)
                     if name == "CAP":
                         data = b'{"error":{"code":503,"err_code":10008,"description":"temporarily unavailable"}}'
+                    elif name == "OP_BAD":
+                        ordered_consumers[name] = consumer
+                        data = b'{"error":{"code":404,"err_code":10059,"description":"scripted stream not found"}}'
                     else:
                         config = request["config"]
                         response = {"stream_name": name, "name": consumer}
@@ -66,6 +79,20 @@ def serve(conn, session, seen):
                             assert config["deliver_policy"] == name[2:].lower(), config
                             assert config.get("opt_start_seq", 0) == 0, config
                             response["delivered"] = {"consumer_seq": 0, "stream_seq": 4}
+                        elif name.startswith("OP_"):
+                            assert config["ack_policy"] == "none"
+                            assert config["mem_storage"] and config["num_replicas"] == 1 and "durable_name" not in config
+                            if name == "OP_GAP" and attempt == 1:
+                                assert config["deliver_policy"] == "all" and config.get("opt_start_seq", 0) == 0
+                            elif name == "OP_GAP":
+                                assert config["deliver_policy"] == "by_start_sequence" and config["opt_start_seq"] == 13
+                            elif name == "OP_ORDERED":
+                                assert config["deliver_policy"] == "by_start_sequence"
+                                assert config["opt_start_seq"] == (2 if attempt == 1 else 7)
+                                assert (seen["OP_UNREAD"], seen["OP_ORDERED_DELETE"]) == (attempt - 1, attempt - 1)
+                            else:
+                                assert attempt == 1 and name in ("OP_ABORT", "OP_STOP", "OP_CLOSE")
+                                assert config["deliver_policy"] == "by_start_sequence" and config["opt_start_seq"] == 1
                         else:
                             assert name in ("O_LEAD", "O_LAST", "O_NEW") or (name in ("O_DRAIN", "O_OTHER") and attempt == 1)
                             assert config["deliver_policy"] == "by_start_sequence"
@@ -82,6 +109,39 @@ def serve(conn, session, seen):
                 assert request["idle_heartbeat"] == 80_000_000
                 ack = f"$JS.ACK.ORDERED.{subject.rsplit('.', 1)[1]}.1.{attempt}.1.1.0"
                 conn.sendall(f"MSG test {subs[inbox]} {ack} 1\r\na\r\n".encode())
+                continue
+            if subject.startswith("$JS.API.CONSUMER.MSG.NEXT.OP_"):
+                name, consumer = subject.split(".")[-2:]
+                assert consumer == ordered_consumers[name] and not request.get("no_wait", False)
+                seen[name + "_PULL"] += 1
+                attempt = seen[name + "_PULL"]
+                sid = subs[inbox]
+
+                def prefetch(revision, sequence, body):
+                    ack = f"$JS.ACK.{name}.{consumer}.1.{revision}.{sequence}.1.0"
+                    return f"MSG test {sid} {ack} 1\r\n{body}\r\n".encode()
+
+                if name == "OP_ORDERED":
+                    assert session == 1 and attempt <= 3
+                    assert seen[name] == (1 if attempt <= 2 else 2)
+                    assert request["batch"] == 3
+                    assert request["max_bytes"] == 3 * len(f"test$JS.ACK.{name}.{consumer}.1.2.1.1.0a")
+                    if attempt == 1:
+                        conn.sendall(prefetch(2, 1, "a") + prefetch(3, 2, "b") + prefetch(4, 3, "c"))
+                    elif attempt == 2:
+                        # Never replay these unread deliveries on the replacement.
+                        conn.sendall(prefetch(5, 4, "d") + prefetch(6, 5, "e") + status_frame(inbox, sid, 409, "Consumer Deleted"))
+                    else:
+                        conn.sendall(prefetch(7, 1, "f") + prefetch(8, 2, "g") + prefetch(9, 3, "h"))
+                elif name == "OP_GAP":
+                    assert session == 1 and attempt <= 2 and attempt == seen[name]
+                    assert request["batch"] == 3 - attempt
+                    conn.sendall(prefetch(12, 1, "a") + prefetch(14, 3, "x") if attempt == 1 else prefetch(13, 1, "b"))
+                elif name == "OP_STOP":
+                    assert session == 1 and attempt == 1 and request["batch"] == 2
+                    conn.sendall(prefetch(1, 1, "a") + prefetch(2, 2, "b"))
+                else:
+                    assert name == "OP_CLOSE" and session == 2 and attempt == 1 and request["batch"] == 1
                 continue
             if subject.startswith("$JS.API.CONSUMER.MSG.NEXT.O_"):
                 name, consumer = subject.split(".")[-2:]
@@ -220,6 +280,104 @@ def serve(conn, session, seen):
                 raise AssertionError(name)
 
 
+def serve_ordered_ws(conn, session, previous):
+    """Keep the first socket in Await_Close long enough for a retry timer."""
+    with conn.makefile("rb") as stream:
+        assert stream.readline().startswith(b"GET / HTTP/1.1\r\n")
+        fields = {}
+        while (line := stream.readline()) != b"\r\n":
+            name, value = line.split(b":", 1)
+            fields[name.lower()] = value.strip()
+        accept = base64.b64encode(hashlib.sha1(
+            fields[b"sec-websocket-key"] + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+        conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                     b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+
+        def send(payload, opcode=2):
+            size = len(payload)
+            length = bytes([size]) if size < 126 else b"\x7e" + size.to_bytes(2, "big")
+            conn.sendall(bytes([0x80 | opcode]) + length + payload)
+
+        def receive():
+            header = stream.read(2)
+            if not header:
+                return 0, b""
+            opcode, size = header
+            assert size & 0x80
+            size &= 0x7f
+            if size in (126, 127):
+                size = int.from_bytes(stream.read(2 if size == 126 else 8), "big")
+            key = stream.read(4)
+            return opcode & 15, bytes(b ^ key[i % 4] for i, b in enumerate(stream.read(size)))
+
+        send(b'INFO {"version":"2.11.9","max_payload":1048576,"headers":true}\r\n')
+        subs = {}
+        created = pulled = False
+        deletes = set()
+        consumer = previous
+        while True:
+            opcode, commands = receive()
+            if not opcode:
+                assert session == 2 and created and pulled and consumer in deletes
+                return consumer
+            assert opcode == 2
+            while commands:
+                line, _, commands = commands.partition(b"\r\n")
+                command, *args = line.split()
+                if command == b"PING":
+                    send(b"PONG\r\n")
+                elif command == b"SUB":
+                    subs[args[0]] = args[1]
+                elif command == b"PUB":
+                    subject, reply, size = args
+                    body, commands = commands[:int(size)], commands[int(size) + 2:]
+                    assert subject.endswith(b"." + consumer) or b".CREATE." in subject
+                    target = subject.split(b".")[-1]
+                    if b".MSG.NEXT." in subject:
+                        assert created and not pulled
+                        pulled = True
+                        assert json.loads(body)["batch"] == (2 if session == 1 else 1)
+                        ack = b"$JS.ACK.OP_WS." + consumer + f".1.{session}.1.1.0".encode()
+                        send(b"MSG test " + subs[reply] + b" " + ack + b" 1\r\nx\r\n")
+                        if session == 1:
+                            send(b"-ERR 'User Authentication Expired'\r\n")
+                            time.sleep(0.25)
+                            send(b"\x03\xe8", opcode=8)
+                            assert receive() == (8, b"\x03\xe8")
+                            assert receive() == (0, b"")
+                            return consumer
+                    else:
+                        sid, = (sid for sub, sid in subs.items() if sub.endswith(b"*") and reply.startswith(sub[:-1]))
+                        if b".DELETE." in subject:
+                            assert session == 2 and target not in deletes
+                            deletes.add(target)
+                            result = b'{"success":true}'
+                        else:
+                            assert b".CREATE.OP_WS." in subject and not created and target != previous
+                            assert json.loads(body)["config"]["opt_start_seq"] == session
+                            if session == 2:
+                                assert previous in deletes
+                            consumer, created = target, True
+                            result = json.dumps({"stream_name": "OP_WS", "name": consumer.decode()}).encode()
+                        send(b"MSG " + reply + b" " + sid + b" " + str(len(result)).encode() + b"\r\n" + result + b"\r\n")
+                else:
+                    assert command in (b"CONNECT", b"UNSUB"), line
+
+
+if __name__ == "__main__" and sys.argv[2:] == ["ws"]:
+    with socket.create_server(("127.0.0.1", int(sys.argv[1]))) as listener:
+        listener.settimeout(10)
+        print("READY", flush=True)
+        previous = b""
+        for session in (1, 2):
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(5)
+                previous = serve_ordered_ws(conn, session, previous)
+    print("PASS: delayed WebSocket close preserves one Ordered reset for the new session")
+    sys.exit(0)
+
+
 if __name__ == "__main__":
     seen = collections.Counter()
     with socket.create_server(("127.0.0.1", int(sys.argv[1]))) as listener:
@@ -241,6 +399,10 @@ if __name__ == "__main__":
                     "O_LPS_DELETED": 1, "O_LPS_DELETED_PULL": 1,
                     "O_LPS_EARLY": 2, "O_LPS_EARLY_PULL": 2,
                     "O_BYTES": 4, "O_BYTES_PULL": 4,
+                    "OP_ORDERED": 2, "OP_ORDERED_PULL": 3, "OP_ORDERED_DELETE": 2, "OP_UNREAD": 1,
+                    "OP_GAP": 2, "OP_GAP_PULL": 2, "OP_GAP_DELETE": 2,
+                    "OP_ABORT": 1, "OP_ABORT_DELETE": 1, "OP_STOP": 1, "OP_STOP_PULL": 1, "OP_STOP_DELETE": 1,
+                    "OP_BAD": 1, "OP_BAD_DELETE": 1, "OP_CLOSE": 1, "OP_CLOSE_PULL": 1,
                     "RESTART": 4, "WAIT_STOP": 1, "WAIT_DRAIN": 1,
                     "PIN": 2, "STOP": 1, "TERMINAL": 1, "RECONNECT": 2, "CLOSE": 1, "CLOSED": 1}, seen
-    print("PASS: refill credits, MaxWaiting backoff/cancellation, pin and heartbeat recovery, leadership status frames, ordered CREATE boundaries, byte budgets and last-per-subject, callback teardown, reconnect, reset cap and shutdown")
+    print("PASS: refill credits, MaxWaiting backoff/cancellation, pin and heartbeat recovery, leadership status frames, ordered CREATE boundaries, persistent Ordered prefetch/recovery, byte budgets and last-per-subject, callback teardown, reconnect, reset cap and shutdown")

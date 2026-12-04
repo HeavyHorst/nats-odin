@@ -320,6 +320,13 @@ Set `max_reset_attempts` to cap consecutive recoveries with no delivery.
 The broker rejects this ACK-free consumer on WorkQueue streams and its
 single replica on replicated Interest streams.
 
+For bounded prefetch across `Next` calls, use `ordered_messages_start` with a
+`Messages` handle whose `consumer` field is empty. The iterator reuses one
+ephemeral until recovery is needed. It delivers validated, unread messages
+from its buffer before recreating the consumer. See the
+[consumer guide](jetstream/consumers.md#persistent-ordered-messages) for
+supported start policies and cleanup rules.
+
 ### Domains and API prefixes
 
 Use `js.route_domain("HUB")` for `$JS.HUB.API`, or

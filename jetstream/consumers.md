@@ -103,10 +103,9 @@ position across calls. Only one call can be pending on a cursor. Each call
 creates an ephemeral at the saved position, honoring filters and skipping
 stream sequence gaps. Delivered revisions advance the cursor even if an
 operation later fails or is cancelled. Next reports `Timeout` on an empty
-round. The standalone `ordered_fetch` variants remain independent; there is
-no persistent ordered `Messages` prefetch iterator. `Ordered_Cursor` rejects
-`Last_Per_Subject`, since resuming by stream sequence cannot preserve the
-initial per-subject selection.
+round. The standalone `ordered_fetch` variants remain independent.
+`Ordered_Cursor` rejects `Last_Per_Subject`, since resuming by stream sequence
+cannot preserve the initial per-subject selection.
 
 Both standalone and cursor Fetch variants accept `max_bytes` alongside
 `batch` (still capped at `MAX_BATCH`). Zero means count-only. A positive
@@ -116,6 +115,48 @@ last delivered position with the remaining count and bytes, not a fresh
 budget. An exact count or byte fill reports `Filled`. If the next message
 won't fit, the broker leaves it pending and the fetch reports `Exhausted`;
 a later cursor fetch with a larger budget can still read it.
+
+### Persistent Ordered Messages
+
+Initialize `Messages` with a connection, stream and optional `Route`, leaving
+`consumer` empty. Call `ordered_messages_start` with `Ordered_Options` and
+`Messages_Options`, then use `messages_next`, `messages_stop`, or
+`messages_drain`. Start queues the CREATE request and prefetches before the
+first Next. Synchronous argument or setup failures are returned by Start;
+an asynchronous CREATE failure is reported by Next. The same AckNone
+ephemeral is reused across pulls and Next calls until it needs recovery.
+
+As in [nats.go v1.47.0 Ordered Messages](https://github.com/nats-io/nats.go/blob/01f1814fb350e62ed67a8125bcaaa63c391cc932/jetstream/ordered.go#L235-L355),
+the consumer sequence must be consecutive, and recovery resumes at the stream
+revision after the last message handed to the caller. Go issues its first
+pull [in `Next`](https://github.com/nats-io/nats.go/blob/01f1814fb350e62ed67a8125bcaaa63c391cc932/jetstream/pull.go#L596-L647);
+Odin starts pulling as soon as CREATE is confirmed. Odin keeps already validated
+messages queued on deletion, a sequence gap, heartbeat loss, or a connection
+change. It waits for Next to read those messages before creating the replacement.
+The old copies remain readable even if the broker can no longer replay them.
+A stream revision the iterator never received still depends on the broker's
+retention and filters.
+
+- Count and optional wire-byte limits, low-water thresholds, one active pull,
+  and the one-pending-Next rule are the same as for ordinary `Messages`.
+  `timeout` applies to CREATE, each pull, and a bounded recreation attempt
+  window, not to how long Next waits. `max_reset_attempts` also applies.
+- The supported starts are `By_Start_Sequence`, `All`, and `By_Start_Time`.
+  `Last` and `New` can move if the first CREATE reply is lost;
+  `Last_Per_Subject` cannot be reconstructed from a stream revision. This
+  iterator rejects those three policies and priority options at Start.
+- `stop_after` caps total deliveries, including buffered messages, and limits
+  pull credit to that count. Next reports `Cancelled` after the limit is read.
+  With `stop_on_disconnect`, buffered messages precede `Disconnected` and no
+  replacement is created for a new connection session.
+- Stop discards unread messages and cancels pending Next. Drain detaches the
+  pull without waiting for it to expire and leaves the queue readable. Final
+  connection close also leaves queued messages readable before `Disconnected`
+  unless the iterator had already ended. Consume the terminal callback or
+  call Stop to release the iterator. A terminal Next callback runs after
+  cleanup; the handle can be released immediately after Stop, but the
+  allocator must outlive any borrowed delivery callback. Consumer deletion is
+  best effort; an unreachable broker expires the ephemeral by inactivity.
 
 `message_metadata` parses either broker ACK-subject format and returns stream,
 consumer, domain, delivery count, both sequences, Unix timestamp and pending
@@ -135,10 +176,14 @@ The broker probe checks allocation cleanup, configuration in both directions,
 headers-only multi-filter delivery, ACK progress, termination advisories,
 StopAfter, byte budgets, round drain, pin reuse/Unpin, overflow thresholds,
 disconnect opt-out, iterator prefetch/refill/drain, and ordered cursor reuse
-with exact fills and one-byte-short budgets before and after reconnect.
+with exact fills and one-byte-short budgets before and after reconnect. The
+broker probe also observes the ordered prefetch count before Next and checks
+that queued revisions survive a real reconnect and consumer deletion.
 `bash tools/consumer-probe/verify-wire.sh` additionally checks pull sizes and
 thresholds, one-shot vs. continuous heartbeat behavior, late replies, iterator
 cancellation, MaxWaiting backoff after reentrant restart, reconnect, final
 close, and ordered recreation limits and remaining budgets against a scripted
-peer. The existing JetStream suite also covers push binding, flow control, ACK
-variants and ordered restart recovery.
+peer. The ordered iterator cases check CREATE reuse, count/byte credit,
+recovery with unread revisions, and stop/drain/close callback lifetime. The
+existing JetStream suite also covers push binding, flow control, ACK variants
+and ordered restart recovery.

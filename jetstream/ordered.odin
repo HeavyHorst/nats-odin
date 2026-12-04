@@ -20,7 +20,7 @@ Ordered_Options :: struct {
 	filter_subjects: []string, // Exclusive with filter_subject.
 	replay_original: bool,
 	inactive_threshold: time.Duration, // Zero uses five minutes.
-	stop_after: int, // Continuous consumption only; zero is unlimited.
+	stop_after: int, // Continuous consume and Messages; zero is unlimited.
 	idle_heartbeat: time.Duration, // Zero disables monitoring.
 	max_reset_attempts: int, // Consecutive recreation attempts without delivery; zero is unlimited.
 }
@@ -102,49 +102,83 @@ ordered_fetch_no_wait :: proc(c: ^nats.Connection, stream: string, batch: int,
 	return ordered_start(c, stream, batch, on_message, nil, on_done, data, options, 0, timeout, true, route, max_bytes = max_bytes)
 }
 
+// Start a persistent ordered prefetch iterator. Initialize Messages with a
+// connection, stream and optional route, leaving consumer empty. Use the
+// usual messages_next, messages_stop and messages_drain after a successful start.
+// Relative and per-subject start policies cannot be reproduced after a lost
+// CREATE reply or consumer. Use an absolute sequence, time, or .All instead.
+ordered_messages_start :: proc(it: ^Messages, ordered: Ordered_Options = {}, options: Messages_Options = {},
+	expires := time.Second, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	if it == nil || it.connection == nil || !valid_name(it.stream) || it.consumer != "" ||
+	   !ordered_options_valid(ordered, expires, false) || timeout <= expires || options.priority != {} ||
+	   ordered.start == .Last || ordered.start == .New || ordered.start == .Last_Per_Subject { return .Invalid_Argument }
+	if it.state != nil || it.closed || it.connection.state != .Ready { return .Invalid_State }
+	p := ordered_new(it.connection, it.stream, ordered, expires, timeout, it.route)
+	if p == nil { return .Invalid_Argument }
+	err := messages_start_prefetch(it, options, expires, timeout, ordered.idle_heartbeat, p)
+	if err != .None { ordered_free(p) }
+	return err
+}
+
 @(private)
-ordered_start :: proc(c: ^nats.Connection, stream: string, batch: int, on_message: Fetch_Handler,
-	on_done: Consume_Done, on_fetched: Fetch_Done, data: rawptr, options: Ordered_Options,
-	expires, timeout: time.Duration, no_wait: bool, route: Route, cursor: ^Ordered_Cursor = nil, require_message := false, max_bytes: i64 = 0) -> (Ordered_ID, nats.Error) {
-	start_time, has_time := options.start_time.?
-	if c == nil || !valid_name(stream) || batch <= 0 || batch > MAX_BATCH || max_bytes < 0 || on_message == nil ||
-	   (on_done == nil && on_fetched == nil) || (!no_wait && expires <= 0) || timeout <= expires ||
-	   options.start > .By_Start_Time || has_time != (options.start == .By_Start_Time) ||
+ordered_options_valid :: proc(options: Ordered_Options, expires: time.Duration, no_wait: bool) -> bool {
+	if (!no_wait && expires <= 0) || options.start > .By_Start_Time ||
+	   (options.start_time != nil) != (options.start == .By_Start_Time) ||
 	   (options.start != .By_Start_Sequence && options.start_sequence != 0) ||
 	   options.inactive_threshold < 0 || options.stop_after < 0 ||
 	   options.max_reset_attempts < 0 || options.idle_heartbeat < 0 ||
 	   (!no_wait && options.idle_heartbeat > (expires - 1) / 2) ||
-	   (options.stop_after != 0 && on_fetched != nil) ||
 	   (options.filter_subject != "" && len(options.filter_subjects) > 0) ||
-	   (options.filter_subject != "" && !valid_filter(options.filter_subject)) { return 0, .Invalid_Argument }
-	for filter in options.filter_subjects { if !valid_filter(filter) { return 0, .Invalid_Argument } }
+	   (options.filter_subject != "" && !valid_filter(options.filter_subject)) { return false }
+	for filter in options.filter_subjects { if !valid_filter(filter) { return false } }
+	return true
+}
+
+@(private)
+ordered_start :: proc(c: ^nats.Connection, stream: string, batch: int, on_message: Fetch_Handler,
+	on_done: Consume_Done, on_fetched: Fetch_Done, data: rawptr, options: Ordered_Options,
+	expires, timeout: time.Duration, no_wait: bool, route: Route, cursor: ^Ordered_Cursor = nil, require_message := false, max_bytes: i64 = 0) -> (Ordered_ID, nats.Error) {
+	if c == nil || !valid_name(stream) || batch <= 0 || batch > MAX_BATCH || max_bytes < 0 || on_message == nil ||
+	   (on_done == nil && on_fetched == nil) || timeout <= expires || !ordered_options_valid(options, expires, no_wait) ||
+	   (options.stop_after != 0 && on_fetched != nil) { return 0, .Invalid_Argument }
 	if c.state != .Ready { return 0, .Invalid_State }
 	if max_bytes > 0 && !supports_pull_bytes(nats.server_info(c).version) { return 0, .Unsupported_Server }
 	if ordered_serial == max(Ordered_ID) { return 0, .Backpressure }
-	stamp: string
-	if has_time {
-		ok: bool
-		stamp, ok = time.time_to_rfc3339(start_time)
-		if !ok { return 0, .Invalid_Argument }
-	}
-	filter := ">" if options.start == .Last_Per_Subject && options.filter_subject == "" && len(options.filter_subjects) == 0 else options.filter_subject
+	p := ordered_new(c, stream, options, expires, timeout, route)
+	if p == nil { return 0, .Invalid_Argument }
 	ordered_serial += 1
-	p := new_clone(Ordered_State{c = c, id = ordered_serial, stream = strings.clone(stream),
-		filter = strings.clone(filter), headers_only = options.headers_only, start = options.start, stamp = stamp,
-		revision = max(1, options.start_sequence) - 1, batch = batch, no_wait = no_wait,
-		expires = expires, timeout = timeout, deadline = time.tick_add(time.tick_now(), timeout), route = route,
-		on_message = on_message, on_done = on_done, on_fetched = on_fetched, data = data, allocator = context.allocator,
-		replay_original = options.replay_original, stop_after = options.stop_after,
-		cursor = cursor, require_message = require_message, max_reset_attempts = options.max_reset_attempts, heartbeat = options.idle_heartbeat,
-		inactive_threshold = options.inactive_threshold if options.inactive_threshold > 0 else 5 * time.Minute})
+	p.id, p.batch, p.no_wait = ordered_serial, batch, no_wait
+	p.on_message, p.on_done, p.on_fetched, p.data = on_message, on_done, on_fetched, data
+	p.cursor, p.require_message = cursor, require_message
 	if max_bytes > 0 { p.bytes_left = max_bytes }
-	p.filters = make([]string, len(options.filter_subjects))
-	for filter, i in options.filter_subjects { p.filters[i] = strings.clone(filter) }
 	if err := ordered_create(p); err != .None { ordered_free(p); return 0, err }
 	if ordered_active == nil { ordered_active = make(map[Ordered_ID]^Ordered_State, runtime.heap_allocator()) }
 	ordered_active[p.id] = p
 	if cursor != nil { cursor.pending = p.id }
 	return p.id, .None
+}
+
+@(private)
+ordered_new :: proc(c: ^nats.Connection, stream: string, options: Ordered_Options,
+	expires, timeout: time.Duration, route: Route) -> ^Ordered_State {
+	stamp: string
+	if start_time, has_time := options.start_time.?; has_time {
+		ok: bool
+		stamp, ok = time.time_to_rfc3339(start_time)
+		if !ok { return nil }
+	}
+	filter := ">" if options.start == .Last_Per_Subject && options.filter_subject == "" && len(options.filter_subjects) == 0 else options.filter_subject
+	p := new_clone(Ordered_State{c = c, stream = strings.clone(stream),
+		filter = strings.clone(filter), headers_only = options.headers_only, start = options.start, stamp = stamp,
+		revision = max(1, options.start_sequence) - 1,
+		expires = expires, timeout = timeout, deadline = time.tick_add(time.tick_now(), timeout), route = route,
+		allocator = context.allocator,
+		replay_original = options.replay_original, stop_after = options.stop_after,
+		max_reset_attempts = options.max_reset_attempts, heartbeat = options.idle_heartbeat,
+		inactive_threshold = options.inactive_threshold if options.inactive_threshold > 0 else 5 * time.Minute})
+	p.filters = make([]string, len(options.filter_subjects))
+	for filter, i in options.filter_subjects { p.filters[i] = strings.clone(filter) }
+	return p
 }
 
 // After a successful start, on_done runs exactly once. A stop from inside a
@@ -205,6 +239,7 @@ ordered_drain :: proc(c: ^nats.Connection, id: Ordered_ID) -> nats.Error {
 	inactive_threshold: time.Duration,
 	stop_after: int,
 	cursor: ^Ordered_Cursor,
+	iterator: ^Messages_State,
 	require_message: bool,
 	heartbeat: time.Duration,
 	max_reset_attempts, reset_attempts: int,
@@ -263,6 +298,8 @@ on_ordered_create :: proc(_: ^nats.Connection, info: Ordered_Create_Info, err: E
 	p := (^Ordered_State)(data)
 	p.create = 0
 	p.phase = .Starting
+	if p.iterator != nil && p.iterator.ended { messages_drive(p.iterator); return }
+	if ordered_iterator_disconnected(p) { ordered_finish(p, nats.Error.Disconnected); return }
 	if p.stopped { ordered_finish(p, err); return }
 	if api, ok := err.(API_Error); ok && api.err_code == 10008 {
 		p.recovering = true // Retry against the current CREATE deadline.
@@ -284,7 +321,10 @@ on_ordered_create :: proc(_: ^nats.Connection, info: Ordered_Create_Info, err: E
 		if p.cursor != nil { p.cursor.revision = floor }
 	}
 	p.sequence = 0
-	ordered_pull(p)
+	if p.iterator != nil {
+		p.iterator.session, _ = nats.delivery_session(p.c)
+		messages_drive(p.iterator)
+	} else { ordered_pull(p) }
 }
 
 @(private)
@@ -317,7 +357,7 @@ ordered_pull :: proc(p: ^Ordered_State) {
 		return
 	}
 	if err != .None {
-		if err == .Disconnected || p.c.state != .Ready { ordered_recover(p, nats.Error.Disconnected) }
+		if err == .Disconnected || !ordered_delivery_active(p) { ordered_recover(p, nats.Error.Disconnected) }
 		else { ordered_finish(p, err) }
 	}
 }
@@ -353,12 +393,8 @@ on_ordered_pull_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: ra
 		ordered_finish(p, nil); return
 	}
 	if p.draining { ordered_finish(p, result.error); return }
-	status, has_status := result.error.(Status)
-	if p.gap || result.error == Error(nats.Error.Disconnected) || result.error == Error(nats.Error.No_Responders) ||
-	   pull_leadership_changed(result.error) ||
-	   (p.on_fetched == nil && result.error == Error(Client_Error.No_Heartbeat)) ||
-	   has_status && (status.code == 409 && (status.description == "Consumer Deleted" || status.description == "Server Shutdown") ||
-	                  status.code == 404 && status.description == "Consumer Not Found") {
+	if p.gap || ordered_recoverable_pull(result.error) ||
+	   (p.on_fetched == nil && result.error == Error(Client_Error.No_Heartbeat)) {
 		ordered_recover(p, Client_Error.Invalid_Response if p.gap else result.error)
 	} else if result.error != nil { ordered_finish(p, result.error) }
 	else if p.on_fetched != nil && result.end == .Exhausted {
@@ -368,6 +404,14 @@ on_ordered_pull_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: ra
 		p.recovering = false
 		ordered_pull(p)
 	}
+}
+
+@(private)
+ordered_recoverable_pull :: proc(err: Error) -> bool {
+	status, has_status := err.(Status)
+	return err == Error(nats.Error.Disconnected) || err == Error(nats.Error.No_Responders) || pull_leadership_changed(err) ||
+	       has_status && (status.code == 409 && (status.description == "Consumer Deleted" || status.description == "Server Shutdown") ||
+	                      status.code == 404 && status.description == "Consumer Not Found")
 }
 
 @(private)
@@ -385,12 +429,17 @@ ordered_recover :: proc(p: ^Ordered_State, err: Error) {
 	remaining := time.tick_diff(time.tick_now(), p.deadline)
 	if remaining <= 0 { ordered_finish(p, nats.Error.Timeout); return }
 	delay := remaining
-	if p.c.state == .Ready { delay = time.Nanosecond if first else min(remaining / 2 + 1, 50 * time.Millisecond) }
+	if _, active := nats.delivery_session(p.c); active {
+		delay = time.Nanosecond if first else min(remaining / 2 + 1, 50 * time.Millisecond)
+	}
 	when ODIN_OS == .Linux {
 		delay += clamp(time.diff(nbio.now(), time.now()), 1 - delay, max(time.Duration) - delay)
 	}
 	p.waiter = {handler = proc(_: ^nats.Connection, ready: bool, data: rawptr) {
 		p := (^Ordered_State)(data)
+		// A Reconnected callback can already have started Core drain. Do
+		// not relink this waiter from a Ready notification in that case.
+		if ready && !ordered_delivery_active(p) { return }
 		nbio.remove(p.retry)
 		p.retry = nil
 		if ready { ordered_retry(p) }
@@ -408,20 +457,47 @@ ordered_recover :: proc(p: ^Ordered_State, err: Error) {
 @(private)
 ordered_retry :: proc(p: ^Ordered_State) {
 	p.phase = .Starting
+	if ordered_iterator_disconnected(p) { ordered_finish(p, nats.Error.Disconnected); return }
 	if time.tick_diff(time.tick_now(), p.deadline) <= 0 { ordered_finish(p, nats.Error.Timeout); return }
-	if p.c.state != .Ready { ordered_recover(p, nats.Error.Disconnected); return }
+	if !ordered_delivery_active(p) { ordered_recover(p, nats.Error.Disconnected); return }
+	// Core can report a TLS send failure inline. Stop/Drain can mark the
+	// iterator ended there, but must not free either state until both sends
+	// have returned and any new request ID is installed.
+	it := p.iterator
+	if it != nil { assert(!it.busy); it.busy = true }
 	ordered_delete(p)
 	p.gap = false
-	if p.max_reset_attempts > 0 { p.reset_attempts += 1 }
-	err := nats.Error.Cancelled if p.stopped else (ordered_create(p) if p.c.state == .Ready else nats.Error.Disconnected)
+	err := nats.Error.Disconnected
+	if !p.stopped && !p.draining && !(it != nil && it.ended) && ordered_delivery_active(p) {
+		err = ordered_create(p)
+		if err == .None && p.max_reset_attempts > 0 { p.reset_attempts += 1 }
+	}
+	if it != nil {
+		it.busy = false
+		if it.ended { messages_drive(it); return }
+	}
+	if p.draining && p.create == 0 { ordered_finish(p, nil); return }
 	if p.stopped && p.create != 0 { _ = nats.cancel_request(p.c, p.create) }
-	else if !p.stopped && (err == .Disconnected || p.c.state != .Ready) { ordered_recover(p, nats.Error.Disconnected) }
+	else if !p.stopped && err != .None && (err == .Disconnected || !ordered_delivery_active(p)) { ordered_recover(p, nats.Error.Disconnected) }
 	else if err != .None { ordered_finish(p, err) }
 }
 
 @(private)
+ordered_delivery_active :: proc(p: ^Ordered_State) -> bool {
+	_, active := nats.delivery_session(p.c)
+	return active
+}
+
+@(private)
+ordered_iterator_disconnected :: proc(p: ^Ordered_State) -> bool {
+	if p.iterator == nil || !p.iterator.options.stop_on_disconnect { return false }
+	session, active := nats.delivery_session(p.c)
+	return !active || session != p.iterator.session
+}
+
+@(private)
 ordered_delete :: proc(p: ^Ordered_State) {
-	if p.c.state == .Ready {
+	if ordered_delivery_active(p) {
 		// This RPC can complete after on_done releases the caller's allocator.
 		context.allocator = runtime.heap_allocator()
 		_, _ = consumer_delete(p.c, p.stream, string(p.name[:]), proc(_: ^nats.Connection, _: Delete_Result, _: Error, _: rawptr) {}, timeout = time.Second, route = p.route)
@@ -430,6 +506,12 @@ ordered_delete :: proc(p: ^Ordered_State) {
 
 @(private)
 ordered_finish :: proc(p: ^Ordered_State, err: Error) {
+	if p.iterator != nil {
+		p.phase = .Starting
+		messages_end(p.iterator, err)
+		messages_drive(p.iterator)
+		return
+	}
 	runtime.delete_key(&ordered_active, p.id)
 	if len(ordered_active) == 0 { delete(ordered_active); ordered_active = nil }
 	if p.retry != nil {

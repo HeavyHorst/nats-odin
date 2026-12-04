@@ -35,6 +35,12 @@ Messages_Options :: struct {
 // the names, priority strings and queued messages. A failed start is reusable.
 messages_start :: proc(it: ^Messages, options: Messages_Options = {}, expires := time.Second,
 	timeout := DEFAULT_TIMEOUT, idle_heartbeat: time.Duration = 0) -> nats.Error {
+	return messages_start_prefetch(it, options, expires, timeout, idle_heartbeat)
+}
+
+@(private)
+messages_start_prefetch :: proc(it: ^Messages, options: Messages_Options, expires, timeout, idle_heartbeat: time.Duration,
+	ordered: ^Ordered_State = nil) -> nats.Error {
 	if it == nil || it.connection == nil { return .Invalid_Argument }
 	if it.state != nil || it.closed || it.connection.state != .Ready { return .Invalid_State }
 	opts := options
@@ -43,6 +49,9 @@ messages_start :: proc(it: ^Messages, options: Messages_Options = {}, expires :=
 		opts.threshold_messages < 0 || opts.threshold_messages > opts.max_messages ||
 		opts.threshold_bytes < 0 || opts.threshold_bytes > opts.max_bytes || expires <= 0 || timeout <= expires {
 		return .Invalid_Argument
+	}
+	if ordered != nil && opts.max_bytes > 0 && !supports_pull_bytes(nats.server_info(it.connection).version) {
+		return .Unsupported_Server
 	}
 	if opts.threshold_messages == 0 { opts.threshold_messages = (opts.max_messages + 1) / 2 }
 	if opts.threshold_bytes == 0 { opts.threshold_bytes = opts.max_bytes / 2 + opts.max_bytes % 2 }
@@ -53,7 +62,10 @@ messages_start :: proc(it: ^Messages, options: Messages_Options = {}, expires :=
 		queue = make([]Messages_Entry, opts.max_messages)})
 	p.options.priority.group = strings.clone(opts.priority.group)
 	p.options.priority.id = strings.clone(opts.priority.id)
-	if err := messages_refill(p); err != .None { messages_free(p); return err }
+	err := ordered_create(ordered) if ordered != nil else messages_refill(p)
+	if err != .None { messages_free(p); return err }
+	p.ordered = ordered
+	if ordered != nil { ordered.iterator = p }
 	it.state = p
 	p.close_waiter = {terminal_only = true, data = p, handler = proc(_: ^nats.Connection, _: bool, data: rawptr) {
 		p := (^Messages_State)(data)
@@ -117,6 +129,7 @@ messages_drain :: proc(it: ^Messages) -> nats.Error {
 	stream, consumer: string,
 	route: Route,
 	options: Messages_Options,
+	ordered: ^Ordered_State,
 	allocator: mem.Allocator,
 	expires, timeout, heartbeat: time.Duration,
 	session: time.Tick,
@@ -133,7 +146,12 @@ messages_drain :: proc(it: ^Messages) -> nats.Error {
 	data: rawptr,
 	close_waiter, reconnect_waiter: nats.Connection_Waiter,
 	waiting, busy, ended, discard, byte_blocked: bool,
-	err: Error,
+	err: Error, // Terminal if ended; otherwise an ordered reset waiting for the queue to empty.
+}
+
+@(private)
+messages_consumer :: proc(p: ^Messages_State) -> string {
+	return string(p.ordered.name[:]) if p.ordered != nil else p.consumer
 }
 
 @(private)
@@ -148,11 +166,17 @@ messages_refill :: proc(p: ^Messages_State) -> nats.Error {
 	available_bytes := p.options.max_bytes - bytes
 	if p.options.max_bytes > 0 && available_bytes == 0 { return .None }
 	batch := p.options.max_messages - count
+	if p.ordered != nil {
+		if p.ordered.phase != .Starting || p.err != nil { return .None }
+		if p.ordered.stop_after > 0 { batch = min(batch, p.ordered.stop_after - p.ordered.received) }
+	}
 	if p.route.length != 0 && !p.route.domain { batch = 1 }
 	p.pull_bytes, p.byte_rejected = available_bytes, false
 	deadline := time.tick_add(time.tick_now(), p.timeout)
 	err: nats.Error
-	p.pull, err = fetch_batch(p.c, p.stream, p.consumer, batch, deadline, on_messages_message, on_messages_done,
+	// An ordered refill can run inline on Next, with an allocator unrelated to Core's transport.
+	context.allocator = runtime.heap_allocator() if p.ordered != nil else context.allocator
+	p.pull, err = fetch_batch(p.c, p.stream, messages_consumer(p), batch, deadline, on_messages_message, on_messages_done,
 		p, false, p.expires, confirmed_end = true, max_bytes = available_bytes, route = p.route, idle_heartbeat = p.heartbeat,
 		priority = p.options.priority, byte_rejected = &p.byte_rejected)
 	return err
@@ -163,10 +187,24 @@ on_messages_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr
 	p := (^Messages_State)(data)
 	if p.ended { return }
 	meta, ok := pull_metadata(msg.reply)
-	if !ok || meta.stream != p.stream || meta.consumer != p.consumer {
+	ordered := p.ordered
+	if !ok || meta.stream != p.stream || meta.consumer != messages_consumer(p) || ordered != nil && meta.deliveries != 1 {
 		messages_end(p, Client_Error.Invalid_Response)
 		messages_drive(p)
 		return
+	}
+	if ordered != nil {
+		if meta.sequence != ordered.sequence + 1 || meta.revision <= ordered.revision {
+			messages_set_error(p, Client_Error.Invalid_Response)
+			_ = cancel_fetch(c, p.pull)
+			return
+		}
+		// Recovery is deferred until the queue is handed to Next, so this
+		// high-water mark never advances the restart past an unread message.
+		ordered.sequence, ordered.revision = meta.sequence, meta.revision
+		ordered.start = .By_Start_Sequence
+		ordered.recovering, ordered.reset_attempts = false, 0
+		if ordered.stop_after > 0 { ordered.received += 1 }
 	}
 	nats.set_reply_stream_idle(c, nats.Subscription_ID(p.pull), true)
 	if p.options.priority.pinned {
@@ -182,6 +220,9 @@ on_messages_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr
 		slice.clone(msg.data, p.allocator), strings.clone(msg.headers, p.allocator)}, size}
 	p.queued_bytes += size
 	p.count += 1
+	if ordered != nil && ordered.stop_after > 0 && ordered.received == ordered.stop_after {
+		messages_end(p, nats.Error.Cancelled)
+	}
 	messages_drive(p)
 }
 
@@ -201,11 +242,15 @@ on_messages_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: rawptr
 		p.byte_blocked = false
 		switch {
 		case err == nil:
+			if p.ordered != nil { p.ordered.recovering = false }
 			if p.byte_rejected {
 				if p.pull_bytes == p.options.max_bytes && result.received == 0 {
 					messages_end(p, Status{code = 409, description = "Message Size Exceeds MaxBytes"})
 				} else { p.byte_blocked = p.count != 0 }
 			}
+		case p.ordered != nil && p.err != nil: // A delivery gap cancelled this round; keep its cause.
+		case p.ordered != nil && (ordered_recoverable_pull(err) || err == Error(Client_Error.No_Heartbeat)):
+			messages_set_error(p, err)
 		case err == Error(Client_Error.No_Heartbeat) || pull_leadership_changed(err): // Replace this round's unused credit.
 		case err == Error(nats.Error.Disconnected) && !p.options.stop_on_disconnect:
 		case:
@@ -252,13 +297,30 @@ messages_end :: proc(p: ^Messages_State, err: Error, replace := false) {
 		nbio.remove(p.waiting_retry)
 		p.waiting_retry = nil
 	}
-	if status, ok := p.err.(Status); ok { delete(status.description, runtime.heap_allocator()) }
-	p.ended, p.err = true, err
-	if status, ok := err.(Status); ok {
-		// A terminal callback can destroy the iterator allocator while still
-		// borrowing this error. Keep the status independent of that allocator.
-		status.description = strings.clone(status.description, runtime.heap_allocator())
-		p.err = status
+	p.ended = true
+	messages_set_error(p, err)
+}
+
+@(private)
+messages_set_error :: proc(p: ^Messages_State, err: Error) {
+	messages_free_error(p.err)
+	p.err = err
+	// RPC responses and status frames borrow their descriptions. A terminal
+	// callback can also destroy the allocator the iterator was started with.
+	#partial switch e in err {
+	case Status:
+		p.err = Status{e.code, strings.clone(e.description, runtime.heap_allocator())}
+	case API_Error:
+		p.err = API_Error{e.code, e.err_code, strings.clone(e.description, runtime.heap_allocator())}
+	case:
+	}
+}
+
+@(private)
+messages_free_error :: proc(err: Error) {
+	#partial switch e in err {
+	case Status: delete(e.description, runtime.heap_allocator())
+	case API_Error: delete(e.description, runtime.heap_allocator())
 	}
 }
 
@@ -274,6 +336,18 @@ messages_drive :: proc(p: ^Messages_State) {
 		if p.ended && p.pull != 0 && !p.cancelling {
 			p.cancelling = true
 			_ = cancel_fetch(p.c, p.pull)
+		}
+		if ordered := p.ordered; p.ended && ordered != nil && p.pull == 0 {
+			if ordered.create != 0 { _ = nats.cancel_request(p.c, ordered.create) }
+			if ordered.create == 0 {
+				if ordered.retry != nil {
+					nats.remove_connection_waiter(p.c, &ordered.waiter)
+					nbio.remove(ordered.retry)
+				}
+				ordered_delete(ordered)
+				ordered_free(ordered)
+				p.ordered = nil
+			}
 		}
 		if p.count > 0 && (p.discard || p.handler != nil) {
 			entry := p.queue[p.head]
@@ -294,13 +368,38 @@ messages_drive :: proc(p: ^Messages_State) {
 			continue
 		}
 		if p.ended {
-			if p.pull == 0 && p.count == 0 && (p.handler != nil || p.discard) {
+			if p.pull == 0 && p.ordered == nil && p.count == 0 && (p.handler != nil || p.discard) {
 				messages_detach(p)
 				c, handler, err, data := p.c, p.handler, p.err, p.data
 				messages_free(p)
 				if handler != nil { handler(c, {}, err, data) }
-				if status, ok := err.(Status); ok { delete(status.description, runtime.heap_allocator()) }
+				messages_free_error(err)
 				return
+			}
+		} else if p.ordered != nil {
+			ordered := p.ordered
+			if ordered.phase == .Starting && p.pull == 0 {
+				if (!active || session != p.session) && p.err == nil { messages_set_error(p, nats.Error.Disconnected) }
+				if p.err != nil {
+					if p.waiting_retry != nil { nbio.remove(p.waiting_retry); p.waiting_retry = nil }
+					p.waiting_delay = 0
+					if p.count == 0 {
+						err := p.err
+						p.err = nil
+						ordered_recover(ordered, err)
+						messages_free_error(err)
+						if p.ended { continue }
+					}
+				} else if active {
+					if err := messages_refill(p); err != .None || p.ended {
+						if !p.ended {
+							if err == .Disconnected || !ordered_delivery_active(ordered) {
+								messages_set_error(p, nats.Error.Disconnected)
+							} else { messages_end(p, err) }
+						}
+						continue
+					}
+				}
 			}
 		} else if active {
 			if err := messages_refill(p); err != .None { messages_end(p, err); continue }

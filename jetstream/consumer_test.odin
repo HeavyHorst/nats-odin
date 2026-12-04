@@ -1,7 +1,9 @@
 package jetstream
 
 import "../nats"
+import "base:runtime"
 import "core:nbio"
+import "core:strings"
 import "core:testing"
 import "core:time"
 
@@ -59,4 +61,79 @@ test_messages_waiting_deadline_during_close :: proc(t: ^testing.T) {
 	c.state, c.receiving = .Closed, false
 	if it.state != nil { messages_drive(it.state) }
 	testing.expect(t, r.calls == 1 && r.err == Error(nats.Error.Disconnected) && it.closed)
+}
+
+@(test)
+test_ordered_retry_send_reentrant_teardown :: proc(t: ^testing.T) {
+	assert(nbio.acquire_thread_event_loop() == nil)
+	defer nbio.release_thread_event_loop()
+	Result :: struct { it: ^Messages, state: ^Ordered_State, drain: bool, disconnects, callbacks: int }
+	for fail_delete in ([2]bool{true, false}) {
+		for drain in ([2]bool{true, false}) {
+			c: nats.Connection
+			when ODIN_TEST {
+				context.allocator = runtime.heap_allocator()
+				nats.test_setup_tls_write_failure(&c)
+				id, err := nats.request(&c, "held", nil, proc(_: ^nats.Connection, _: nats.Message, err: nats.Error, _: rawptr) {
+					assert(err == .Cancelled)
+				})
+				assert(err == .None && nats.cancel_request(&c, id) == .None)
+			}
+			it := Messages{connection = &c, stream = "ORDERED"}
+			ordered := ordered_new(&c, it.stream, {}, time.Second, DEFAULT_TIMEOUT, {})
+			if fail_delete { copy(ordered.name[:], "0123456789abcdef0123456789abcdef") }
+			// No name means DELETE is rejected before reaching TLS, so in the
+			// second case the send that fails is the CREATE publish.
+			p := new_clone(Messages_State{it = &it, c = &c, ordered = ordered, allocator = context.allocator})
+			it.state, ordered.iterator = p, p
+			r := Result{it = &it, state = ordered, drain = drain}
+			p.handler = proc(_: ^nats.Connection, _: nats.Message, err: Error, data: rawptr) {
+				r := (^Result)(data)
+				assert(r.disconnects == 1 && r.it.closed && r.it.state == nil && err == Error(nats.Error.Cancelled))
+				r.callbacks += 1
+			}
+			p.data = &r
+			nats.set_lifecycle_handler(&c, proc(c: ^nats.Connection, event: nats.Lifecycle_Event, err: nats.Error, data: rawptr) {
+				if event != .Disconnected { return }
+				r := (^Result)(data)
+				p := r.it.state
+				assert(err == .TLS && p.ordered == r.state)
+				assert((messages_drain(r.it) if r.drain else messages_stop(r.it)) == .None)
+				assert(p.ordered == r.state && p.ended && r.callbacks == 0)
+				r.disconnects += 1
+				nats.close(c) // Cancel Core retry; the test does not have a network peer.
+			}, &r)
+			c.tls.pumping = false
+			ordered_retry(ordered)
+			assert(nbio.run() == nil)
+			testing.expect(t, c.state == .Closed && c.request_id == 1 && r.callbacks == 1)
+		}
+	}
+}
+
+@(test)
+test_ordered_refill_tls_failure_waits_for_reconnect :: proc(t: ^testing.T) {
+	assert(nbio.acquire_thread_event_loop() == nil)
+	defer nbio.release_thread_event_loop()
+	c: nats.Connection
+	when ODIN_TEST {
+		context.allocator = runtime.heap_allocator()
+		nats.test_setup_tls_write_failure(&c)
+	}
+	it := Messages{connection = &c, stream = "ORDERED"}
+	ordered := ordered_new(&c, it.stream, {max_reset_attempts = 1}, time.Second, DEFAULT_TIMEOUT, {})
+	copy(ordered.name[:], "0123456789abcdef0123456789abcdef")
+	// Model a confirmed CREATE without a pull yet; the refill hits SSL_write.
+	p := new_clone(Messages_State{it = &it, c = &c, ordered = ordered, allocator = context.allocator,
+		stream = strings.clone(it.stream), options = {max_messages = 1, threshold_messages = 1}, expires = time.Second, timeout = DEFAULT_TIMEOUT})
+	it.state, ordered.iterator = p, p
+	c.tls.pumping = false
+	messages_drive(p)
+	assert(c.state == .Reconnecting && ordered.phase == .Waiting && ordered.reset_attempts == 0 && !p.ended)
+	assert(messages_stop(&it) == .None)
+	{
+		context.allocator = runtime.heap_allocator()
+		nats.close(&c)
+	}
+	testing.expect(t, nbio.run() == nil && c.state == .Closed && it.closed)
 }

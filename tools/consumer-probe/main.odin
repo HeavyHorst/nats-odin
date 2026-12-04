@@ -29,7 +29,7 @@ done :: proc(_: ^nats.Connection, err: js.Error, data: rawptr) {
 }
 
 main :: proc() {
-	assert(len(os.args) == 2 || len(os.args) == 3 && os.args[2] == "wire")
+	assert(len(os.args) == 2 || len(os.args) == 3 && (os.args[2] == "wire" || os.args[2] == "ordered-ws"))
 	assert(nbio.acquire_thread_event_loop() == nil)
 	defer nbio.release_thread_event_loop()
 	tracker: mem.Tracking_Allocator
@@ -45,11 +45,17 @@ main :: proc() {
 	if len(os.args) == 3 {
 		c := new(nats.Connection)
 		connect(c, os.args[1])
-		wire(c) // Releases the closed connection from its final Next callback.
+		if os.args[2] == "wire" {
+			wire(c) // Releases the closed connection from its final Next callback.
+		} else {
+			wire_ordered_ws(c)
+			free(c)
+		}
 		return
 	}
 	c: nats.Connection
 	connect(&c, os.args[1])
+	broker_ordered_messages(&c)
 	r: Result
 	_, err := js.consumer_info(&c, "CP_GO", "GO_CONFIG", proc(_: ^nats.Connection, info: js.Consumer_Info, err: js.Error, data: rawptr) {
 		check(err)
@@ -227,7 +233,7 @@ main :: proc() {
 	nats.close(&c)
 	for c.state != .Closed { assert(nbio.tick(time.Millisecond) == nil) }
 	assert(nbio.run() == nil)
-	fmt.println("PASS: Go config/ACK/Next, StopAfter, byte budgets, Messages prefetch/drain, ordered cursor and multi-filter recovery, priority, reconnect opt-out")
+	fmt.println("PASS: Go config/ACK/Next, StopAfter, byte budgets, Messages and Ordered prefetch/drain, ordered cursor and multi-filter recovery, priority, reconnect opt-out")
 }
 
 priority :: proc(c: ^nats.Connection) {
