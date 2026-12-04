@@ -35,6 +35,75 @@ create_stream :: proc(c: ^nats.Connection, name, subject: string) {
 	assert(err == .None && nbio.run_until(&done) == nil && done)
 }
 
+test_wildcard_cas :: proc(c: ^nats.Connection) {
+	create_stream(c, "PUBLISH_CAS", "publisher.cas.>")
+	Target :: "publisher.cas.command"
+	Sequence_Header :: "nats-expected-last-subject-sequence"
+	Filter_Header :: "nats-expected-last-subject-sequence-subject"
+	for invalid in ([4]js.Publish_Conditions{
+		{last_subject = "publisher.cas.*"},
+		{last_subject = "publisher.cas.>.event", last_subject_sequence = u64(0)},
+		{last_subject = "publisher.cas.ev*", last_subject_sequence = u64(0)},
+		{last_subject = "publisher.cas..*", last_subject_sequence = u64(0)},
+	}) {
+		id, err := js.publish(c, Target, nil, unexpected, conditions = invalid)
+		assert(id == 0 && err == .Invalid_Argument)
+	}
+	// A typed sequence owns both headers, even without an explicit filter.
+	id, err := js.publish(c, Target, nil, unexpected, headers = {{Filter_Header, "publisher.cas.*"}},
+		conditions = {last_subject_sequence = u64(0)})
+	assert(id == 0 && err == .Invalid_Argument)
+
+	publish_wait := proc(c: ^nats.Connection, subject: string, conditions: js.Publish_Conditions = {},
+		headers: []nats.Header = nil) -> Pub_Result {
+		r: Pub_Result
+		_, err := js.publish(c, subject, nil, pub_result, &r, headers = headers, conditions = conditions)
+		assert(err == .None, fmt.tprintf("publish %s with filter %q: %v", subject, conditions.last_subject, err))
+		assert(nbio.run_until(&r.done) == nil && r.done)
+		return r
+	}
+	// The raw form proves the broker accepts the very same wildcard headers.
+	raw := publish_wait(c, Target, headers = {{"Nats-Expected-Last-Subject-Sequence", "0"},
+		{"Nats-Expected-Last-Subject-Sequence-Subject", "publisher.cas.single.*"}})
+	assert(raw.err == nil && raw.seq == 1)
+	group, group_err := js.publish_group_open(c, 1)
+	assert(group_err == .None)
+	defer assert(js.publish_group_cleanup(&group) == .None)
+	for row in ([2]struct { filter, first, unrelated, matching: string }{
+		{"publisher.cas.single.*", "publisher.cas.single.first", "publisher.cas.single.deep.noise", "publisher.cas.single.next"},
+		{"publisher.cas.multi.>", "publisher.cas.multi.first", "publisher.cas.other.noise", "publisher.cas.multi.deep.next"},
+	}) {
+		first := publish_wait(c, row.first)
+		unrelated := publish_wait(c, row.unrelated)
+		assert(first.err == nil && unrelated.err == nil && unrelated.seq == first.seq + 1)
+		conditions := js.Publish_Conditions{last_subject = row.filter, last_subject_sequence = first.seq}
+
+		before := c.statistics.out_messages
+		for header in ([2]nats.Header{{Sequence_Header, "0"}, {Filter_Header, row.first}}) {
+			id, err := js.publish(c, Target, nil, unexpected, headers = {header}, conditions = conditions)
+			assert(id == 0 && err == .Invalid_Argument && c.statistics.out_messages == before)
+		}
+		// The CAS target is outside the filter, and the unrelated message is
+		// newer than the last match in the same stream.
+		accepted := publish_wait(c, Target, conditions)
+		assert(accepted.err == nil && accepted.seq == unrelated.seq + 1)
+		matching := publish_wait(c, row.matching)
+		assert(matching.err == nil && matching.seq == accepted.seq + 1)
+		stale := publish_wait(c, Target, conditions)
+		api, ok := stale.err.(js.API_Error)
+		assert(ok && api.err_code == 10071, fmt.tprintf("stale CAS with filter %q: %v", row.filter, stale.err))
+
+		// The updated sequence succeeds, and the rejected publish didn't write.
+		conditions.last_subject_sequence = matching.seq
+		r: Pub_Result
+		_, err := js.publish_group_send(&group, Target, nil, pub_result, &r, conditions = conditions)
+		assert(err == .None && nbio.run_until(&r.done) == nil && r.done)
+		assert(r.err == nil && r.seq == matching.seq + 1 && js.publish_group_pending(&group) == 0)
+		fmt.printf("CAS %s: match=%d unrelated=%d accepted=%d new_match=%d stale_error=%d recovered=%d\n",
+			row.filter, first.seq, unrelated.seq, accepted.seq, matching.seq, api.err_code, r.seq)
+	}
+}
+
 test_retries :: proc(c: ^nats.Connection) {
 	r: Pub_Result
 	before := c.statistics.out_messages
@@ -262,6 +331,7 @@ main :: proc() {
 	for c.state != .Ready && c.state != .Closed { assert(nbio.tick(time.Millisecond) == nil) }
 	assert(c.state == .Ready)
 	test_lookup(&c)
+	test_wildcard_cas(&c)
 	test_retries(&c)
 	test_retry_budget(&c)
 	test_group(&c)

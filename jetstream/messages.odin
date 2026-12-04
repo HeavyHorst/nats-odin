@@ -206,7 +206,7 @@ on_messages_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: rawptr
 					messages_end(p, Status{code = 409, description = "Message Size Exceeds MaxBytes"})
 				} else { p.byte_blocked = p.count != 0 }
 			}
-		case err == Error(Client_Error.No_Heartbeat): // Replace this round's unused credit.
+		case err == Error(Client_Error.No_Heartbeat) || pull_leadership_changed(err): // Replace this round's unused credit.
 		case err == Error(nats.Error.Disconnected) && !p.options.stop_on_disconnect:
 		case:
 			if is_status && status.code == 423 && p.options.priority.pinned && p.options.priority.id != "" {

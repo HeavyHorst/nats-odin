@@ -25,7 +25,8 @@ Consume_Options :: struct {
 // consumption resumes with a fresh pull if Core reconnects, or completes with
 // Disconnected if the connection closes. A local round timeout or terminal
 // broker status (such as 409 Server Shutdown) ends consumption without retry.
-// A missing opt-in idle heartbeat replaces the pull, unless draining.
+// A missing opt-in idle heartbeat or 409 Leadership Change replaces the pull,
+// unless draining.
 // Start errors are returned without callbacks. After a successful start,
 // on_done runs exactly once, with nats.Error.Cancelled on an explicit stop.
 // Any description in the callback's error is borrowed for that call.
@@ -159,7 +160,7 @@ on_consume_round_done :: proc(c: ^nats.Connection, result: Fetch_Result, data: r
 		p.options.priority.id = ""
 		err = nil
 	}
-	if err == Error(Client_Error.No_Heartbeat) && !p.draining { err = nil }
+	if !p.draining && (err == Error(Client_Error.No_Heartbeat) || pull_leadership_changed(err)) { err = nil }
 	if err == nil {
 		// The completed round was removed before starting its replacement.
 		// For a waiting pull with no byte limit, Exhausted means broker expiry.
@@ -189,6 +190,13 @@ on_consume_round_done :: proc(c: ^nats.Connection, result: Fetch_Result, data: r
 		return
 	}
 	finish_consume(p, err)
+}
+
+// The broker invalidated this pull's remaining credit on the old leader.
+@(private)
+pull_leadership_changed :: proc(err: Error) -> bool {
+	status, ok := err.(Status)
+	return ok && status.code == 409 && status.description == "Leadership Change"
 }
 
 @(private)

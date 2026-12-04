@@ -1278,34 +1278,55 @@ integration_jetstream_publish_group :: proc(c: ^nats.Connection) {
 integration_jetstream_consumer_upsert :: proc(c: ^nats.Connection) {
 	Other_Consumer :: "UPSERT_PROBE"
 	r: JS_Result
-	Upsert_Subject :: "$JS.API.CONSUMER.CREATE." + JS_Stream + "." + Other_Consumer + "." + JS_Subject
-	observed := 0
-	sid, sub_err := nats.subscribe(c, Upsert_Subject, proc(_: ^nats.Connection, msg: nats.Message, data: rawptr) {
-		assert(msg.subject == Upsert_Subject && msg.reply != "")
-		(^int)(data)^ += 1
-	}, &observed)
-	assert(sub_err == .None)
-	for wait in ([2]time.Duration{2 * time.Second, 7 * time.Second}) {
+	Base_Subject :: "$JS.API.CONSUMER.CREATE." + JS_Stream + "." + Other_Consumer
+	subscriptions: [2]nats.Subscription_ID
+	observed: [2]int
+	for subject, i in ([2]string{Base_Subject, Base_Subject + "." + JS_Subject}) {
+		sid, err := nats.subscribe(c, subject, proc(_: ^nats.Connection, msg: nats.Message, data: rawptr) {
+			assert(msg.reply != "")
+			(^int)(data)^ += 1
+		}, &observed[i])
+		assert(err == .None)
+		subscriptions[i] = sid
+	}
+	for row in ([7]struct { send: type_of(js.consumer_create), seconds, api_code: int, opt_in, scoped: bool }{
+		{js.consumer_update, 2, 10149, true, true}, // Update must not create a consumer.
+		{js.consumer_create, 2, 0, true, true},
+		{js.consumer_create, 3, 10148, true, true}, // Create must not replace a different config.
+		{js.consumer_update, 7, 0, true, true},
+		{js.consumer_create_or_update, 11, 0, false, true},
+		{js.consumer_update, 13, 0, false, false},
+		{js.consumer_create, 13, 0, false, false},
+	}) {
 		r = {}
 		before := nats.stats(c).out_messages
-		_, err := js.consumer_create_or_update(c, JS_Stream, {name = Other_Consumer, filter_subject = JS_Subject, ack_wait = wait}, proc(_: ^nats.Connection, info: js.Consumer_Info, err: js.Error, data: rawptr) {
+		previous := observed
+		_, err := row.send(c, JS_Stream, {name = Other_Consumer, filter_subject = JS_Subject,
+			ack_wait = time.Duration(row.seconds) * time.Second, filter_endpoint = row.opt_in}, proc(_: ^nats.Connection, info: js.Consumer_Info, err: js.Error, data: rawptr) {
 			if err == nil {
 				assert(info.stream_name == JS_Stream && info.name == Other_Consumer && info.config.filter_subject == JS_Subject)
 				(^JS_Result)(data).count = u64(info.config.ack_wait / time.Second)
 			}
 			js_result(data, err)
-		}, &r)
+		}, &r, 5 * time.Second, {})
 		assert(err == .None)
-		js_wait(&r)
-		assert(r.count == u64(wait / time.Second) && nats.stats(c).out_messages == before + 1)
+		js_wait(&r, row.api_code)
+		assert((row.api_code != 0 || r.count == u64(row.seconds)) && nats.stats(c).out_messages == before + 1)
+		flush(c)
+		previous[int(row.scoped)] += 1
+		assert(observed == previous)
 	}
-	flush(c)
-	assert(observed == 2 && nats.unsubscribe(c, sid) == .None)
+	for filter in ([2]string{"", "jet.*"}) {
+		id, err := js.consumer_create(c, JS_Stream, {name = Other_Consumer, filter_subject = filter, filter_endpoint = true},
+			proc(_: ^nats.Connection, _: js.Consumer_Info, _: js.Error, _: rawptr) { panic("invalid filter endpoint invoked callback") })
+		assert(id == 0 && err == .Invalid_Argument)
+	}
+	for sid in subscriptions { assert(nats.unsubscribe(c, sid) == .None) }
 	r = {}
 	_, err := js.consumer_delete(c, JS_Stream, Other_Consumer, js_delete_result, &r)
 	assert(err == .None)
 	js_wait(&r)
-	fmt.println("PASS: filtered consumer create and update each use one request")
+	fmt.println("PASS: consumer actions preserve existing endpoints, support filter-scoped opt-in, and use one request")
 }
 
 integration_jetstream_management :: proc(c: ^nats.Connection) {

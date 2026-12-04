@@ -6,9 +6,15 @@ import sys
 import time
 
 
+def status_frame(inbox, sid, code, description):
+    header = f"NATS/1.0 {code} {description}\r\n\r\n".encode()
+    return f"HMSG {inbox} {sid} {len(header)} {len(header)}\r\n".encode() + header + b"\r\n"
+
+
 def serve(conn, session, seen):
     conn.sendall(b'INFO {"version":"2.11.9","max_payload":1048576,"headers":true}\r\n')
     subs = {}
+    ordered_consumers = {}
     stale = None
     count_sid = None
     rejected_at = None
@@ -46,8 +52,24 @@ def serve(conn, session, seen):
                     if name == "CAP":
                         data = b'{"error":{"code":503,"err_code":10008,"description":"temporarily unavailable"}}'
                     else:
-                        assert name == "ORDERED" and request["config"]["opt_start_seq"] == attempt
-                        data = json.dumps({"stream_name": name, "name": consumer}).encode()
+                        config = request["config"]
+                        response = {"stream_name": name, "name": consumer}
+                        if name == "ORDERED":
+                            assert config["opt_start_seq"] == attempt
+                        elif name.startswith("O_LPS"):
+                            assert attempt == 1 or name == "O_LPS_EARLY"
+                            assert config["deliver_policy"] == "last_per_subject" and config["filter_subject"] == ">"
+                        elif name in ("O_LAST", "O_NEW") and attempt == 1:
+                            assert config["deliver_policy"] == name[2:].lower(), config
+                            assert config.get("opt_start_seq", 0) == 0, config
+                            response["delivered"] = {"consumer_seq": 0, "stream_seq": 4}
+                        else:
+                            assert name in ("O_LEAD", "O_LAST", "O_NEW") or (name in ("O_DRAIN", "O_OTHER") and attempt == 1)
+                            assert config["deliver_policy"] == "by_start_sequence"
+                            assert config["opt_start_seq"] == (1 if attempt == 1 else 5)
+                        assert consumer != ordered_consumers.get(name)
+                        ordered_consumers[name] = consumer
+                        data = json.dumps(response).encode()
                 conn.sendall(f"MSG {inbox} {sid} {len(data)}\r\n".encode() + data + b"\r\n")
                 continue
             if subject.startswith("$JS.API.CONSUMER.MSG.NEXT.ORDERED."):
@@ -57,6 +79,34 @@ def serve(conn, session, seen):
                 assert request["idle_heartbeat"] == 80_000_000
                 ack = f"$JS.ACK.ORDERED.{subject.rsplit('.', 1)[1]}.1.{attempt}.1.1.0"
                 conn.sendall(f"MSG test {subs[inbox]} {ack} 1\r\na\r\n".encode())
+                continue
+            if subject.startswith("$JS.API.CONSUMER.MSG.NEXT.O_"):
+                name, consumer = subject.split(".")[-2:]
+                seen[name + "_PULL"] += 1
+                attempt = seen[name + "_PULL"]
+                assert session == 1 and attempt == seen[name] and consumer == ordered_consumers[name]
+                sid = subs[inbox]
+
+                def ordered_delivery(revision, sequence, body):
+                    ack = f"$JS.ACK.{name}.{consumer}.1.{revision}.{sequence}.1.0"
+                    return f"MSG test {sid} {ack} 1\r\n{body}\r\n".encode()
+
+                assert request["batch"] == (1 if name == "O_LEAD" and attempt == 2 else 2)
+                if name == "O_LEAD" and attempt == 2:
+                    conn.sendall(ordered_delivery(7, 1, "b"))
+                elif name in ("O_LAST", "O_NEW"):
+                    # Inject a status frame before delivery; this is not a Raft failover.
+                    if attempt == 1:
+                        conn.sendall(status_frame(inbox, sid, 409, "Leadership Change"))
+                    else:
+                        conn.sendall(ordered_delivery(5, 1, "a") + ordered_delivery(6, 2, "b"))
+                elif name == "O_LPS" or (name == "O_LPS_EARLY" and attempt == 2):
+                    # a@1, old-b@2, b@3: the broker's initial selection omits old-b.
+                    conn.sendall(ordered_delivery(1, 1, "a") + ordered_delivery(3, 2, "b"))
+                else:
+                    data = b"" if name == "O_LPS_EARLY" else ordered_delivery(1 if name.startswith("O_LPS") else 4, 1, "a")
+                    description = {"O_OTHER": "Leadership Change pending", "O_LPS_DELETED": "Consumer Deleted"}.get(name, "Leadership Change")
+                    conn.sendall(data + status_frame(inbox, sid, 409, description))
                 continue
             assert subject.startswith("$JS.API.CONSUMER.MSG.NEXT.WIRE."), subject
             name = subject.rsplit(".", 1)[1]
@@ -70,8 +120,7 @@ def serve(conn, session, seen):
                     + bytes([96 + seq]) + b"\r\n" for seq in sequences))
 
             def status(code, description):
-                header = f"NATS/1.0 {code} {description}\r\n\r\n".encode()
-                return f"HMSG {inbox} {sid} {len(header)} {len(header)}\r\n".encode() + header + b"\r\n"
+                return status_frame(inbox, sid, code, description)
 
             if name in ("ONESHOT", "CONTINUOUS", "HEARTBEAT"):
                 assert request["batch"] == 1 and request["idle_heartbeat"] == 80_000_000
@@ -114,6 +163,17 @@ def serve(conn, session, seen):
             elif name == "TERMINAL":
                 assert attempt == 1 and request["batch"] == 1
                 conn.sendall(status(409, "Scripted terminal status"))
+            elif name in ("C_LEAD", "C_DRAIN", "C_OTHER", "F_LEAD", "M_LEAD", "M_DRAIN"):
+                assert session == 1
+                if attempt == 1:
+                    assert request["batch"] == 2
+                    if name != "F_LEAD":
+                        send(1)
+                    description = "Leadership Change pending" if name == "C_OTHER" else "Leadership Change"
+                    conn.sendall(status(409, description))
+                else:
+                    assert attempt == 2 and name in ("C_LEAD", "M_LEAD") and request["batch"] == 1
+                    send(2)
             elif name == "RESTART":
                 assert attempt <= 4 and request["batch"] == 2
                 if attempt == 1:
@@ -154,6 +214,12 @@ if __name__ == "__main__":
     assert 1 <= seen.pop("WAIT_FULL") <= 3
     assert seen == {"ONESHOT": 1, "CONTINUOUS": 2, "HEARTBEAT": 3, "COUNT": 2,
                     "BYTES": 2, "CAP": 2, "ORDERED": 2, "ORDERED_PULL": 2,
+                    "C_LEAD": 2, "C_DRAIN": 1, "C_OTHER": 1, "F_LEAD": 1, "M_LEAD": 2, "M_DRAIN": 1,
+                    "O_LEAD": 2, "O_LEAD_PULL": 2, "O_DRAIN": 1, "O_DRAIN_PULL": 1, "O_OTHER": 1, "O_OTHER_PULL": 1,
+                    "O_LAST": 2, "O_LAST_PULL": 2, "O_NEW": 2, "O_NEW_PULL": 2,
+                    "O_LPS": 1, "O_LPS_PULL": 1, "O_LPS_RESET": 1, "O_LPS_RESET_PULL": 1,
+                    "O_LPS_DELETED": 1, "O_LPS_DELETED_PULL": 1,
+                    "O_LPS_EARLY": 2, "O_LPS_EARLY_PULL": 2,
                     "RESTART": 4, "WAIT_STOP": 1, "WAIT_DRAIN": 1,
                     "PIN": 2, "STOP": 1, "TERMINAL": 1, "RECONNECT": 2, "CLOSE": 1, "CLOSED": 1}, seen
-    print("PASS: refill credits, MaxWaiting backoff/cancellation, pin recovery, callback teardown, heartbeat recovery, reconnect, reset cap and shutdown")
+    print("PASS: refill credits, MaxWaiting backoff/cancellation, pin and heartbeat recovery, leadership status frames, ordered CREATE boundaries and last-per-subject, callback teardown, reconnect, reset cap and shutdown")

@@ -196,6 +196,8 @@ wire :: proc(c: ^nats.Connection) {
 	assert(js.messages_stop(&it) == .None)
 	wire_lifetime(c)
 	wire_waiting_limit(c)
+	wire_leadership(c)
+	wire_ordered_leadership(c)
 
 	r = {}
 	_, err = js.ordered_fetch_no_wait(c, "CAP", 1, fail_message, proc(_: ^nats.Connection, result: js.Fetch_Result, data: rawptr) {
@@ -326,4 +328,106 @@ wire_waiting_limit :: proc(c: ^nats.Connection) {
 		(^Result)(data).done = true
 	}, &r) == .None)
 	wait(&r)
+}
+
+wire_leadership :: proc(c: ^nats.Connection) {
+	Consume_Test :: struct { r: Result, id: js.Consume_ID, drain: bool, failure: string }
+	for name in ([3]string{"C_LEAD", "C_DRAIN", "C_OTHER"}) {
+		s := Consume_Test{drain = name == "C_DRAIN", failure = "Leadership Change pending" if name == "C_OTHER" else
+			("Leadership Change" if name == "C_DRAIN" else "")}
+		id, err := js.consume(c, "WIRE", name, 2, proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+			s := (^Consume_Test)(data)
+			assert(string(msg.data) == ("a" if s.r.count == 0 else "b"))
+			s.r.count += 1
+			if s.drain { assert(js.consume_drain(c, s.id) == .None) }
+		}, proc(_: ^nats.Connection, err: js.Error, data: rawptr) {
+			s := (^Consume_Test)(data)
+			status, ok := err.(js.Status)
+			assert(!s.r.done)
+			if s.failure == "" { check(err); assert(s.r.count == 2) }
+			else { assert(ok && status.code == 409 && status.description == s.failure && s.r.count == 1) }
+			s.r.done = true
+		}, &s, options = {stop_after = 2})
+		assert(err == .None)
+		s.id = id
+		wait(&s.r)
+	}
+
+	r: Result
+	_, err := js.fetch(c, "WIRE", "F_LEAD", 2, proc(_: ^nats.Connection, _: nats.Message, _: rawptr) {
+		panic("unexpected delivery")
+	}, proc(_: ^nats.Connection, res: js.Fetch_Result, data: rawptr) {
+		status, ok := res.error.(js.Status)
+		assert(ok && status.code == 409 && status.description == "Leadership Change" && res.end == .Failed && res.received == 0)
+		(^Result)(data).done = true
+	}, &r)
+	assert(err == .None); wait(&r)
+
+	it := js.Messages{connection = c, stream = "WIRE", consumer = "M_LEAD"}
+	assert(js.messages_start(&it, {max_messages = 2, threshold_messages = 2}) == .None)
+	barrier(c) // The partial batch and leadership status arrive before PONG.
+	barrier(c) // The replacement pull fills the remaining queue slot.
+	assert(js.messages_drain(&it) == .None)
+	read_item(&it, "a", true); read_item(&it, "b", true)
+	assert(js.messages_stop(&it) == .None)
+
+	it = {connection = c, stream = "WIRE", consumer = "M_DRAIN"}
+	assert(js.messages_start(&it, {max_messages = 2}) == .None)
+	assert(js.messages_next(&it, proc(_: ^nats.Connection, msg: nats.Message, err: js.Error, data: rawptr) {
+		check(err)
+		assert(string(msg.data) == "a" && js.messages_drain((^js.Messages)(data)) == .None)
+	}, &it) == .None)
+	barrier(c)
+	r = {}
+	assert(js.messages_next(&it, proc(_: ^nats.Connection, _: nats.Message, err: js.Error, data: rawptr) {
+		assert(err == js.Error(nats.Error.Cancelled))
+		(^Result)(data).done = true
+	}, &r) == .None && r.done)
+}
+
+wire_ordered_leadership :: proc(c: ^nats.Connection) {
+	Ordered_Test :: struct { r: Result, id: js.Ordered_ID, drain: bool, failure: string, revisions: [2]u64 }
+	for name in ([9]string{"O_LEAD", "O_DRAIN", "O_OTHER", "O_LAST", "O_NEW", "O_LPS", "O_LPS_RESET", "O_LPS_DELETED", "O_LPS_EARLY"}) {
+		per_subject := name[:5] == "O_LPS"
+		start: js.Ordered_Start = .Last_Per_Subject if per_subject else .By_Start_Sequence
+		s := Ordered_Test{drain = name == "O_DRAIN", revisions = {1, 3} if per_subject else {4, 7}}
+		switch name {
+		case "O_LAST": start, s.revisions = .Last, {5, 6}
+		case "O_NEW": start, s.revisions = .New, {5, 6}
+		case "O_OTHER": s.failure = "Leadership Change pending"
+		case "O_DRAIN", "O_LPS_RESET": s.failure = "Leadership Change"
+		case "O_LPS_DELETED": s.failure = "Consumer Deleted"
+		}
+		on_message := proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+			s := (^Ordered_Test)(data)
+			meta, ok := js.message_metadata(msg)
+			assert(s.r.count < 2 && ok && meta.revision == s.revisions[s.r.count])
+			assert(string(msg.data) == ("a" if s.r.count == 0 else "b"))
+			s.r.count += 1
+			if s.drain { assert(js.ordered_drain(c, s.id) == .None) }
+		}
+		on_done := proc(_: ^nats.Connection, res: js.Fetch_Result, data: rawptr) {
+			s := (^Ordered_Test)(data)
+			assert(!s.r.done && res.received == s.r.count)
+			if s.failure == "" { check(res.error); assert(res.end == .Filled && res.received == 2) }
+			else {
+				status, ok := res.error.(js.Status)
+				assert(ok && status.code == 409 && status.description == s.failure && res.end == .Failed && res.received == 1)
+			}
+			s.r.done = true
+		}
+		id: js.Ordered_ID
+		err: nats.Error
+		cursor := js.Ordered_Cursor{connection = c, stream = name}
+		if name == "O_LEAD" {
+			id, err = js.ordered_cursor_fetch(&cursor, 2, on_message, on_done, &s)
+		} else {
+			id, err = js.ordered_fetch(c, name, 2, on_message, on_done, &s, options = {start = start})
+		}
+		assert(err == .None)
+		s.id = id
+		wait(&s.r)
+		if name == "O_LEAD" { assert(cursor.revision == 7 && cursor.pending == 0) }
+	}
+	assert(nats.stats(c).reconnects == 0)
 }

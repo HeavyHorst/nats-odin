@@ -235,6 +235,9 @@ durable pull consumer whether or not it exists. With a literal filter such as
 `orders.eu`, it uses `CONSUMER.CREATE.<stream>.<consumer>.orders.eu` under the
 selected API prefix, so publish permissions can be scoped to that filter.
 Wildcard or absent filters still use the endpoint without the filter suffix.
+`consumer_create` and `consumer_update` keep that unsuffixed endpoint by
+default, including with a literal filter. Set `filter_endpoint = true` in
+`Consumer_Config` to require the scoped endpoint; this needs one literal filter.
 Long API subjects and reply inboxes can produce a `PUB` line over 1,024 bytes.
 This fits the broker default of 4,096 bytes. If you lower `max_control_line`,
 allow enough room for the whole line or the broker can reject it and close
@@ -265,6 +268,8 @@ Both publish calls accept `conditions` for an expected last stream sequence,
 subject sequence or message ID, and a per-message TTL of at least one second. Set a
 sequence explicitly to zero to assert no previous message. The stream must
 enable message TTL for the TTL to take effect.
+Use `last_subject` with `last_subject_sequence` to check the newest message
+matching a subject filter, including `*` or `>`.
 `Publish_Retry` controls retries on protocol-level No Responders; by default
 there are two retries 250 ms apart under the original deadline. A timeout or
 lost ACK is not retried. The connection retains at most 2 MiB of retry data;
@@ -296,15 +301,18 @@ messages published after creation can arrive before that time. With no
 filter, `.Last_Per_Subject` uses `>`.
 
 If the consumer disappears, Core reconnects, or the client detects a delivery
-gap, it recreates the consumer. After a delivery it resumes at the next stream
-sequence, so recovery can only replay messages still in the stream. Before the
-first delivery, `.Last` and `.New` retain the boundary from a confirmed CREATE;
+gap, it recreates the consumer. An explicit `409 Leadership Change` also
+triggers recovery if received; Ordered uses a single-replica consumer, so
+this is not a guarantee of a Raft notification on broker failover. After a delivery it resumes
+at the next stream sequence and can only replay messages still in the stream.
+Before the first delivery, `.Last` and `.New` retain the boundary from a confirmed CREATE;
 `.Last_Per_Subject` can select a fresh set of last messages if recreated before
-the first delivery. Standalone fetches have separate cursors. Use `Ordered_Cursor`
-with `ordered_cursor_fetch` or `ordered_cursor_next` to keep the position across
-calls. Cursors reject `.Last_Per_Subject`, which cannot be resumed by sequence
-without changing the broker's original selection. Set `max_reset_attempts` to
-cap consecutive recoveries with no delivery.
+the first delivery. After a delivery, `.Last_Per_Subject` reports the recovery
+error rather than replaying older values. Standalone fetches have separate
+cursors. Use `Ordered_Cursor` with `ordered_cursor_fetch` or `ordered_cursor_next`
+to keep the position across calls. Cursors reject `.Last_Per_Subject`, which
+cannot be resumed by sequence without changing the broker's original selection.
+Set `max_reset_attempts` to cap consecutive recoveries with no delivery.
 The broker rejects this ACK-free consumer on WorkQueue streams and its
 single replica on replicated Interest streams.
 
@@ -367,8 +375,8 @@ it issues a fresh pull when Core reconnects. A local round timeout, terminal
 close, or terminal broker status (such as `409 Server Shutdown`, which may
 arrive before transport loss during a graceful restart) ends consumption.
 `consume` and the `Messages` iterator replace a pull after a missed heartbeat
-without forcing a Core reconnect. One-shot Fetch and Next still report
-`No_Heartbeat`.
+or `409 Leadership Change` without forcing a Core reconnect. Ordinary one-shot
+Fetch and Next still report those errors.
 Acknowledge messages as with `fetch`; call `consume_stop` to stop local delivery
 without deleting the consumer, including while waiting for reconnect.
 

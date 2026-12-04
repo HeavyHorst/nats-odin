@@ -147,6 +147,7 @@ Consumer_Config :: struct {
 	priority_policy: string `json:",omitempty"`, // Empty (default), pinned_client, overflow, prioritized.
 	priority_timeout: time.Duration `json:",omitempty"`,
 	priority_groups: []string `json:",omitempty"`,
+	filter_endpoint: bool `json:"-"`, // Require the filter-scoped API subject; needs a literal filter_subject.
 }
 Consumer_Sequence :: struct { consumer_seq, stream_seq: u64, last_active: string }
 Consumer_Priority_Group :: struct { group, pinned_client_id, pinned_ts: string }
@@ -181,7 +182,8 @@ Pub_Ack :: struct {
 }
 Publish_Conditions :: struct {
 	last_sequence, last_subject_sequence: Maybe(u64), // Explicit zero asserts no previous message.
-	last_subject, last_msg_id: string,
+	last_subject: string, // Optional subject filter (including wildcards) for last_subject_sequence; defaults to the publish subject.
+	last_msg_id: string,
 	ttl: time.Duration, // At least one second; zero omits the header.
 }
 Publish_Retry :: struct {
@@ -615,12 +617,14 @@ stream_delete_message :: proc(c: ^nats.Connection, stream: string, sequence: u64
 		struct { seq: u64, no_erase: bool }{sequence, !erase}, handler, data, timeout)
 }
 
+// Opt into the filter-scoped endpoint with config.filter_endpoint.
 consumer_create :: proc(c: ^nats.Connection, stream: string, config: Consumer_Config, handler: Consumer_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	return consumer_configure(c, stream, config, handler, data, timeout, "create", route)
 }
 
 // Replaces the supported consumer configuration, not a field
-// patch. Omitted filter and ACK settings are not carried forward.
+// patch. Omitted filter and ACK settings are not carried forward. Opt into
+// the filter-scoped endpoint with config.filter_endpoint.
 consumer_update :: proc(c: ^nats.Connection, stream: string, config: Consumer_Config, handler: Consumer_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
 	return consumer_configure(c, stream, config, handler, data, timeout, "update", route)
 }
@@ -634,6 +638,8 @@ consumer_create_or_update :: proc(c: ^nats.Connection, stream: string, config: C
 @(private)
 consumer_configure :: proc(c: ^nats.Connection, stream: string, config: Consumer_Config, handler: Consumer_Handler, data: rawptr, timeout: time.Duration, action: string, route: Route) -> (nats.Request_ID, nats.Error) {
 	config := config
+	literal_filter := config.filter_subject != "" && !strings.contains_any(config.filter_subject, "*>")
+	if config.filter_endpoint && !literal_filter { return 0, .Invalid_Argument }
 	if config.name == "" { config.name = config.durable_name }
 	generated: []byte
 	defer delete(generated)
@@ -660,7 +666,7 @@ consumer_configure :: proc(c: ^nats.Connection, stream: string, config: Consumer
 	} = {stream, action, config}
 	buf: Routed_Subject_Buffer
 	subject: string
-	if action == "" && config.filter_subject != "" && !strings.contains_any(config.filter_subject, "*>") {
+	if literal_filter && (config.filter_endpoint || action == "") {
 		subject = api_subject(&buf, route, "CONSUMER.CREATE.%s.%s.%s", stream, config.name, config.filter_subject)
 	} else {
 		subject = api_subject(&buf, route, "CONSUMER.CREATE.%s.%s", stream, config.name)
@@ -727,8 +733,7 @@ publish_until :: proc(c: ^nats.Connection, subject: string, payload: []byte, han
 	data: rawptr, deadline: time.Tick, headers: []nats.Header, msg_id, expected_stream: string,
 	conditions: Publish_Conditions = {}, retry: Maybe(Publish_Retry) = nil) -> (nats.Request_ID, nats.Error) {
 	if len(headers) > 128 || (expected_stream != "" && !valid_name(expected_stream)) ||
-	   (conditions.last_subject != "" && (conditions.last_subject_sequence == nil ||
-	     !valid_filter(conditions.last_subject) || strings.contains_any(conditions.last_subject, "*>"))) ||
+	   (conditions.last_subject != "" && (conditions.last_subject_sequence == nil || !valid_filter(conditions.last_subject))) ||
 	   (conditions.ttl != 0 && conditions.ttl < time.Second) { return 0, .Invalid_Argument }
 	fields: [135]nats.Header
 	n := copy(fields[:], headers)

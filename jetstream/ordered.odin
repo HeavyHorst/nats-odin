@@ -70,8 +70,10 @@ ordered_cursor_start :: proc(cursor: ^Ordered_Cursor, batch: int, on_message: Fe
 }
 
 // Deliver an ordered, continuous pull using a client-owned ephemeral consumer.
-// Deliveries are borrowed and need no ACK. A consumer sequence gap or lost
-// consumer triggers recreation from the last delivered stream sequence + 1.
+// Deliveries are borrowed and need no ACK. A consumer sequence gap, lost
+// consumer, or leadership change triggers recreation from the last delivered
+// stream sequence + 1. Last_Per_Subject cannot be recreated after delivery;
+// the original recovery error is reported instead.
 // Core reconnect, if configured, shares the same timeout budget as recreation.
 // Stream revisions need not be contiguous (filters, retention, and deletion).
 ordered_consume :: proc(c: ^nats.Connection, stream: string, batch: int,
@@ -83,6 +85,7 @@ ordered_consume :: proc(c: ^nats.Connection, stream: string, batch: int,
 // Fetch up to batch ordered messages, then complete and delete the temporary
 // consumer. CREATE, delivery and recovery share timeout. A broker expiry ends
 // a partial batch normally; a local deadline fails it. Use batch = 1 for Next.
+// The same Last_Per_Subject recovery limit applies as in ordered_consume.
 ordered_fetch :: proc(c: ^nats.Connection, stream: string, batch: int,
 	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr = nil,
 	options: Ordered_Options = {}, expires := time.Second, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (Ordered_ID, nats.Error) {
@@ -319,7 +322,7 @@ on_ordered_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr)
 	p.gap = !p.invalid && (meta.sequence != p.sequence + 1 || meta.revision <= p.revision)
 	if p.invalid || p.gap { _ = cancel_fetch(c, p.pull); return }
 	p.sequence, p.revision = meta.sequence, meta.revision
-	p.start = .By_Start_Sequence
+	if p.start != .Last_Per_Subject { p.start = .By_Start_Sequence }
 	p.reset_attempts = 0
 	if p.heartbeat > 0 { nats.set_reply_stream_idle(c, nats.Subscription_ID(p.pull), true) }
 	if p.cursor != nil { p.cursor.revision = meta.revision }
@@ -343,6 +346,7 @@ on_ordered_pull_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: ra
 	if p.draining { ordered_finish(p, result.error); return }
 	status, has_status := result.error.(Status)
 	if p.gap || result.error == Error(nats.Error.Disconnected) || result.error == Error(nats.Error.No_Responders) ||
+	   pull_leadership_changed(result.error) ||
 	   (p.on_fetched == nil && result.error == Error(Client_Error.No_Heartbeat)) ||
 	   has_status && (status.code == 409 && (status.description == "Consumer Deleted" || status.description == "Server Shutdown") ||
 	                  status.code == 404 && status.description == "Consumer Not Found") {
@@ -360,6 +364,8 @@ on_ordered_pull_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: ra
 @(private)
 ordered_recover :: proc(p: ^Ordered_State, err: Error) {
 	if p.draining { ordered_finish(p, err); return }
+	// Only the original consumer knows which older per-subject values to skip.
+	if p.start == .Last_Per_Subject && p.sequence != 0 { ordered_finish(p, err); return }
 	if p.c.state == .Closed || p.revision == max(u64) { ordered_finish(p, err); return }
 	if p.max_reset_attempts > 0 && p.reset_attempts >= p.max_reset_attempts { ordered_finish(p, err); return }
 	first := !p.recovering
