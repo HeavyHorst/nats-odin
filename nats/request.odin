@@ -27,6 +27,7 @@ Request_Retry :: struct { attempts: int, wait: time.Duration }
 	deadline: time.Tick,
 	allocator: mem.Allocator,
 	retry: ^Pending_Request_Retry,
+	large_reply: bool,
 }
 
 @(private) Pending_Request_Retry :: struct {
@@ -51,7 +52,18 @@ request :: proc(c: ^Connection, subject: string, data: []byte, handler: Request_
 // The allocator used to initialize the shared inbox must remain valid through .Closed.
 request_until :: proc(c: ^Connection, subject: string, data: []byte, deadline: time.Tick, handler: Request_Handler,
 	user_data: rawptr = nil, headers: []Header = nil) -> (Request_ID, Error) {
-	return request_until_with_retry(c, subject, data, deadline, {}, handler, user_data, headers)
+	return start_request(c, subject, data, deadline, {}, handler, user_data, headers)
+}
+
+// Like request_until, without retries, but allows up to 4 MiB of headers and
+// payload combined for this active request's exact reply on the shared inbox SID.
+// Other frames retain the 1 MiB limit. Exceeding the applicable limit closes
+// the connection with .Protocol and fails pending requests with .Disconnected.
+// If the deadline expires after the frame header was accepted, the body is
+// consumed without delivering a late reply.
+request_until_large_reply :: proc(c: ^Connection, subject: string, data: []byte, deadline: time.Tick, handler: Request_Handler,
+	user_data: rawptr = nil, headers: []Header = nil) -> (Request_ID, Error) {
+	return start_request(c, subject, data, deadline, {}, handler, user_data, headers, large_reply = true)
 }
 
 // Like request_until, but retry explicit no-responders replies. A retry keeps
@@ -59,6 +71,12 @@ request_until :: proc(c: ^Connection, subject: string, data: []byte, deadline: t
 // have a 2 MiB budget per connection; exceeding it returns .Backpressure before sending.
 request_until_with_retry :: proc(c: ^Connection, subject: string, data: []byte, deadline: time.Tick,
 	retry: Request_Retry, handler: Request_Handler, user_data: rawptr = nil, headers: []Header = nil) -> (Request_ID, Error) {
+	return start_request(c, subject, data, deadline, retry, handler, user_data, headers)
+}
+
+@(private)
+start_request :: proc(c: ^Connection, subject: string, data: []byte, deadline: time.Tick,
+	retry: Request_Retry, handler: Request_Handler, user_data: rawptr, headers: []Header, large_reply := false) -> (Request_ID, Error) {
 	if c.state != .Ready || c.drain_phase != .None { return 0, .Invalid_State }
 	if handler == nil || !valid_subject(subject, false) || retry.attempts < 0 || retry.wait < 0 ||
 	   (retry.attempts > 0 && retry.wait == 0) { return 0, .Invalid_Argument }
@@ -92,11 +110,13 @@ request_until_with_retry :: proc(c: ^Connection, subject: string, data: []byte, 
 		inbox := fmt.aprintf("%s.%s.", prefix, string(encoded))
 		wildcard := fmt.aprintf("%s*", inbox)
 		defer delete(wildcard)
-		if _, err := subscribe(c, wildcard, on_request_reply); err != .None {
+		sid, err := subscribe(c, wildcard, on_request_reply)
+		if err != .None {
 			delete(inbox)
 			return 0, err
 		}
 		c.inbox, c.inbox_allocator = inbox, context.allocator
+		c.inbox_sid = sid
 		c.requests = make(map[Request_ID]^Pending_Request)
 	}
 	remaining := time.tick_diff(time.tick_now(), deadline)
@@ -107,7 +127,7 @@ request_until_with_retry :: proc(c: ^Connection, subject: string, data: []byte, 
 	if err := publish(c, subject, data, reply, headers); err != .None { return 0, err }
 	c.request_id = id
 	pending := new_clone(Pending_Request{connection = c, id = id, handler = handler, user_data = user_data,
-		deadline = deadline, allocator = context.allocator})
+		deadline = deadline, allocator = context.allocator, large_reply = large_reply})
 	if retry.attempts > 0 {
 		pending.retry = new_clone(Pending_Request_Retry{subject = strings.clone(subject), payload = slice.clone(data),
 			headers = make([]Header, len(headers)), bytes = reserved, remaining = retry.attempts, wait = retry.wait})
@@ -125,6 +145,19 @@ cancel_request :: proc(c: ^Connection, id: Request_ID) -> Error {
 	if !found { return .Invalid_Argument }
 	complete_request(pending, {}, .Cancelled)
 	return .None
+}
+
+@(private)
+admits_large_reply :: proc(c: ^Connection, sid: Subscription_ID, subject: string) -> bool {
+	if sid != c.inbox_sid || sid not_in c.subscriptions || !strings.has_prefix(subject, c.inbox) { return false }
+	// Only the exact subject printed by start_request. In particular, an alias
+	// with leading zeros must not inherit the request's larger receive limit.
+	suffix := subject[len(c.inbox):]
+	if len(suffix) == 0 || suffix[0] == '0' { return false }
+	id, ok := decimal(suffix)
+	if !ok { return false }
+	pending := c.requests[Request_ID(id)] or_else nil
+	return pending != nil && pending.large_reply && time.tick_diff(time.tick_now(), pending.deadline) > 0
 }
 
 @(private)

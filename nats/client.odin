@@ -46,6 +46,7 @@ Connection :: struct {
 	heartbeat_pending: bool,
 	headers: bool,
 	inbox: string,
+	inbox_sid: Subscription_ID,
 	inbox_allocator: mem.Allocator,
 	request_id: Request_ID,
 	requests: map[Request_ID]^Pending_Request,
@@ -70,6 +71,7 @@ Connection :: struct {
 	wipe_pending, wipe_send: bool,
 	read_buffer: [16 * 1024]byte,
 	input, pending, in_flight: [dynamic]byte,
+	input_large_end: int, // End of the admitted frame at the front of input, or 0.
 	subscriptions: map[Subscription_ID]Subscription,
 	next_sid: Subscription_ID, // Never reset on connect: stale handles must not alias new subscriptions.
 	reply_streams: int,
@@ -91,6 +93,7 @@ Connection :: struct {
 @(private) MAX_CONTROL :: 1024 // Local token and subscription command limit.
 @(private) MAX_IN_CONTROL :: 64 * 1024 // INFO can include a list of cluster endpoints.
 @(private) MAX_IN_PAYLOAD :: 1024 * 1024
+@(private) MAX_IN_LARGE_REPLY :: 4 * 1024 * 1024
 @(private) MAX_PENDING :: 2 * 1024 * 1024
 @(private) MAX_SUBSCRIPTIONS :: 1024
 @(private) PING :: "PING\r\n"
@@ -277,6 +280,7 @@ stop :: proc(c: ^Connection, why: Error) {
 	c.error = why
 	if why != .None { c.last_error = why }
 	c.drain_phase = .None
+	c.input_large_end = 0
 	clear_deadline(c)
 	clear_heartbeat_timer(c)
 	c.heartbeat_pending = false
@@ -329,7 +333,7 @@ finish_close :: proc(c: ^Connection) {
 	c.server_error_handler = nil
 	c.server_error_data = nil
 	if c.inbox != "" { delete(c.inbox, c.inbox_allocator) }
-	c.inbox, c.inbox_allocator = "", {}
+	c.inbox, c.inbox_sid, c.inbox_allocator = "", 0, {}
 	delete(c.requests)
 	c.requests = nil
 	if c.pool != nil {
@@ -520,6 +524,9 @@ parse_input :: proc(c: ^Connection) {
 	pos := 0
 	frames: for pos < len(c.input) && c.state != .Closing && c.state != .TLS_Handshake && !ws_stopping(c) {
 		data := c.input[pos:]
+		// Admission belongs to this frame, not to the request's remaining
+		// lifetime. Don't recheck the request while the body is incomplete.
+		if len(data) < c.input_large_end { break }
 		line_end := find_crlf(data)
 		if line_end < 0 {
 			if len(data) > MAX_IN_CONTROL + 1 { stop(c, .Protocol) }
@@ -559,9 +566,24 @@ parse_input :: proc(c: ^Connection) {
 		case c.state == .Ready && (strings.equal_fold(line, "MSG") || strings.equal_fold(line, "HMSG")):
 			with_headers := len(line) == 4
 			msg, sid, size, header_size, ok := message_header(rest, with_headers)
-			if !ok { stop(c, .Protocol); break frames }
-			if len(data) < end + size + 2 { break frames }
+			if !ok || (size > MAX_IN_PAYLOAD && c.input_large_end == 0 && !admits_large_reply(c, sid, msg.subject)) {
+				stop(c, .Protocol)
+				break frames
+			}
+			if len(data) < end + size + 2 {
+				if size > MAX_IN_PAYLOAD {
+					c.input_large_end = end + size + 2
+					// Grow only for an admitted frame, using the input's allocator.
+					// Retain room for one receive completion past the pending frame.
+					if c.input_large_end + len(c.read_buffer) > cap(c.input) &&
+					   non_zero_reserve(&c.input, MAX_IN_CONTROL + 2 + MAX_IN_LARGE_REPLY + 2 + len(c.read_buffer)) != nil {
+						stop(c, .Backpressure)
+					}
+				}
+				break frames
+			}
 			if data[end + size] != '\r' || data[end + size + 1] != '\n' { stop(c, .Protocol); break frames }
+			c.input_large_end = 0
 			msg.headers = string(data[end : end + header_size])
 			msg.data = data[end + header_size : end + size]
 			end += size + 2
@@ -660,7 +682,10 @@ message_header :: proc(header: string, with_headers: bool) -> (msg: Message, sid
 	}
 	v, id_ok := decimal(id)
 	n, n_ok := decimal(count)
-	return msg, Subscription_ID(v), int(n), int(headers), msg.subject != "" && id_ok && v > 0 && n_ok && n <= MAX_IN_PAYLOAD && headers <= n && tail == ""
+	if msg.subject == "" || !id_ok || v == 0 || !n_ok || n > MAX_IN_LARGE_REPLY || headers > n || tail != "" {
+		return msg, 0, 0, 0, false
+	}
+	return msg, Subscription_ID(v), int(n), int(headers), true
 }
 
 @(private)

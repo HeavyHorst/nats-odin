@@ -108,6 +108,7 @@ ws_await_close :: proc(c: ^Connection, reason: Error) {
 	assert(c.ws.phase == .Open && reason != .None)
 	cutoff := time.tick_now()
 	c.ws.phase, c.ws.close_reason = .Await_Close, reason
+	c.input_large_end = 0
 	// Preserve any partially sent frame, but do not send queued application data.
 	if c.wipe_pending { crypto.zero_explicit(raw_data(c.pending), len(c.pending)) }
 	c.wipe_pending = false
