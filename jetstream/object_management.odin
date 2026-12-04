@@ -17,6 +17,7 @@ Object_Bucket_Status :: struct {
 	placement: Maybe(Stream_Placement),
 	compressed: bool, // Configured S2 compression, not necessarily active in the open file store.
 	metadata: map[string]string,
+	sealed: bool,
 }
 Object_Bucket_Status_Handler :: #type proc(^nats.Connection, Object_Bucket_Status, Object_Store_Error, rawptr)
 Object_Bucket_List_Handler :: #type proc(^nats.Connection, Object_Bucket_Status, rawptr)
@@ -29,7 +30,7 @@ Object_Bucket_List_Handler :: #type proc(^nats.Connection, Object_Bucket_Status,
 		num_replicas: int,
 		placement: Maybe(Stream_Placement),
 		metadata: map[string]string,
-		allow_rollup_hdrs, sealed, no_ack, deny_purge, allow_msg_ttl, allow_msg_counter: bool,
+		allow_rollup_hdrs, sealed, no_ack, deny_delete, deny_purge, allow_msg_ttl, allow_msg_counter: bool,
 		mirror: Maybe(Stream_Origin),
 		sources: []Stream_Origin,
 		subject_transform: Maybe(Stream_Subject_Transform),
@@ -48,7 +49,8 @@ compatible_object_bucket :: proc(info: Object_Bucket_Info, name: string) -> bool
 	return w.name == fmt.bprintf(name_buf[:], "OBJ_%s", name) && len(w.subjects) == 2 &&
 		((w.subjects[0] == chunk && w.subjects[1] == meta) || (w.subjects[1] == chunk && w.subjects[0] == meta)) &&
 		w.retention == "limits" && w.discard == "new" && w.max_age == 0 && w.max_msgs == -1 && w.max_msgs_per_subject == -1 &&
-		w.allow_rollup_hdrs && !w.no_ack && !w.sealed && !w.deny_purge && !w.allow_msg_ttl && !w.allow_msg_counter &&
+		(!w.allow_rollup_hdrs && w.deny_delete && w.deny_purge if w.sealed else w.allow_rollup_hdrs && !w.deny_purge) &&
+		!w.no_ack && !w.allow_msg_ttl && !w.allow_msg_counter &&
 		w.mirror == nil && len(w.sources) == 0 && w.subject_transform == nil
 }
 
@@ -62,7 +64,7 @@ object_status_from_info :: proc(info: Object_Bucket_Info, name: string) -> (Obje
 		return {}, Client_Error.Invalid_Response
 	}
 	return {name, w.description, .Memory if w.storage == "memory" else .File, bytes, w.max_bytes, w.num_replicas,
-		w.placement, w.compression == "s2", w.metadata}, nil
+		w.placement, w.compression == "s2", w.metadata, w.sealed}, nil
 }
 
 // Status is fresh broker readback for a compatible bucket. Variable-length
@@ -102,6 +104,15 @@ object_bucket_create_or_update :: proc(c: ^nats.Connection, config: Object_Bucke
 	return start_object_bucket_update(c, config, handler, data, timeout, true)
 }
 
+// Seal is irreversible. Quiesce writers and serialize bucket mutations first.
+// If UPDATE's outcome is unknown, read fresh status before proceeding.
+object_bucket_seal :: proc(c: ^nats.Connection, name: string, handler: Object_Bucket_Handler,
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	if !valid_object_bucket(name) || handler == nil || timeout <= 0 { return .Invalid_Argument }
+	return request_object_bucket_update(c, name, {handler = handler, data = data, seal = true,
+		deadline = time.tick_add(time.tick_now(), timeout)})
+}
+
 @(private) Object_Bucket_Update :: struct {
 	bucket: Object_Bucket,
 	handler: Object_Bucket_Handler,
@@ -110,6 +121,7 @@ object_bucket_create_or_update :: proc(c: ^nats.Connection, config: Object_Bucke
 	storage: Storage,
 	max_bytes: i64,
 	changes, create_payload: []byte,
+	seal, confirming_seal: bool,
 }
 
 @(private)
@@ -127,19 +139,27 @@ start_object_bucket_update :: proc(c: ^nats.Connection, config: Object_Bucket_Co
 		create_payload, patch_err = object_bucket_create_payload(config)
 		if patch_err != nil { return .Invalid_Argument }
 	}
-	p := new_clone(Object_Bucket_Update{handler = handler, data = data, deadline = deadline, storage = config.storage, max_bytes = config.max_bytes,
-		changes = changes, create_payload = create_payload})
-	p.bucket.length = copy(p.bucket.name[:], config.name)
-	buf: [160]byte
-	_, err := nats.request_until(c, fmt.bprintf(buf[:], "$JS.API.STREAM.INFO.OBJ_%s", config.name), nil,
-		deadline, on_object_bucket_update_info, p)
-	if err != .None { free(p) }
-	else { changes, create_payload = nil, nil }
+	err := request_object_bucket_update(c, config.name, {handler = handler, data = data, deadline = deadline,
+		storage = config.storage, max_bytes = config.max_bytes, changes = changes, create_payload = create_payload})
+	if err == .None { changes, create_payload = nil, nil }
 	return err
 }
 
 @(private)
-on_object_bucket_update_info :: proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
+request_object_bucket_update :: proc(c: ^nats.Connection, name: string, update: Object_Bucket_Update, payload: []byte = nil) -> nats.Error {
+	context.allocator = runtime.heap_allocator()
+	p := new_clone(update)
+	p.bucket.length = copy(p.bucket.name[:], name)
+	buf: [160]byte
+	action := "UPDATE" if update.confirming_seal else "INFO"
+	_, err := nats.request_until(c, fmt.bprintf(buf[:], "$JS.API.STREAM.%s.OBJ_%s", action, name), payload,
+		update.deadline, on_object_bucket_update_reply, p)
+	if err != .None { free(p, runtime.heap_allocator()) }
+	return err
+}
+
+@(private)
+on_object_bucket_update_reply :: proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
 	context.allocator = runtime.heap_allocator()
 	p := (^Object_Bucket_Update)(data)^
 	free((^Object_Bucket_Update)(data))
@@ -159,10 +179,18 @@ on_object_bucket_update_info :: proc(c: ^nats.Connection, msg: nats.Message, err
 		p.handler(c, {}, Client_Error.Invalid_Response, p.data); return
 	}
 	name := string(p.bucket.name[:p.bucket.length])
+	if p.seal {
+		expected := `"io.nats.jetstream.api.v1.stream_update_response"` if p.confirming_seal else `"io.nats.jetstream.api.v1.stream_info_response"`
+		if fields["type"].value != expected {
+			p.handler(c, {}, Client_Error.Invalid_Response, p.data); return
+		}
+	}
 	if field, found := fields["error"]; found && field.value != "null" {
 		error_fields, valid_error := raw_json_fields(field.value, allocator)
 		api: API_Error
-		if !valid_error || json.unmarshal(transmute([]byte)field.value, &api, .JSON, allocator) != nil ||
+		if !valid_error || p.seal && ("config" in fields || "state" in fields ||
+		   !valid_object_wire_uint(error_fields["code"].value, 599) || !valid_object_wire_uint(error_fields["err_code"].value, u64(max(int)))) ||
+		   json.unmarshal(transmute([]byte)field.value, &api, .JSON, allocator) != nil ||
 		   api.code < 400 || api.code > 599 ||
 		   api.err_code == 10059 && (error_fields["code"].value != "404" || error_fields["err_code"].value != "10059") {
 			p.handler(c, {}, Client_Error.Invalid_Response, p.data); return
@@ -178,13 +206,44 @@ on_object_bucket_update_info :: proc(c: ^nats.Connection, msg: nats.Message, err
 	}
 	config, valid_config := raw_json_fields(fields["config"].value, allocator)
 	if !valid_config { p.handler(c, {}, Client_Error.Invalid_Response, p.data); return }
+	if p.seal {
+		// Go folds even non-ASCII aliases when decoding the forwarded config.
+		for key in config {
+			if key == "" { p.handler(c, {}, Client_Error.Invalid_Response, p.data); return }
+			for b in transmute([]byte)key {
+				if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_') {
+					p.handler(c, {}, Client_Error.Invalid_Response, p.data); return
+				}
+			}
+		}
+		for key in ([6]string{"name", "retention", "discard", "storage", "compression", "description"}) {
+			if field, present := config[key]; (present || key != "description") && !strings.has_prefix(field.value, `"`) {
+				p.handler(c, {}, Client_Error.Invalid_Response, p.data); return
+			}
+		}
+		if !strings.has_prefix(config["consumer_limits"].value, "{") {
+			p.handler(c, {}, Client_Error.Invalid_Response, p.data); return
+		}
+		for key in ([9]string{"sealed", "allow_rollup_hdrs", "deny_delete", "deny_purge", "allow_msg_ttl", "allow_direct", "mirror_direct", "no_ack", "allow_msg_counter"}) {
+			if field, present := config[key]; (present || key != "no_ack" && key != "allow_msg_counter") && field.value != "true" && field.value != "false" {
+				p.handler(c, {}, Client_Error.Invalid_Response, p.data); return
+			}
+		}
+		// Zero and omitted limits can be normalized to unlimited by UPDATE.
+		// Preserve legacy negative limits rather than replacing them with -1.
+		if config["max_bytes"].value == "0" ||
+		   !valid_object_wire_nonzero_int(config["max_msg_size"].value, u64(max(i32))) ||
+		   !valid_object_wire_nonzero_int(config["max_consumers"].value, u64(max(int))) {
+			p.handler(c, {}, Client_Error.Invalid_Response, p.data); return
+		}
+	}
 	// Check the numbers that decide compatibility and whether the update can
 	// proceed before the typed decoder can coerce or wrap them.
 	for key in ([5]string{"max_age", "max_msgs", "max_msgs_per_subject", "max_bytes", "num_replicas"}) {
 		field, present := config[key]
 		bound := u64(max(int)) if key == "num_replicas" else u64(max(i64))
-		allow_unlimited := key == "max_msgs" || key == "max_msgs_per_subject" || key == "max_bytes"
-		if present && !(allow_unlimited && field.value == "-1") && !valid_object_wire_uint(field.value, bound) {
+		allow_unlimited := key != "max_age" && key != "num_replicas"
+		if (present || p.seal) && !(allow_unlimited && field.value == "-1") && !valid_object_wire_uint(field.value, bound) {
 			p.handler(c, {}, Client_Error.Invalid_Response, p.data); return
 		}
 	}
@@ -195,6 +254,19 @@ on_object_bucket_update_info :: proc(c: ^nats.Connection, msg: nats.Message, err
 	state, valid_state := raw_json_fields(fields["state"].value, allocator)
 	if !valid_state || !valid_object_wire_uint(state["bytes"].value, max(u64)) {
 		p.handler(c, {}, Client_Error.Invalid_Response, p.data); return
+	}
+	if p.seal && (status.sealed || p.confirming_seal) {
+		if !status.sealed { p.handler(c, {}, Client_Error.Invalid_Response, p.data) }
+		else { p.handler(c, p.bucket, nil, p.data) }
+		return
+	}
+	if status.sealed { p.handler(c, {}, Object_Error.Bad_Bucket, p.data); return }
+	if p.seal {
+		payload, valid := merge_stream_config(string(msg.data), `{"sealed":true}`, allocator)
+		if !valid { p.handler(c, {}, Client_Error.Invalid_Response, p.data); return }
+		p.confirming_seal = true
+		if start_err := request_object_bucket_update(c, name, p, payload); start_err != .None { p.handler(c, {}, start_err, p.data) }
+		return
 	}
 	// Do not set a cap that the current bucket usage already exceeds.
 	if status.storage != p.storage || p.max_bytes > 0 && u64(p.max_bytes) < status.bytes {
@@ -218,6 +290,12 @@ valid_object_wire_uint :: proc(text: string, bound: u64) -> bool {
 		value = value * 10 + digit
 	}
 	return true
+}
+
+@(private)
+valid_object_wire_nonzero_int :: proc(text: string, positive_max: u64) -> bool {
+	magnitude := strings.trim_prefix(text, "-")
+	return magnitude != "0" && valid_object_wire_uint(magnitude, positive_max + u64(magnitude != text))
 }
 
 // The parser checks structure and EOF, but Odin's JSON tokenizer and

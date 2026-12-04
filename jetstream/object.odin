@@ -161,8 +161,8 @@ object_bucket_request :: proc(c: ^nats.Connection, name, action: string, payload
 @(private)
 object_bucket_request_until :: proc(c: ^nats.Connection, name, action: string, payload: []byte,
 	handler: Object_Bucket_Handler, data: rawptr, deadline: time.Tick) -> nats.Error {
-	Pending :: struct { bucket: Object_Bucket, handler: Object_Bucket_Handler, data: rawptr }
-	p := new_clone(Pending{handler = handler, data = data}, runtime.heap_allocator())
+	Pending :: struct { bucket: Object_Bucket, handler: Object_Bucket_Handler, data: rawptr, writable: bool }
+	p := new_clone(Pending{handler = handler, data = data, writable = action != "INFO"}, runtime.heap_allocator())
 	p.bucket.length = copy(p.bucket.name[:], name)
 	buf: [192]byte
 	subject := fmt.bprintf(buf[:], "$JS.API.STREAM.%s.OBJ_%s", action, name)
@@ -171,7 +171,7 @@ object_bucket_request_until :: proc(c: ^nats.Connection, name, action: string, p
 		defer free(p, runtime.heap_allocator())
 		if err != nil { p.handler(c, {}, object_error(err), p.data); return }
 		name := string(p.bucket.name[:p.bucket.length])
-		if !compatible_object_bucket(info, name) {
+		if !compatible_object_bucket(info, name) || p.writable && info.config.sealed {
 			p.handler(c, {}, Object_Error.Bad_Bucket, p.data)
 			return
 		}

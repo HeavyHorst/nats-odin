@@ -80,9 +80,16 @@ func main() {
 		must(js.PublishMsg(ctx, msg))
 		seedRenameOverlap(ctx, js, bucket, "alias-replace", value)
 		seedRenameOverlap(ctx, js, bucket, "alias-delete", value)
+		sealed := must(js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "GO_SEAL"}))
+		must(sealed.Put(ctx, jetstream.ObjectMeta{Name: "item", Description: "Go sealed"}, bytes.NewReader(value)))
+		check(sealed.Seal(ctx))
 		fmt.Println("PASS: Go v1.47.0 fixture")
 		return
 	}
+	sealed := must(js.ObjectStore(ctx, "ODIN_SEAL"))
+	sealedStatus := must(sealed.Status(ctx))
+	require(sealedStatus.Sealed() && sealedStatus.Description() == "Odin sealed" && sealedStatus.Metadata()["owner"] == "Odin", "Go reads preserved sealed bucket settings")
+	require(bytes.Equal(must(sealed.GetBytes(ctx, "item")), value), "Go reads an Odin-sealed object")
 	bucket := must(js.ObjectStore(ctx, "ODIN_OBJ"))
 	require(bytes.Equal(must(bucket.GetBytes(ctx, name)), value), "Go read of Odin object")
 	require(bytes.Equal(must(bucket.GetBytes(ctx, "race")), value), "Go read of acknowledged CAS winner")

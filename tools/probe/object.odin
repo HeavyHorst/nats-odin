@@ -103,6 +103,7 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 		object_probe_bucket_pages(endpoint)
 		object_probe_bucket_upsert_wire(endpoint)
 		object_probe_meta_wire(endpoint)
+		object_probe_seal_wire(endpoint)
 		return
 	}
 	if mode == "lost-ack" { object_probe_lost_ack(endpoint); return }
@@ -115,6 +116,7 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 	defer delete(value)
 	r: Object_Probe_Result
 	if mode == "go" {
+		object_probe_seal(&c, value)
 		object_probe_management(&c)
 		assert(js.object_bucket_open(&c, "GO_OBJ", object_probe_bucket, &r) == .None)
 		object_probe_wait(&r)
@@ -537,6 +539,244 @@ object_probe_meta_wire :: proc(endpoint: net.Endpoint) {
 		assert(state.writes == writes)
 	}
 	fmt.println("PASS: Object metadata CAS, target occupancy and separate rename acknowledgement outcomes")
+}
+
+object_probe_seal :: proc(c: ^nats.Connection, value: []byte) {
+	config := js.Object_Bucket_Config{name = "ODIN_SEAL", description = "Odin sealed", max_bytes = 2_000_000}
+	metadata := make(map[string]string)
+	defer delete(metadata)
+	metadata["owner"] = "Odin"
+	config.metadata = metadata
+	r: Object_Probe_Result
+	assert(js.object_bucket_create(c, config, object_probe_bucket, &r) == .None)
+	object_probe_wait(&r)
+	old := r.bucket
+	r = {}
+	assert(js.object_put(c, old, "item", value, object_probe_value, &r) == .None)
+	object_probe_wait(&r)
+	sequence := r.revision
+	watch: Object_Scan_Probe
+	err: nats.Error
+	watch.id, err = js.object_watch(c, old, object_scan_entry, object_scan_snapshot, object_scan_done, &watch)
+	assert(err == .None && nbio.run_until(&watch.snapshot) == nil && watch.snapshot && watch.entries == 1)
+	for _ in 0..<2 {
+		r = {}
+		assert(js.object_bucket_seal(c, config.name, object_probe_bucket, &r) == .None)
+		object_probe_wait(&r)
+	}
+	assert(!watch.done && watch.entries == 1 && js.object_scan_stop(c, watch.id) == .None)
+	assert(nbio.run_until(&watch.done) == nil && watch.done && watch.err == js.Object_Store_Error(nats.Error.Cancelled))
+	sealed :: js.API_Error{400, 10109, "invalid operation on sealed stream"}
+	for bytes in ([2][]byte{nil, {1}}) {
+		r = {}
+		assert(js.object_put(c, old, "item", bytes, object_probe_value, &r) == .None)
+		object_probe_wait(&r, sealed)
+	}
+	r = {}
+	assert(js.object_delete(c, old, "item", object_probe_deleted, &r) == .None)
+	object_probe_wait(&r, sealed)
+	for name in ([2]string{"item", "renamed"}) {
+		m: Object_Probe_Meta
+		assert(js.object_update_meta(c, old, "item", {name = name}, object_probe_meta_done, &m) == .None)
+		object_probe_wait(&m.result, sealed)
+		assert(m.target == .Rejected && m.source == .Not_Sent)
+	}
+	r = {}
+	assert(js.object_info(c, old, "renamed", object_probe_value, &r) == .None)
+	object_probe_wait(&r, js.Object_Error.Not_Found)
+	for update in ([2]proc(^nats.Connection, js.Object_Bucket_Config, js.Object_Bucket_Handler, rawptr, time.Duration) -> nats.Error{js.object_bucket_update, js.object_bucket_create_or_update}) {
+		r = {}
+		assert(update(c, {name = config.name, description = "must not change"}, object_probe_bucket, &r, js.DEFAULT_TIMEOUT) == .None)
+		object_probe_wait(&r, js.Object_Error.Bad_Bucket)
+	}
+	for name in ([2]string{"GO_SEAL", "ODIN_SEAL"}) {
+		r = {}
+		assert(js.object_bucket_status(c, name, proc(c: ^nats.Connection, s: js.Object_Bucket_Status, e: js.Object_Store_Error, data: rawptr) {
+			assert(e == nil && s.sealed)
+			if s.name == "ODIN_SEAL" { assert(s.description == "Odin sealed" && s.max_bytes == 2_000_000 && s.metadata["owner"] == "Odin") }
+			object_probe_deleted(c, e, data)
+		}, &r) == .None)
+		object_probe_wait(&r)
+		r = {}
+		assert(js.object_bucket_open(c, name, object_probe_bucket, &r) == .None)
+		object_probe_wait(&r)
+		b := r.bucket
+		r = {want = value, check_value = true, want_description = "Go sealed" if name == "GO_SEAL" else ""}
+		assert(js.object_get(c, b, "item", object_probe_value, &r) == .None)
+		object_probe_wait(&r)
+		assert(r.chunks == 4 && (name == "GO_SEAL" || r.revision == sequence))
+		list: Object_Scan_Probe
+		_, err = js.object_list(c, b, object_scan_entry, object_scan_done, &list)
+		assert(err == .None && nbio.run_until(&list.done) == nil && list.done && list.err == nil && list.entries == 1)
+		watch = {}
+		watch.id, err = js.object_watch(c, b, object_scan_entry, object_scan_snapshot, object_scan_done, &watch)
+		assert(err == .None && nbio.run_until(&watch.snapshot) == nil && watch.snapshot && !watch.done && watch.entries == 1)
+		assert(js.object_scan_stop(c, watch.id) == .None && nbio.run_until(&watch.done) == nil && watch.done)
+		assert(watch.err == js.Object_Store_Error(nats.Error.Cancelled))
+	}
+	for detailed in ([2]bool{false, true}) {
+		Scan :: struct { done: bool, found: int }
+		s: Scan
+		done :: proc(_: ^nats.Connection, e: js.Object_Store_Error, data: rawptr) {
+			assert(e == nil && !(^Scan)(data).done)
+			(^Scan)(data).done = true
+		}
+		if detailed {
+			assert(js.object_bucket_list(c, proc(_: ^nats.Connection, s: js.Object_Bucket_Status, data: rawptr) {
+				if s.name == "GO_SEAL" || s.name == "ODIN_SEAL" { assert(s.sealed); (^Scan)(data).found += 1 }
+			}, done, &s) == .None)
+		} else {
+			assert(js.object_bucket_list_names(c, proc(_: ^nats.Connection, name: string, data: rawptr) {
+				if name == "GO_SEAL" || name == "ODIN_SEAL" { (^Scan)(data).found += 1 }
+			}, done, &s) == .None)
+		}
+		assert(nbio.run_until(&s.done) == nil && s.done && s.found == 2)
+	}
+	r = {}
+	assert(js.object_bucket_delete(c, "GO_SEAL", object_probe_deleted, &r) == .None)
+	object_probe_wait(&r)
+	r = {}
+	assert(js.object_bucket_open(c, "GO_SEAL", object_probe_bucket, &r) == .None)
+	object_probe_wait(&r, js.Object_Error.Bucket_Not_Found)
+	fmt.println("PASS: Go/Odin seal interoperability, watch lifecycle and broker write rejection")
+}
+
+object_probe_seal_wire :: proc(endpoint: net.Endpoint) {
+	Info :: `{"type":"io.nats.jetstream.api.v1.stream_info_response",`
+	Update :: `{"type":"io.nats.jetstream.api.v1.stream_update_response",`
+	Identity :: `"config":{"name":"OBJ_SEAL_WIRE","subjects":["$O.SEAL_WIRE.C.>","$O.SEAL_WIRE.M.>"],`
+	Common :: `"retention":"limits","discard":"new","max_msgs":-1,"max_msgs_per_subject":-1,"max_age":0,"num_replicas":1,"storage":"file","compression":"none","consumer_limits":{},"allow_direct":true,"mirror_direct":false,"allow_msg_ttl":false,"future_field":{"limit":9007199254740993},`
+	Limits :: `"max_bytes":1000,"max_msg_size":512,"max_consumers":-2,`
+	Config :: Identity + Common + Limits
+	Legacy_Config :: Identity + Common + `"max_bytes":1000,"max_msg_size":-2,"max_consumers":-2,`
+	Writable :: `"sealed":false,"deny_delete":false,"deny_purge":false,"allow_rollup_hdrs":true},"state":{"bytes":23}}`
+	Sealed :: `"sealed":true,"deny_delete":true,"deny_purge":true,"allow_rollup_hdrs":false},"state":{"bytes":23}}`
+	Case :: enum { Success, Legacy, Already, Sealed_Update, Sealed_Upsert, Missing, Missing_Max_Bytes, Zero_Max_Bytes, Missing_Max_Msg_Size, Zero_Max_Msg_Size, Overflow_Max_Msg_Size, Underflow_Max_Msg_Size, Zero_Max_Consumers, Overflow_Max_Consumers, Alias, Unicode_Alias, Bad_Bool, Wrong_Type, Unsealed_Reply, Wrong_Name, Bad_Flags, Mixed, Info_Timeout, Shared_Timeout, Disconnect }
+	State :: struct { scenario: Case, infos, updates: int, info_seen, update_seen: bool, inbox: [128]byte, length: int }
+	peer, c: nats.Connection
+	connect(&peer, endpoint)
+	defer close(&peer)
+	connect(&c, endpoint)
+	defer close(&c)
+	s: State
+	_, err := nats.subscribe(&peer, "$JS.API.STREAM.*.OBJ_SEAL_WIRE", proc(peer: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		s := (^State)(data)
+		body: string
+		switch msg.subject {
+		case "$JS.API.STREAM.INFO.OBJ_SEAL_WIRE":
+			s.infos += 1
+			s.info_seen = true
+			assert(s.infos == 1)
+			#partial switch s.scenario {
+			case .Legacy: body = Info + Legacy_Config + Writable
+			case .Already, .Sealed_Update, .Sealed_Upsert: body = Info + Config + Sealed
+			case .Missing: body = Info + `"error":{"code":404,"err_code":10059}}`
+			case .Missing_Max_Bytes: body = Info + Identity + Common + `"max_msg_size":512,"max_consumers":-2,` + Writable
+			case .Zero_Max_Bytes: body = Info + Identity + Common + `"max_bytes":0,"max_msg_size":512,"max_consumers":-2,` + Writable
+			case .Missing_Max_Msg_Size: body = Info + Identity + Common + `"max_bytes":1000,"max_consumers":-2,` + Writable
+			case .Zero_Max_Msg_Size: body = Info + Identity + Common + `"max_bytes":1000,"max_msg_size":0,"max_consumers":-2,` + Writable
+			case .Overflow_Max_Msg_Size: body = Info + Identity + Common + `"max_bytes":1000,"max_msg_size":2147483648,"max_consumers":-2,` + Writable
+			case .Underflow_Max_Msg_Size: body = Info + Identity + Common + `"max_bytes":1000,"max_msg_size":-2147483649,"max_consumers":-2,` + Writable
+			case .Zero_Max_Consumers: body = Info + Identity + Common + `"max_bytes":1000,"max_msg_size":512,"max_consumers":0,` + Writable
+			case .Overflow_Max_Consumers: body = Info + Identity + Common + `"max_bytes":1000,"max_msg_size":512,"max_consumers":-9223372036854775809,` + Writable
+			case .Alias: body = Info + Config + `"Sealed":false,` + Writable
+			case .Unicode_Alias: body = Info + Config + `"ſealed":false,` + Writable
+			case .Bad_Bool: body = Info + Config + `"no_ack":null,` + Writable
+			case .Wrong_Type: body = Update + Config + Writable
+			case .Info_Timeout, .Shared_Timeout:
+				s.length = copy(s.inbox[:], msg.reply)
+				return
+			case: body = Info + Config + Writable
+			}
+		case "$JS.API.STREAM.UPDATE.OBJ_SEAL_WIRE":
+			s.updates += 1
+			s.update_seen = true
+			assert(s.updates == 1 && s.infos == 1)
+			patch: struct { name: string, sealed, allow_rollup_hdrs: bool, max_bytes, max_msg_size, max_consumers: i64, future_field: struct { limit: u64 } }
+			assert(json.unmarshal(msg.data, &patch) == nil && patch.name == "OBJ_SEAL_WIRE" && patch.sealed && patch.allow_rollup_hdrs)
+			expected_size: i64 = -2 if s.scenario == .Legacy else 512
+			assert(patch.max_bytes == 1000 && patch.max_msg_size == expected_size && patch.max_consumers == -2 && patch.future_field.limit == 9007199254740993)
+			if s.scenario == .Legacy {
+				wire, err := json.parse(msg.data, .JSON, parse_integers = true)
+				assert(err == nil)
+				defer json.destroy_value(wire)
+				size, integer := wire.(json.Object)["max_msg_size"].(json.Integer)
+				assert(integer && size == -2)
+			}
+			#partial switch s.scenario {
+			case .Success: body = Update + Config + Sealed
+			case .Legacy: body = Update + Legacy_Config + Sealed
+			case .Unsealed_Reply: body = Update + Config + Writable
+			case .Wrong_Name: body = Update + `"config":{"name":"OBJ_OTHER","subjects":["$O.OTHER.C.>","$O.OTHER.M.>"],` + Common + Limits + Sealed
+			case .Bad_Flags: body = Update + Config + `"sealed":true,"deny_delete":true,"deny_purge":true,"allow_rollup_hdrs":null},"state":{"bytes":23}}`
+			case .Mixed: body = Update + `"error":{"code":400,"err_code":10109},` + Config + Sealed
+			case .Shared_Timeout, .Disconnect:
+				s.length = copy(s.inbox[:], msg.reply)
+				return
+			case: panic("unexpected Seal UPDATE")
+			}
+		case: panic("Seal must not CREATE")
+		}
+		assert(nats.publish(peer, msg.reply, transmute([]byte)body) == .None)
+	}, &s)
+	assert(err == .None)
+	flush(&peer)
+	for scenario in Case {
+		s = {scenario = scenario}
+		r: Object_Probe_Result
+		started := time.tick_now()
+		budget := 800 * time.Millisecond if scenario == .Shared_Timeout else 400 * time.Millisecond
+		if scenario == .Success {
+			// The first request must not leave its inbox or pending state in the caller's allocator.
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			{
+				context.allocator = mem.tracking_allocator(&track)
+				assert(js.object_bucket_seal(&c, "SEAL_WIRE", object_probe_bucket, &r, budget) == .None)
+			}
+			assert(len(track.allocation_map) == 0)
+			mem.tracking_allocator_destroy(&track)
+		} else if scenario == .Sealed_Update {
+			assert(js.object_bucket_update(&c, {name = "SEAL_WIRE"}, object_probe_bucket, &r, budget) == .None)
+		} else if scenario == .Sealed_Upsert {
+			assert(js.object_bucket_create_or_update(&c, {name = "SEAL_WIRE"}, object_probe_bucket, &r, budget) == .None)
+		} else {
+			assert(js.object_bucket_seal(&c, "SEAL_WIRE", object_probe_bucket, &r, budget) == .None)
+		}
+		if scenario == .Shared_Timeout {
+			assert(nbio.run_until(&s.info_seen) == nil && s.info_seen)
+			for time.tick_since(started) < 500 * time.Millisecond { assert(nbio.tick(5 * time.Millisecond) == nil && !r.done) }
+			assert(nats.publish(&peer, string(s.inbox[:s.length]), transmute([]byte)string(Info + Config + Writable)) == .None)
+			assert(nbio.run_until(&s.update_seen) == nil && s.update_seen && !r.done)
+		}
+		if scenario == .Disconnect {
+			assert(nbio.run_until(&s.update_seen) == nil && s.update_seen && !r.done)
+			close(&c)
+		}
+		switch scenario {
+		case .Success, .Legacy, .Already: object_probe_wait(&r)
+		case .Missing: object_probe_wait(&r, js.Object_Error.Bucket_Not_Found)
+		case .Missing_Max_Bytes, .Zero_Max_Bytes, .Missing_Max_Msg_Size, .Zero_Max_Msg_Size, .Overflow_Max_Msg_Size, .Underflow_Max_Msg_Size,
+		     .Zero_Max_Consumers, .Overflow_Max_Consumers, .Alias, .Unicode_Alias, .Bad_Bool, .Wrong_Type, .Unsealed_Reply, .Mixed, .Bad_Flags:
+			object_probe_wait(&r, js.Client_Error.Invalid_Response)
+		case .Wrong_Name, .Sealed_Update, .Sealed_Upsert: object_probe_wait(&r, js.Object_Error.Bad_Bucket)
+		case .Info_Timeout, .Shared_Timeout: object_probe_wait(&r, nats.Error.Timeout)
+		case .Disconnect: object_probe_wait(&r, nats.Error.Disconnected)
+		}
+		if scenario == .Shared_Timeout {
+			assert(time.tick_since(started) < budget + 250 * time.Millisecond, "Seal UPDATE reset the deadline")
+		}
+		if scenario == .Info_Timeout || scenario == .Shared_Timeout || scenario == .Disconnect {
+			body := Info + Config + Writable if scenario == .Info_Timeout else Update + Config + Sealed
+			assert(nats.publish(&peer, string(s.inbox[:s.length]), transmute([]byte)body) == .None)
+		}
+		flush(&peer)
+		if scenario != .Disconnect { flush(&c); flush(&peer) }
+		mutates := scenario == .Success || scenario == .Legacy || scenario == .Unsealed_Reply || scenario == .Wrong_Name || scenario == .Bad_Flags ||
+			scenario == .Mixed || scenario == .Shared_Timeout || scenario == .Disconnect
+		assert(s.infos == 1 && s.updates == int(mutates))
+	}
+	fmt.println("PASS: Seal wire preflight, confirmation, shared deadline and late-reply handling")
 }
 
 object_probe_management :: proc(c: ^nats.Connection) {

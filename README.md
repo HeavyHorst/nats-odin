@@ -510,8 +510,18 @@ a compression update does not take effect until the file store reopens.
 Upsert creates only when the broker reports that the stream does not exist;
 lookup and mutation share a deadline.
 
+`object_bucket_seal` permanently blocks object writes. A sealed bucket still
+supports reads, listing, and watch; status reports `sealed`. Sealing it again
+succeeds without an update. Odin's bucket update and upsert reject sealed
+buckets. A caller with permission can still delete the entire bucket.
+
+Wait for object writes to finish before sealing, including writes from other
+clients. Seal can interrupt a Put between chunks and metadata or a Rename
+between its two writes. INFO and UPDATE share one deadline. If UPDATE may have
+been sent but no valid reply arrives, read fresh status before retrying.
+
 Serialize configuration changes, deletion, and recreation of the same bucket
-with one another and with in-flight object operations, including across clients.
+with sealing and with in-flight object operations, including across clients.
 The broker does not provide a conditional stream update. Reopen a recreated
 bucket before using it. Odin's conditional writes protect a single
 metadata revision; Go's mutations do not use the same conflict checks.
@@ -539,8 +549,8 @@ or a replacing `Put` on either name, even after the Odin callback returns.
 Replacing or deleting an object retains its previous chunks: a second name
 may still refer to them after a Go rename.
 Repeated changes can fill the bucket's `max_bytes` limit; deleting the entire
-bucket reclaims its storage. Streaming readers and writers,
-sealing, and link creation or resolution are not supported.
+bucket reclaims its storage. Streaming readers and writers and link creation
+or resolution are not supported.
 
 `object_list` emits metadata at most once per object name and omits deleted
 objects by default. Concurrent writes can change what the listing sees. An empty
