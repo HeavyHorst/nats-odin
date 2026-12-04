@@ -18,11 +18,26 @@ import "core:time"
 // after metadata was sent may mean the commit is unknown.
 object_put_file :: proc(c: ^nats.Connection, bucket: Object_Bucket, meta: Object_Meta, path: string,
 	handler: Object_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, chunk_size := OBJECT_DEFAULT_CHUNK) -> nats.Error {
+	return start_object_put_file(c, bucket, meta, path, handler, data, timeout, chunk_size)
+}
+
+// Like object_put_file, but returns a handle for object_cancel. Cancellation
+// may leave a file worker finishing a syscall or a metadata publish committed.
+object_put_file_cancellable :: proc(c: ^nats.Connection, bucket: Object_Bucket, meta: Object_Meta, path: string,
+	handler: Object_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, chunk_size := OBJECT_DEFAULT_CHUNK) -> (Object_Operation_ID, nats.Error) {
+	id: Object_Operation_ID
+	err := start_object_put_file(c, bucket, meta, path, handler, data, timeout, chunk_size, &id)
+	return id, err
+}
+
+@(private)
+start_object_put_file :: proc(c: ^nats.Connection, bucket: Object_Bucket, meta: Object_Meta, path: string,
+	handler: Object_Handler, data: rawptr, timeout: time.Duration, chunk_size: int, id: ^Object_Operation_ID = nil) -> nats.Error {
 	if !valid_object_file_path(path) || !valid_object_meta(meta) || chunk_size <= 0 || chunk_size > OBJECT_MAX_CHUNK {
 		return .Invalid_Argument
 	}
 	return start_object(c, bucket, meta.name, {mode = .Put, handler = handler, data = data,
-		chunk_size = chunk_size, meta_update = {meta = meta}}, timeout, file_path = path)
+		chunk_size = chunk_size, meta_update = {meta = meta}}, timeout, id = id, file_path = path)
 }
 
 // Get with bounded memory. A private sibling temporary file is renamed over
@@ -36,9 +51,26 @@ object_put_file :: proc(c: ^nats.Connection, bucket: Object_Bucket, meta: Object
 // blocked filesystem syscall may delay the deadline notification.
 object_get_file :: proc(c: ^nats.Connection, bucket: Object_Bucket, name, path: string,
 	handler: Object_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, show_deleted := false) -> nats.Error {
+	return start_object_get_file(c, bucket, name, path, handler, data, timeout, show_deleted)
+}
+
+// Like object_get_file, but returns a handle for object_cancel. Cancellation
+// before the worker claims the verified rename leaves the destination alone.
+// Once claimed, the rename may still take effect even if completion reports
+// Cancelled. A detached worker may remove its temporary file after completion.
+object_get_file_cancellable :: proc(c: ^nats.Connection, bucket: Object_Bucket, name, path: string,
+	handler: Object_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, show_deleted := false) -> (Object_Operation_ID, nats.Error) {
+	id: Object_Operation_ID
+	err := start_object_get_file(c, bucket, name, path, handler, data, timeout, show_deleted, &id)
+	return id, err
+}
+
+@(private)
+start_object_get_file :: proc(c: ^nats.Connection, bucket: Object_Bucket, name, path: string,
+	handler: Object_Handler, data: rawptr, timeout: time.Duration, show_deleted: bool, id: ^Object_Operation_ID = nil) -> nats.Error {
 	if !valid_object_file_path(path) { return .Invalid_Argument }
 	return start_object(c, bucket, name, {mode = .Get, handler = handler, data = data,
-		show_deleted = show_deleted}, timeout, file_path = path)
+		show_deleted = show_deleted}, timeout, id = id, file_path = path)
 }
 
 @(private)
@@ -105,6 +137,8 @@ unref_object_file :: proc(f: ^Object_File) {
 
 // The worker owns its path and buffer independently of the Object operation.
 // Wake an idle worker; a busy worker observes Detached when its job returns.
+// This exchange also races with the worker's Busy -> Renaming claim. If
+// Detached wins, the worker discards the temporary file instead of renaming.
 @(private)
 release_object_file :: proc(f: ^Object_File) {
 	if f.started {
@@ -148,12 +182,27 @@ submit_object_file :: proc(p: ^Object_Operation, job: Object_File_Job) {
 @(private)
 on_object_file_session_end :: proc(_: ^nats.Connection, _: bool, data: rawptr) {
 	p := (^Object_Operation)(data)
-	nbio.remove(p.file_timer)
+	detach_object_file(p)
+	complete_object(p, nats.Error.Disconnected)
+}
+
+@(private)
+detach_object_file :: proc(p: ^Object_Operation) {
+	if p.file_timer != nil { nbio.remove(p.file_timer) }
 	p.file_timer = nil
 	// Detach before the callback. It may release its data as soon as it returns.
 	release_object_file(p.disk)
 	p.disk = nil
-	complete_object(p, nats.Error.Disconnected)
+}
+
+@(private)
+cancel_object_file_job :: proc(p: ^Object_Operation) {
+	finishing := p.disk.job == .Finish
+	nats.remove_connection_waiter(p.c, &p.file_waiter)
+	detach_object_file(p)
+	// Finish already scheduled broker cleanup. Do not schedule it twice.
+	if finishing { complete_object(p, nats.Error.Cancelled) }
+	else { finish_object(p, nats.Error.Cancelled) }
 }
 
 @(private)

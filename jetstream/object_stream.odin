@@ -91,7 +91,8 @@ Object_Operation_ID :: distinct u64
 // sink. Unknown, completed, or foreign handles return Invalid_Argument.
 // Broker cleanup may outlive completion. Cancellation does not roll back a
 // sent metadata publish. Check object_info before retrying; an unconfirmed
-// publish may also leave unreferenced chunks.
+// publish may also leave unreferenced chunks. File workers can outlive
+// completion, and an already claimed destination rename is not rolled back.
 object_cancel :: proc(c: ^nats.Connection, id: Object_Operation_ID) -> nats.Error {
 	p, found := object_operations[id]
 	if !found || p.c != c || p.cancelled { return .Invalid_Argument }
@@ -103,6 +104,7 @@ object_cancel :: proc(c: ^nats.Connection, id: Object_Operation_ID) -> nats.Erro
 		notify_object(p, nats.Error.Cancelled)
 	} else if p.pull != 0 { _ = cancel_fetch(c, p.pull) }
 	else if p.request != 0 { _ = nats.cancel_request(c, p.request) }
+	else if p.file_timer != nil { cancel_object_file_job(p) }
 	return .None
 }
 

@@ -15,6 +15,7 @@ object_probe_files :: proc(c: ^nats.Connection, b, go_large, go_bad: js.Object_B
 	object_probe_file_cwd(c, b, go_bad, dir)
 	r: Object_Probe_Result
 	assert(os.write_entire_file(path, "old content") == nil)
+	object_probe_cancel_files(c, b, go_large, path)
 	for name in ([3]string{"bad-digest", "missing-chunk", "does-not-exist"}) {
 		r = {}
 		assert(js.object_get_file(c, go_bad, name, path, object_probe_value, &r) == .None)
@@ -87,6 +88,39 @@ object_probe_files :: proc(c: ^nats.Connection, b, go_large, go_bad: js.Object_B
 	}
 	assert(js.object_get_file(c, b, "stream-2", "bad\x00path", object_probe_value, &r) == .Invalid_Argument)
 	fmt.println("PASS: bounded files >8 MiB; empty files, atomic overwrite, checksum/missing/open/rename errors; binary strings")
+}
+
+object_probe_cancel_files :: proc(c: ^nats.Connection, b, go_large: js.Object_Bucket, path: string) {
+	State :: struct { id: js.Object_Operation_ID, calls: int }
+	on_cancel :: proc(c: ^nats.Connection, result: js.Object_Result, err: js.Object_Store_Error, data: rawptr) {
+		s := (^State)(data)
+		assert(s.calls == 0 && err == js.Object_Store_Error(nats.Error.Cancelled))
+		assert(result.info.name == "" && result.revision == 0 && len(result.value) == 0)
+		assert(js.object_cancel(c, s.id) == .Invalid_Argument)
+		s.calls += 1
+	}
+	put, get: State
+	id, err := js.object_put_file_cancellable(c, b, {name = "cancel-file"}, path, on_cancel, &put, chunk_size = 0)
+	assert(id == 0 && err == .Invalid_Argument)
+	id, err = js.object_get_file_cancellable(c, go_large, "go-large", "bad\x00path", on_cancel, &get)
+	assert(id == 0 && err == .Invalid_Argument)
+	put.id, err = js.object_put_file_cancellable(c, b, {name = "cancel-file"}, path, on_cancel, &put)
+	assert(err == .None && put.id != 0)
+	get.id, err = js.object_get_file_cancellable(c, go_large, "go-large", path, on_cancel, &get)
+	assert(err == .None && get.id != 0 && get.id != put.id)
+	other: nats.Connection
+	assert(js.object_cancel(&other, get.id) == .Invalid_Argument)
+	assert(js.object_cancel(c, get.id) == .None && js.object_cancel(c, put.id) == .None)
+	flush(c)
+	assert(get.calls == 1 && put.calls == 1)
+	value, read_err := os.read_entire_file(path, context.allocator)
+	defer delete(value)
+	assert(read_err == nil && string(value) == "old content")
+	r: Object_Probe_Result
+	assert(js.object_info(c, b, "cancel-file", object_probe_value, &r) == .None)
+	object_probe_wait(&r, js.Object_Error.Not_Found)
+	assert(get.calls == 1 && put.calls == 1)
+	fmt.println("PASS: file cancellation before metadata completes exactly once and preserves the destination")
 }
 
 object_probe_file_cwd :: proc(c: ^nats.Connection, b, go_bad: js.Object_Bucket, dir: string) {

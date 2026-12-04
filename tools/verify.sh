@@ -104,7 +104,7 @@ if [[ $mode == jetstream || $mode == kv || $mode == object ]]; then
     start_jetstream
     if [[ $mode == object ]]; then
         timeout 20 odin test jetstream -out:"$scratch/object-file-tests" \
-            -define:ODIN_TEST_NAMES=jetstream.test_object_file_held_job_close_and_reuse \
+            -define:ODIN_TEST_NAMES=jetstream.test_object_file_held_job_close_and_reuse,jetstream.test_object_file_cancel_held_job \
             -define:OBJECT_FILE_TEST_PORT="$port" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
         timeout 30 "$scratch/odin" object "$endpoint" local
         timeout 15 "$scratch/odin" object "$endpoint" watch

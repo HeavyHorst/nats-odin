@@ -32,12 +32,26 @@ test_object_file_finish_owns_error_descriptions :: proc(t: ^testing.T) {
 @(test)
 test_object_file_held_job_close_and_reuse :: proc(t: ^testing.T) {
 	when OBJECT_FILE_TEST_PORT == 0 { return }
+	check_object_file_held_job(t, .Write, false)
+}
+
+@(test)
+test_object_file_cancel_held_job :: proc(t: ^testing.T) {
+	when OBJECT_FILE_TEST_PORT == 0 { return }
+	check_object_file_held_job(t, .Write, true)
+	check_object_file_held_job(t, .Finish, true)
+}
+
+@(private)
+check_object_file_held_job :: proc(t: ^testing.T, job: Object_File_Job, cancel: bool) {
 	assert(nbio.acquire_thread_event_loop() == nil)
 	defer nbio.release_thread_event_loop()
 	endpoint, resolve_err := net.resolve_ip4(fmt.tprintf("127.0.0.1:%d", OBJECT_FILE_TEST_PORT))
 	assert(resolve_err == nil)
-	State :: struct { entered: bool, release: sync.Sema, closed: bool, calls: int }
-	s: State
+	Worker :: struct { job: Object_File_Job, entered: bool, release: sync.Sema }
+	w := Worker{job = job}
+	State :: struct { closed: bool, calls: int, id: Object_Operation_ID, expected: nats.Error }
+	s := State{expected = .Cancelled if cancel else .Disconnected}
 	c: nats.Connection
 	nats.set_lifecycle_handler(&c, proc(_: ^nats.Connection, event: nats.Lifecycle_Event, _: nats.Error, data: rawptr) {
 		s := (^State)(data)
@@ -52,21 +66,30 @@ test_object_file_held_job_close_and_reuse :: proc(t: ^testing.T) {
 	defer assert(os.remove_all(dir) == nil)
 	path := fmt.tprintf("%s/target", dir)
 	assert(os.write_entire_file(path, "original") == nil)
-	// Exercise the production write and detach paths, replacing only the
-	// filesystem write with a stream that cannot return until the test says so.
+	// Exercise production write/finalization and detach paths, replacing the
+	// worker's write or pre-rename close with a held filesystem operation.
 	heap := runtime.heap_allocator()
 	p := new(Object_Operation, heap)
 	mem.dynamic_arena_init(&p.arena, heap, heap)
 	p.c, p.mode, p.data = &c, .Get, &s
 	p.file_session, _ = nats.delivery_session(&c)
-	p.handler = proc(_: ^nats.Connection, result: Object_Result, err: Object_Store_Error, data: rawptr) {
+	p.deadline = time.tick_add(time.tick_now(), 10 * time.Second)
+	if cancel {
+		assert(object_operations == nil)
+		object_serial += 1
+		p.id, s.id = object_serial, object_serial
+		object_operations = make(map[Object_Operation_ID]^Object_Operation, allocator = heap)
+		object_operations[p.id] = p
+	}
+	p.handler = proc(c: ^nats.Connection, result: Object_Result, err: Object_Store_Error, data: rawptr) {
 		s := (^State)(data)
-		assert(!s.closed && err == Object_Store_Error(nats.Error.Disconnected) && result.revision == 0)
+		assert(!s.closed && err == Object_Store_Error(s.expected) && result.revision == 0 && len(result.value) == 0)
+		if s.id != 0 { assert(object_cancel(c, s.id) == .Invalid_Argument) }
 		s.calls += 1
 	}
 	absolute, ok := resolve_object_file_path(path)
 	assert(ok)
-	f := new_clone(Object_File{path = absolute, refs = 2}, heap) // One extra test reference.
+	f := new_clone(Object_File{path = absolute, deadline = p.deadline, refs = 2}, heap) // One extra test reference.
 	defer unref_object_file(f)
 	p.disk = f
 	{
@@ -75,29 +98,32 @@ test_object_file_held_job_close_and_reuse :: proc(t: ^testing.T) {
 	}
 	temporary := strings.clone(f.temporary)
 	defer delete(temporary)
-	stream := os.File{impl = &s, stream = {procedure = proc(ptr: rawptr, mode: os.File_Stream_Mode, p: []byte, _: i64, _: io.Seek_From,
+	stream := os.File{impl = &w, stream = {procedure = proc(ptr: rawptr, mode: os.File_Stream_Mode, p: []byte, _: i64, _: io.Seek_From,
 		_: runtime.Allocator) -> (i64, os.Error) {
-		s := (^State)((^os.File)(ptr).impl)
+		w := (^Worker)((^os.File)(ptr).impl)
+		if mode == .Close && w.job != .Finish { return 0, nil }
+		assert((w.job == .Finish && mode == .Close) || (mode == .Write && string(p) == "unverified"))
+		sync.atomic_store(&w.entered, true)
+		sync.sema_wait(&w.release)
 		if mode == .Close { return 0, nil }
-		assert(mode == .Write && string(p) == "unverified")
-		sync.atomic_store(&s.entered, true)
-		sync.sema_wait(&s.release)
 		assert(string(p) == "unverified") // The detached worker still owns the chunk.
 		return i64(len(p)), nil
 	}}}
 	f.file = &stream
 	f.buffer = allocate_object_file_buffer(f, len("unverified"))
 	copy(f.buffer, "unverified")
-	submit_object_file(p, .Write)
+	if job == .Finish { finish_object(p, nil) }
+	else { submit_object_file(p, job) }
 	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
-	for !sync.atomic_load(&s.entered) { assert(nbio.tick(time.Millisecond) == nil && time.tick_diff(time.tick_now(), deadline) > 0) }
+	for !sync.atomic_load(&w.entered) { assert(nbio.tick(time.Millisecond) == nil && time.tick_diff(time.tick_now(), deadline) > 0) }
+	if cancel { assert(object_cancel(&c, s.id) == .None && s.calls == 1) }
 	nats.close(&c)
 	assert(nbio.run_until(&s.closed) == nil && s.closed && c.state == .Closed && s.calls == 1)
 	assert(os.exists(temporary)) // The worker hasn't been allowed to finish.
 	assert(nats.connect(&c, endpoint) == .None) // Reuse the same address before releasing the worker.
 	for c.state != .Ready && c.state != .Closed { assert(nbio.tick(time.Second) == nil) }
 	assert(c.state == .Ready)
-	sync.sema_post(&s.release)
+	sync.sema_post(&w.release)
 	deadline = time.tick_add(time.tick_now(), 2 * time.Second)
 	for sync.atomic_load(&f.refs) != 1 { assert(nbio.tick(time.Millisecond) == nil && time.tick_diff(time.tick_now(), deadline) > 0) }
 	value, read_err := os.read_entire_file(path, context.allocator)

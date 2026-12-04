@@ -619,10 +619,12 @@ Streaming sinks receive bytes before the final digest check. Only successful
 completion confirms the count, size and SHA-256; a failed read may already have
 delivered bytes. Write to a temporary destination and commit it after success
 when partial output must not be visible. The completion result has metadata
-but no byte slice. Use the `_cancellable` streaming variants and `object_cancel`
-to stop a transfer; this cannot undo a publish already sent. File helpers run
-file I/O off the event loop and Get replaces the destination only after successful
-verification. String helpers have the same size limit as buffered Put/Get.
+but no byte slice. Use `object_cancel` with the `_cancellable` streaming or file
+variants to stop a transfer. Cancellation cannot undo a publish already sent.
+File helpers run I/O off the event loop. Get replaces the destination only
+after verification; cancellation leaves it untouched if it wins before the worker
+claims the final rename. The worker may finish a syscall after the cancellation
+callback. String helpers have the same size limit as buffered Put/Get.
 
 `object_add_link` takes a target `Object_Info` snapshot, and
 `object_add_bucket_link` takes a bucket handle. Both publish only metadata under

@@ -691,15 +691,19 @@ recheck_object_revision :: proc(p: ^Object_Operation) {
 }
 
 @(private)
-finish_object :: proc(p: ^Object_Operation, err: Object_Store_Error) {
-	unregister_object(p)
-	err := Object_Store_Error(nats.Error.Cancelled) if p.cancelled else err
-	cleanup_object(p, err != nil)
-	if p.disk != nil && object_file_session_live(p) && (p.disk.started || err == nil && p.mode == .Get) {
-		p.file_error = clone_object_file_error(p, err)
-		p.disk.commit_output = p.mode == .Get && err == nil
-		submit_object_file(p, .Finish)
-		return
+finish_object :: proc(p: ^Object_Operation, failure: Object_Store_Error) {
+	if p.disk == nil || p.cancelled { unregister_object(p) }
+	cleanup_object(p, failure != nil || p.cancelled)
+	err := Object_Store_Error(nats.Error.Cancelled) if p.cancelled else failure
+	if p.disk != nil {
+		if p.cancelled { detach_object_file(p) }
+		else if object_file_session_live(p) && (p.disk.started || err == nil && p.mode == .Get) {
+			// Keep the handle live while close and any verified rename are pending.
+			p.file_error = clone_object_file_error(p, err)
+			p.disk.commit_output = p.mode == .Get && err == nil
+			submit_object_file(p, .Finish)
+			return
+		}
 	}
 	complete_object(p, err)
 }
