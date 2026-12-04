@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mode=${1:-test}
-case "$mode" in test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|jetstream-replicas|kv|object) ;; *) echo "usage: bash tools/verify.sh [test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|jetstream-replicas|kv|object]" >&2; exit 2 ;; esac
+case "$mode" in test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|jetstream-replicas|kv|micro|object) ;; *) echo "usage: bash tools/verify.sh [test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|jetstream-replicas|kv|micro|object]" >&2; exit 2 ;; esac
 port=${NATS_PORT:-4422}
 server=${NATS_SERVER:-nats-server}
 mkdir -p .amp/in
@@ -87,6 +87,37 @@ EOF
         timeout 15 "$scratch/odin" kv "$endpoint" management-replicas &&
         timeout 20 "$scratch/odin" kv "$endpoint" config-replicas
     } || { result=$?; cat "$scratch"/r*.log >&2; exit "$result"; }
+    exit
+fi
+if [[ $mode == micro ]]; then
+    "$server" -a 127.0.0.1 -p "$port" >"$scratch/server.log" 2>&1 &
+    server_pid=$!
+    wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
+    timeout 15 "$scratch/odin" micro "$endpoint"
+    (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" ./micro)
+    timeout 15 "$scratch/odin" micro-go "$endpoint" >"$scratch/micro.log" 2>&1 &
+    probe_pid=$!
+    wait_for_log MICRO_GO_READY "$scratch/micro.log" "$probe_pid"
+    timeout 10 "$scratch/go" "$endpoint"
+    wait "$probe_pid" || { cat "$scratch/micro.log" >&2; exit 1; }
+    probe_pid=
+    kill "$server_pid"
+    wait "$server_pid"
+    server_pid=
+    for denied in primary secondary; do
+        cat >"$scratch/$denied.conf" <<EOF
+authorization { users: [{user: limited, password: test, permissions: {
+    subscribe: {deny: ["micro.$denied"]}
+}}] }
+EOF
+    done
+    "$server" -a 127.0.0.1 -p "$port" -c "$scratch/secondary.conf" >"$scratch/primary.log" 2>&1 &
+    server_pid=$!
+    "$server" -a 127.0.0.1 -p "$((port + 1))" -c "$scratch/primary.conf" >"$scratch/secondary.log" 2>&1 &
+    secondary_pid=$!
+    wait_for_log 'Server is ready' "$scratch/primary.log" "$server_pid"
+    wait_for_log 'Server is ready' "$scratch/secondary.log" "$secondary_pid"
+    timeout 10 "$scratch/odin" micro-permissions "$endpoint"
     exit
 fi
 if [[ $mode == jetstream || $mode == kv || $mode == object ]]; then
