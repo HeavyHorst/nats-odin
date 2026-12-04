@@ -59,11 +59,13 @@ resolve_object_link :: proc(p: ^Object_Operation, link: Object_Link) {
 	p.show_deleted = false
 	if cross_bucket {
 		err := object_bucket_request_until(p.c, p.bucket, "INFO", nil,
-			proc(_: ^nats.Connection, _: Object_Bucket, err: Object_Store_Error, data: rawptr) {
+			proc(_: ^nats.Connection, bucket: Object_Bucket, err: Object_Store_Error, data: rawptr) {
 				p := (^Object_Operation)(data)
 				p.request = 0
 				if p.cancelled { finish_object(p, nats.Error.Cancelled); return }
 				if err != nil { finish_object(p, err); return }
+				b := bucket
+				p.metadata_bucket = strings.clone(object_metadata_bucket(&b), mem.dynamic_arena_allocator(&p.arena))
 				if start_err := request_object_meta(p, on_object_meta); start_err != .None { finish_object(p, start_err) }
 			}, p, p.deadline, &p.request)
 		if err != .None { finish_object(p, err) }

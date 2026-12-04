@@ -151,6 +151,7 @@ func main() {
 		sealed := must(js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "GO_SEAL"}))
 		must(sealed.Put(ctx, jetstream.ObjectMeta{Name: "item", Description: "Go sealed"}, bytes.NewReader(value)))
 		check(sealed.Seal(ctx))
+		seedObjectMirror(ctx, js)
 		fmt.Println("PASS: Go v1.47.0 fixture")
 		return
 	}

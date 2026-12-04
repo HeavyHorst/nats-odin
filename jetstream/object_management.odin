@@ -56,6 +56,27 @@ compatible_object_bucket :: proc(info: Object_Bucket_Info, name: string) -> bool
 		w.mirror == nil && len(w.sources) == 0 && w.subject_transform == nil
 }
 
+// nats.go's Object Store mirror rewrites both chunk and metadata subjects
+// by replacing exactly the bucket token; it leaves the JSON bytes intact.
+@(private)
+object_mirror_origin :: proc(info: Object_Bucket_Info, name: string) -> string {
+	w := info.config
+	m, mirrored := w.mirror.?
+	if !mirrored || len(m.name) <= 4 || !strings.has_prefix(m.name, "OBJ_") { return "" }
+	origin := m.name[4:]
+	if origin == name || !valid_object_bucket(origin) || m.external != nil || m.consumer != nil ||
+	   m.opt_start_seq != 0 || m.opt_start_time != "" || m.filter_subject != "" || len(m.subject_transforms) != 1 { return "" }
+	name_buf, source_buf, dest_buf: [160]byte
+	if w.name != fmt.bprintf(name_buf[:], "OBJ_%s", name) || len(w.subjects) != 0 || len(w.sources) != 0 || w.subject_transform != nil ||
+	   w.retention != "limits" || (w.discard != "old" && w.discard != "new") || w.max_age < 0 ||
+	   (w.discard == "old" && w.max_bytes != -1) ||
+	   w.max_msgs != -1 || w.max_msgs_per_subject != -1 || !w.allow_rollup_hdrs || w.sealed ||
+	   w.no_ack || w.allow_msg_ttl || w.allow_msg_counter { return "" }
+	t := m.subject_transforms[0]
+	if t.src != fmt.bprintf(source_buf[:], "$O.%s.>", origin) || t.dest != fmt.bprintf(dest_buf[:], "$O.%s.>", name) { return "" }
+	return origin
+}
+
 @(private)
 object_status_from_info :: proc(info: Object_Bucket_Info, name: string) -> (Object_Bucket_Status, Object_Store_Error) {
 	if !compatible_object_bucket(info, name) { return {}, Object_Error.Bad_Bucket }

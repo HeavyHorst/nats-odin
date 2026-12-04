@@ -575,7 +575,14 @@ NRC_ROOT=/path/to/nrc bash tools/hegel/run-kv.sh
 Use `object_bucket_create` or `object_bucket_open` to obtain a copyable handle.
 `object_put`, `object_get`, `object_info`, and `object_delete` operate on the
 same chunk and metadata subjects as the Go client. Reads verify SHA-256 before
-returning data. Non-empty reads require NATS Server 2.11.9 or newer. Buffered
+returning data. `object_bucket_open` also accepts read-only local mirrors of
+ordinary Object Store buckets with one full `$O.<origin>.>` to
+`$O.<mirror>.>` rewrite. Info, Get, List, and Watch use the local mirror and
+return the origin bucket in the metadata. Open needs `STREAM.INFO` on both
+streams. Bucket status and bucket discovery still exclude mirrors. Writes and
+bucket mutations through the Object Store API are rejected for mirrors. Mirror
+chains and external mirrors are not supported.
+Non-empty reads require NATS Server 2.11.9 or newer. Buffered
 Put/Get have limits of 8 MiB per operation and 1,024 chunks. Chunks are limited
 to 512 KiB in both buffered and streaming APIs. Callback results are borrowed.
 Pass `meta = Object_Meta{...}` to `object_put` to set description, headers and
@@ -637,6 +644,12 @@ snapshots, and entries are borrowed for the duration of the callback.
 Name pages are smaller than detailed stream pages, but Core's 1 MiB receive
 limit still applies. A page with many long, JSON-escaped names of matching
 non-bucket streams can exceed it before the client filters those names out.
+
+`object_bucket_delete` checks `STREAM.INFO.OBJ_<name>` before sending
+`STREAM.DELETE.OBJ_<name>` to avoid deleting a mirror. Roles that previously
+allowed only the DELETE subject must also allow INFO to use this helper.
+Use `stream_delete` with the full stream name to delete directly when that
+is intentional, including when removing a mirror.
 
 `object_bucket_update` and `object_bucket_create_or_update` change the bucket
 description and any supplied limits, replicas, placement, compression, or
@@ -743,6 +756,7 @@ bash tools/verify.sh kv
 bash tools/verify-kv-topology.sh
 bash tools/verify-route.sh
 bash tools/verify.sh object
+bash tools/verify-object-permissions.sh
 bash tools/verify.sh bench
 ```
 

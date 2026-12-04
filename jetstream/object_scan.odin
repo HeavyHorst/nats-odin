@@ -6,6 +6,7 @@ import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
+import "core:strings"
 import "core:time"
 import "core:unicode/utf8"
 
@@ -104,15 +105,14 @@ on_object_scan_entry :: proc(p: ^KV_Scan, msg: nats.Message, meta: Pull_Metadata
 	defer mem.dynamic_arena_destroy(&arena)
 	a := mem.dynamic_arena_allocator(&arena)
 	info: Object_Info
-	name := string(s.bucket.name[:s.bucket.length])
 	if json.unmarshal(msg.data, &info, .JSON, a) != nil || info.name == "" ||
-	   len(info.name) > OBJECT_MAX_NAME || !utf8.valid_string(info.name) || !valid_object_info(info, name, a) {
+	   len(info.name) > OBJECT_MAX_NAME || !utf8.valid_string(info.name) || !valid_object_info(info, object_metadata_bucket(&s.bucket), a) {
 		s.failure = Object_Error.Bad_Object
 		return Client_Error.Invalid_Response
 	}
 	encoded_buf: [((OBJECT_MAX_NAME + 2) / 3) * 4]byte
 	encoded, _ := base64.encode_into_buf(encoded_buf[:], transmute([]byte)info.name, base64.ENC_URL_TABLE)
-	if msg.subject[4 + len(name) + 2:] != string(encoded) { return Client_Error.Invalid_Response }
+	if !strings.has_prefix(msg.subject, p.prefix) || msg.subject[len(p.prefix):] != string(encoded) { return Client_Error.Invalid_Response }
 	info.mtime = ""
 	if (!info.deleted || !s.ignore_deletes) && (p.mode == .Watch || remember_scan_name(p, info.name)) {
 		s.on_entry(p.c, {info, meta.revision, i64(meta.timestamp)}, s.data)

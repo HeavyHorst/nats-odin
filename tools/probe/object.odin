@@ -122,6 +122,7 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 	if mode == "watch" { object_probe_watch(endpoint); return }
 	if mode == "scan-script" { object_probe_scan_script(endpoint); return }
 	if mode == "parity" { object_probe_parity(endpoint); return }
+	if mode == "delete-permissions" { object_probe_delete_permissions(endpoint); return }
 	c: nats.Connection
 	connect(&c, endpoint)
 	defer close(&c)
@@ -129,6 +130,7 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 	defer delete(value)
 	r: Object_Probe_Result
 	if mode == "go" {
+		object_probe_mirror(&c)
 		object_probe_seal(&c, value)
 		object_probe_management(&c)
 		assert(js.object_bucket_open(&c, "GO_OBJ", object_probe_bucket, &r) == .None)

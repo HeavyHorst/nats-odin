@@ -44,7 +44,15 @@ Object_Bucket_Config :: struct {
 // serialize bucket deletion, recreation and destructive stream changes with
 // object operations, including those by other clients. Reopen after recreation.
 Object_Bucket :: distinct Object_Bucket_State
-@(private) Object_Bucket_State :: struct { name: [OBJECT_MAX_BUCKET]byte, length: int }
+@(private) Object_Bucket_State :: struct {
+	name: [OBJECT_MAX_BUCKET]byte, length: int, // Local stream and subject namespace.
+	origin: [OBJECT_MAX_BUCKET]byte, origin_length: int, // Metadata identity for a read-only mirror.
+}
+
+@(private)
+object_metadata_bucket :: proc(bucket: ^Object_Bucket) -> string {
+	return string(bucket.origin[:bucket.origin_length]) if bucket.origin_length != 0 else string(bucket.name[:bucket.length])
+}
 Object_Link :: struct {
 	bucket: string,
 	name: string `json:",omitempty"`,
@@ -125,25 +133,45 @@ object_bucket_create_payload :: proc(config: Object_Bucket_Config) -> ([]byte, j
 	return json.marshal(w)
 }
 
+// Opens ordinary buckets and local, single-hop Object mirrors that rewrite
+// only the bucket token. Opening a mirror also checks the origin's stream
+// configuration. A mirror handle cannot be used to write objects.
 object_bucket_open :: proc(c: ^nats.Connection, name: string, handler: Object_Bucket_Handler,
 	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
 	if !valid_object_bucket(name) || handler == nil || timeout <= 0 { return .Invalid_Argument }
 	return object_bucket_request(c, name, "INFO", nil, handler, data, timeout)
 }
 
-// Permanently removes the OBJ_<name> stream, as Go's DeleteObjectStore does.
-// Wait for in-flight object operations before deleting the bucket.
+// Permanently removes the OBJ_<name> stream. Mirrors are read-only; use the
+// Stream API to remove one. Wait for in-flight operations before deletion.
 object_bucket_delete :: proc(c: ^nats.Connection, name: string, handler: Object_Delete_Handler,
 	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
 	if !valid_object_bucket(name) || handler == nil || timeout <= 0 { return .Invalid_Argument }
-	Pending :: struct { handler: Object_Delete_Handler, data: rawptr }
-	p := new_clone(Pending{handler, data}, runtime.heap_allocator())
-	buf: [160]byte
-	_, err := stream_delete(c, fmt.bprintf(buf[:], "OBJ_%s", name), proc(c: ^nats.Connection, _: Delete_Result, err: Error, data: rawptr) {
+	Pending :: struct { handler: Object_Delete_Handler, data: rawptr, deadline: time.Tick }
+	p := new_clone(Pending{handler, data, time.tick_add(time.tick_now(), timeout)}, runtime.heap_allocator())
+	info_buf, stream_buf: [160]byte
+	stream := fmt.bprintf(stream_buf[:], "OBJ_%s", name)
+	_, err := rpc_until(Object_Bucket_Info, c, fmt.bprintf(info_buf[:], "$JS.API.STREAM.INFO.%s", stream), nil,
+		proc(c: ^nats.Connection, info: Object_Bucket_Info, err: Error, data: rawptr) {
 		p := (^Pending)(data)
+		result := object_error(err)
+		if err == nil {
+			if info.config.mirror != nil { result = Object_Error.Bad_Bucket }
+			else {
+				buf: [160]byte
+				_, start_err := rpc_until(Delete_Result, c, fmt.bprintf(buf[:], "$JS.API.STREAM.DELETE.%s", info.config.name), nil,
+					proc(c: ^nats.Connection, _: Delete_Result, err: Error, data: rawptr) {
+						p := (^Pending)(data)
+						defer free(p, runtime.heap_allocator())
+						p.handler(c, object_error(err), p.data)
+					}, p, p.deadline)
+				if start_err == .None { return }
+				result = start_err
+			}
+		}
 		defer free(p, runtime.heap_allocator())
-		p.handler(c, object_error(err), p.data)
-	}, p, timeout)
+		p.handler(c, result, p.data)
+	}, p, p.deadline, expected_stream = stream)
 	if err != .None { free(p, runtime.heap_allocator()) }
 	return err
 }
@@ -166,25 +194,60 @@ object_bucket_request :: proc(c: ^nats.Connection, name, action: string, payload
 @(private)
 object_bucket_request_until :: proc(c: ^nats.Connection, name, action: string, payload: []byte,
 	handler: Object_Bucket_Handler, data: rawptr, deadline: time.Tick, request: ^nats.Request_ID = nil) -> nats.Error {
-	Pending :: struct { bucket: Object_Bucket, handler: Object_Bucket_Handler, data: rawptr, writable: bool }
-	p := new_clone(Pending{handler = handler, data = data, writable = action != "INFO"}, runtime.heap_allocator())
+	p := new_clone(Object_Bucket_Request{handler = handler, data = data, writable = action != "INFO",
+		deadline = deadline, request = request}, runtime.heap_allocator())
 	p.bucket.length = copy(p.bucket.name[:], name)
+	err := send_object_bucket_request(c, p, name, action, payload)
+	if err != .None { free(p, runtime.heap_allocator()) }
+	return err
+}
+
+@(private) Object_Bucket_Request :: struct {
+	bucket: Object_Bucket,
+	handler: Object_Bucket_Handler,
+	data: rawptr,
+	writable: bool,
+	deadline: time.Tick,
+	request: ^nats.Request_ID,
+}
+
+@(private)
+send_object_bucket_request :: proc(c: ^nats.Connection, p: ^Object_Bucket_Request, name, action: string,
+	payload: []byte) -> nats.Error {
 	buf: [192]byte
 	subject := fmt.bprintf(buf[:], "$JS.API.STREAM.%s.OBJ_%s", action, name)
-	id, err := rpc_until(Object_Bucket_Info, c, subject, payload, proc(c: ^nats.Connection, info: Object_Bucket_Info, err: Error, data: rawptr) {
-		p := (^Pending)(data)
-		defer free(p, runtime.heap_allocator())
-		if err != nil { p.handler(c, {}, object_error(err), p.data); return }
-		name := string(p.bucket.name[:p.bucket.length])
-		if !compatible_object_bucket(info, name) || p.writable && info.config.sealed {
-			p.handler(c, {}, Object_Error.Bad_Bucket, p.data)
+	id, err := rpc_until(Object_Bucket_Info, c, subject, payload, on_object_bucket_reply, p, p.deadline)
+	if p.request != nil { p.request^ = id }
+	return err
+}
+
+@(private)
+on_object_bucket_reply :: proc(c: ^nats.Connection, info: Object_Bucket_Info, err: Error, data: rawptr) {
+	p := (^Object_Bucket_Request)(data)
+	result := object_error(err)
+	checking_origin := p.bucket.origin_length != 0
+	if err == nil {
+		name := object_metadata_bucket(&p.bucket)
+		if compatible_object_bucket(info, name) && !(p.writable && info.config.sealed) {
+			p.handler(c, p.bucket, nil, p.data)
+			free(p, runtime.heap_allocator())
 			return
 		}
-		p.handler(c, p.bucket, nil, p.data)
-	}, p, deadline)
-	if err != .None { free(p, runtime.heap_allocator()) }
-	if request != nil { request^ = id }
-	return err
+		result = Object_Error.Bad_Bucket
+		if !checking_origin && !p.writable {
+			if origin := object_mirror_origin(info, name); origin != "" {
+				p.bucket.origin_length = copy(p.bucket.origin[:], origin)
+				// A prefixed stream name alone doesn't establish the source's
+				// metadata identity. Require an ordinary Object Store at the origin.
+				if start_err := send_object_bucket_request(c, p, origin, "INFO", nil); start_err == .None { return }
+				else { result = start_err }
+			}
+		}
+	} else if checking_origin && result == Object_Store_Error(Object_Error.Bucket_Not_Found) {
+		result = Object_Error.Bad_Bucket
+	}
+	p.handler(c, {}, result, p.data)
+	free(p, runtime.heap_allocator())
 }
 
 // Put owns a copy of value for the duration of the operation. It waits for
@@ -236,7 +299,8 @@ object_delete :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, 
 	data: rawptr,
 	deadline: time.Tick,
 	show_deleted: bool,
-	name, bucket, stream, meta_subject, chunk_subject, consumer: string,
+	name, stream, meta_subject, chunk_subject, consumer: string,
+	bucket, metadata_bucket: string, // Subject namespace and expected JSON bucket, respectively.
 	chunk_size, offset: int,
 	count: u32,
 	revision, last_chunk_revision: u64,
@@ -273,6 +337,7 @@ start_object :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, i
 	if bucket.length <= 0 || bucket.length > len(bucket.name) || len(name) == 0 || len(name) > OBJECT_MAX_NAME ||
 	   !utf8.valid_string(name) || timeout <= 0 || (initial.handler == nil && initial.delete_handler == nil && initial.meta_update.handler == nil) { return .Invalid_Argument }
 	if c == nil || c.state != .Ready { return .Invalid_State }
+	if bucket.origin_length != 0 && initial.mode != .Get && initial.mode != .Info { return .Invalid_Argument }
 	if id != nil && object_serial == max(Object_Operation_ID) { return .Backpressure }
 	b := bucket
 	bucket_name := string(b.name[:b.length])
@@ -285,6 +350,8 @@ start_object :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, i
 	a := mem.dynamic_arena_allocator(&p.arena)
 	p.name = strings.clone(name, a)
 	p.bucket = strings.clone(bucket_name, a)
+	p.metadata_bucket = p.bucket
+	if b.origin_length != 0 { p.metadata_bucket = strings.clone(object_metadata_bucket(&b), a) }
 	p.stream = fmt.aprintf("OBJ_%s", bucket_name, allocator = a)
 	p.meta_subject = object_meta_subject(bucket_name, name, a)
 	if p.mode == .Put { p.value = slice.clone(value, a) }
@@ -376,7 +443,7 @@ parse_object_meta :: proc(p: ^Object_Operation, reply: Stored_KV_Response, info:
 		if !valid { return Object_Error.Bad_Object }
 		delete_maps^ = maps
 	}
-	if json.unmarshal(payload, info, .JSON, a) != nil || info.name != (p.name if name == "" else name) || !valid_object_info(info^, p.bucket, a) {
+	if json.unmarshal(payload, info, .JSON, a) != nil || info.name != (p.name if name == "" else name) || !valid_object_info(info^, p.metadata_bucket, a) {
 		return Object_Error.Bad_Object
 	}
 	info.mtime = strings.clone(m.time, a)
