@@ -93,14 +93,13 @@ object_status_from_info :: proc(info: Object_Bucket_Info, name: string) -> (Obje
 // Status is fresh broker readback for a compatible bucket. Variable-length
 // fields, including placement and metadata, are borrowed until handler returns.
 object_bucket_status :: proc(c: ^nats.Connection, name: string, handler: Object_Bucket_Status_Handler,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	if !valid_object_bucket(name) || handler == nil || timeout <= 0 { return .Invalid_Argument }
 	Pending :: struct { bucket: Object_Bucket, handler: Object_Bucket_Status_Handler, data: rawptr }
 	context.allocator = runtime.heap_allocator()
 	p := new_clone(Pending{handler = handler, data = data})
 	p.bucket.length = copy(p.bucket.name[:], name)
-	buf: [160]byte
-	_, err := rpc(Object_Bucket_Info, c, fmt.bprintf(buf[:], "$JS.API.STREAM.INFO.OBJ_%s", name), nil,
+	_, err := rpc(Object_Bucket_Info, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.INFO.OBJ_%s", name), nil,
 		proc(c: ^nats.Connection, info: Object_Bucket_Info, err: Error, data: rawptr) {
 			p := (^Pending)(data)
 			defer free(p, runtime.heap_allocator())
@@ -116,24 +115,24 @@ object_bucket_status :: proc(c: ^nats.Connection, name: string, handler: Object_
 // Pass the existing storage type. Omitted limit/replica and advanced settings
 // are preserved. Serialize same-bucket mutations across clients and with object I/O.
 object_bucket_update :: proc(c: ^nats.Connection, config: Object_Bucket_Config, handler: Object_Bucket_Handler,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
-	return start_object_bucket_update(c, config, handler, data, timeout, false)
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
+	return start_object_bucket_update(c, config, handler, data, timeout, false, route)
 }
 
 // Create only on explicit Stream Not Found. A conflicting CREATE is not
 // retried as an UPDATE. One deadline covers the lookup and mutation.
 object_bucket_create_or_update :: proc(c: ^nats.Connection, config: Object_Bucket_Config, handler: Object_Bucket_Handler,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
-	return start_object_bucket_update(c, config, handler, data, timeout, true)
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
+	return start_object_bucket_update(c, config, handler, data, timeout, true, route)
 }
 
 // Seal is irreversible. Quiesce writers and serialize bucket mutations first.
 // If UPDATE's outcome is unknown, read fresh status before proceeding.
 object_bucket_seal :: proc(c: ^nats.Connection, name: string, handler: Object_Bucket_Handler,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	if !valid_object_bucket(name) || handler == nil || timeout <= 0 { return .Invalid_Argument }
 	return request_object_bucket_update(c, name, {handler = handler, data = data, seal = true,
-		deadline = time.tick_add(time.tick_now(), timeout)})
+		deadline = time.tick_add(time.tick_now(), timeout), bucket = {route = route}})
 }
 
 @(private) Object_Bucket_Update :: struct {
@@ -150,7 +149,7 @@ object_bucket_seal :: proc(c: ^nats.Connection, name: string, handler: Object_Bu
 
 @(private)
 start_object_bucket_update :: proc(c: ^nats.Connection, config: Object_Bucket_Config, handler: Object_Bucket_Handler,
-	data: rawptr, timeout: time.Duration, upsert: bool) -> nats.Error {
+	data: rawptr, timeout: time.Duration, upsert: bool, route: Route) -> nats.Error {
 	if !valid_object_bucket_config(config) || handler == nil || timeout <= 0 { return .Invalid_Argument }
 	context.allocator = runtime.heap_allocator()
 	deadline := time.tick_add(time.tick_now(), timeout)
@@ -165,7 +164,7 @@ start_object_bucket_update :: proc(c: ^nats.Connection, config: Object_Bucket_Co
 	}
 	err := request_object_bucket_update(c, config.name, {handler = handler, data = data, deadline = deadline,
 		storage = config.storage, max_bytes = config.max_bytes, ttl = config.ttl.? or_else 0,
-		changes = changes, create_payload = create_payload})
+		changes = changes, create_payload = create_payload, bucket = {route = route}})
 	if err == .None { changes, create_payload = nil, nil }
 	return err
 }
@@ -175,9 +174,8 @@ request_object_bucket_update :: proc(c: ^nats.Connection, name: string, update: 
 	context.allocator = runtime.heap_allocator()
 	p := new_clone(update)
 	p.bucket.length = copy(p.bucket.name[:], name)
-	buf: [160]byte
 	action := "UPDATE" if update.confirming_seal else "INFO"
-	_, err := nats.request_until(c, fmt.bprintf(buf[:], "$JS.API.STREAM.%s.OBJ_%s", action, name), payload,
+	_, err := nats.request_until(c, api_subject(&Routed_Subject_Buffer{}, p.bucket.route, "STREAM.%s.OBJ_%s", action, name), payload,
 		update.deadline, on_object_bucket_update_reply, p)
 	if err != .None { free(p, runtime.heap_allocator()) }
 	return err
@@ -221,7 +219,7 @@ on_object_bucket_update_reply :: proc(c: ^nats.Connection, msg: nats.Message, er
 			p.handler(c, {}, Client_Error.Invalid_Response, p.data); return
 		}
 		if api.err_code == 10059 && p.create_payload != nil {
-			if start_err := object_bucket_request_until(c, name, "CREATE", p.create_payload, p.handler, p.data, p.deadline); start_err != .None {
+			if start_err := object_bucket_request_until(c, name, "CREATE", p.create_payload, p.handler, p.data, p.deadline, p.bucket.route); start_err != .None {
 				p.handler(c, {}, start_err, p.data)
 			}
 		} else if api.code == 404 && api.err_code != 10059 {
@@ -307,7 +305,7 @@ on_object_bucket_update_reply :: proc(c: ^nats.Connection, msg: nats.Message, er
 	}
 	payload, valid := merge_stream_config(string(msg.data), string(p.changes), allocator, window)
 	if !valid { p.handler(c, {}, Client_Error.Invalid_Response, p.data); return }
-	if start_err := object_bucket_request_until(c, name, "UPDATE", payload, p.handler, p.data, p.deadline); start_err != .None {
+	if start_err := object_bucket_request_until(c, name, "UPDATE", payload, p.handler, p.data, p.deadline, p.bucket.route); start_err != .None {
 		p.handler(c, {}, start_err, p.data)
 	}
 }
@@ -366,17 +364,17 @@ strict_json_tokens :: proc(body: string) -> bool {
 
 // Streams names of compatible buckets; names are borrowed during on_name.
 object_bucket_list_names :: proc(c: ^nats.Connection, on_name: Bucket_Name_Handler, on_done: Object_Delete_Handler,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	if on_name == nil { return .Invalid_Argument }
-	return start_object_bucket_list(c, {on_name = on_name, done = on_done, data = data}, timeout)
+	return start_object_bucket_list(c, {on_name = on_name, done = on_done, data = data, route = route}, timeout)
 }
 
 // Streams compatible bucket statuses across broker pages under one deadline.
 // Entries are borrowed; the listing is not a snapshot.
 object_bucket_list :: proc(c: ^nats.Connection, on_bucket: Object_Bucket_List_Handler, on_done: Object_Delete_Handler,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	if on_bucket == nil { return .Invalid_Argument }
-	return start_object_bucket_list(c, {on_bucket = on_bucket, done = on_done, data = data}, timeout)
+	return start_object_bucket_list(c, {on_bucket = on_bucket, done = on_done, data = data, route = route}, timeout)
 }
 
 @(private) Object_Bucket_Names_Page :: struct {
@@ -392,6 +390,7 @@ object_bucket_list :: proc(c: ^nats.Connection, on_bucket: Object_Bucket_List_Ha
 	done: Object_Delete_Handler,
 	data: rawptr,
 	deadline: time.Tick,
+	route: Route,
 	offset: int,
 	candidates: [dynamic]string,
 	next: int,
@@ -415,7 +414,7 @@ request_object_bucket_page :: proc(c: ^nats.Connection, p: ^Object_Bucket_List) 
 	defer delete(payload)
 	if encode_err != nil { return .Invalid_Argument }
 	// Detailed LIST pages can exceed Core's receive limit even for valid buckets.
-	_, err := rpc_until(Object_Bucket_Names_Page, c, "$JS.API.STREAM.NAMES", payload, on_object_bucket_page, p, p.deadline)
+	_, err := rpc_until(Object_Bucket_Names_Page, c, api_subject(&Routed_Subject_Buffer{}, p.route, "STREAM.NAMES"), payload, on_object_bucket_page, p, p.deadline)
 	return err
 }
 
@@ -453,8 +452,7 @@ next_object_bucket_candidate :: proc(c: ^nats.Connection, p: ^Object_Bucket_List
 		if err := request_object_bucket_page(c, p); err != .None { finish_object_bucket_list(c, p, err) }
 		return
 	}
-	buf: [160]byte
-	subject := fmt.bprintf(buf[:], "$JS.API.STREAM.INFO.%s", p.candidates[p.next])
+	subject := api_subject(&Routed_Subject_Buffer{}, p.route, "STREAM.INFO.%s", p.candidates[p.next])
 	_, err := rpc_until(Object_Bucket_Info, c, subject, nil, proc(c: ^nats.Connection, info: Object_Bucket_Info, err: Error, data: rawptr) {
 		p := (^Object_Bucket_List)(data)
 		name := p.candidates[p.next][4:]

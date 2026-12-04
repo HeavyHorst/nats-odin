@@ -79,7 +79,7 @@ start_object_scan :: proc(c: ^nats.Connection, bucket: Object_Bucket, scan: Obje
 	p := new_clone(KV_Scan{c = c, data = s, allocator = context.allocator,
 		mode = .Watch if s.on_snapshot != nil else .Keys, timeout = timeout,
 		deadline = time.tick_add(time.tick_now(), timeout), stream = fmt.aprintf("OBJ_%s", name),
-		prefix = fmt.aprintf("$O.%s.M.", name), on_raw = on_object_scan_entry,
+		route = b.route, prefix = fmt.aprintf("$O.%s.M.", name), on_raw = on_object_scan_entry,
 		options = {updates_only = options.updates_only, auto_recover = options.auto_recover},
 		on_snapshot = proc(c: ^nats.Connection, data: rawptr) {
 			s := (^Object_Scan)(data)

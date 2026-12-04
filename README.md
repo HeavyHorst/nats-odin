@@ -344,8 +344,13 @@ target account. Ordinary publishes still use the caller's subject; ACKs and
 inboxes are never prefixed. Across a streaming account import, the tested
 brokers treat a headerless empty message as the end of the response mapping:
 use a non-empty payload, a header, or single-message pulls if such messages are
-possible. Object Store does not use `Route`. External KV origins specify an
-API prefix or domain in the origin configuration.
+possible. External KV origins specify an API prefix or domain in the origin
+configuration.
+
+Object Store bucket APIs also accept `route`. The bucket handle retains it for
+reads, watches, link resolution and cleanup. Data publishes still use the
+unprefixed `$O` subjects: configure the broker to route them to the intended
+bucket. An API prefix alone cannot distinguish identical data subjects.
 
 Use `fetch` for one broker request for up to 1,024 messages, or `fetch_no_wait`
 for messages immediately available. `next` and `next_no_wait` use a batch of
@@ -764,6 +769,7 @@ bash tools/verify-kv-topology.sh
 bash tools/verify-route.sh
 bash tools/verify.sh object
 bash tools/verify-object-permissions.sh
+bash tools/verify-object-route.sh
 bash tools/verify.sh bench
 ```
 

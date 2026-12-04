@@ -121,6 +121,7 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 	if mode == "lost-ack" { object_probe_lost_ack(endpoint); return }
 	if mode == "watch" { object_probe_watch(endpoint); return }
 	if mode == "scan-script" { object_probe_scan_script(endpoint); return }
+	if mode == "route-domain" || mode == "route-prefix" { object_probe_route(endpoint, mode == "route-domain"); return }
 	if mode == "parity" { object_probe_parity(endpoint); return }
 	if mode == "delete-permissions" { object_probe_delete_permissions(endpoint); return }
 	c: nats.Connection
@@ -644,9 +645,9 @@ object_probe_seal :: proc(c: ^nats.Connection, value: []byte) {
 	r = {}
 	assert(js.object_info(c, old, "renamed", object_probe_value, &r) == .None)
 	object_probe_wait(&r, js.Object_Error.Not_Found)
-	for update in ([2]proc(^nats.Connection, js.Object_Bucket_Config, js.Object_Bucket_Handler, rawptr, time.Duration) -> nats.Error{js.object_bucket_update, js.object_bucket_create_or_update}) {
+	for update in ([2]proc(^nats.Connection, js.Object_Bucket_Config, js.Object_Bucket_Handler, rawptr, time.Duration, js.Route) -> nats.Error{js.object_bucket_update, js.object_bucket_create_or_update}) {
 		r = {}
-		assert(update(c, {name = config.name, description = "must not change"}, object_probe_bucket, &r, js.DEFAULT_TIMEOUT) == .None)
+		assert(update(c, {name = config.name, description = "must not change"}, object_probe_bucket, &r, js.DEFAULT_TIMEOUT, {}) == .None)
 		object_probe_wait(&r, js.Object_Error.Bad_Bucket)
 	}
 	for name in ([2]string{"GO_SEAL", "ODIN_SEAL"}) {

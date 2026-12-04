@@ -43,10 +43,13 @@ Object_Bucket_Config :: struct {
 // A copyable handle with no connection or allocator ownership. Callers must
 // serialize bucket deletion, recreation and destructive stream changes with
 // object operations, including those by other clients. Reopen after recreation.
+// Its route selects JetStream API endpoints, not the $O data subjects. For
+// writes, configure the broker so those subjects reach the intended bucket.
 Object_Bucket :: distinct Object_Bucket_State
 @(private) Object_Bucket_State :: struct {
 	name: [OBJECT_MAX_BUCKET]byte, length: int, // Local stream and subject namespace.
 	origin: [OBJECT_MAX_BUCKET]byte, origin_length: int, // Metadata identity for a read-only mirror.
+	route: Route,
 }
 
 @(private)
@@ -78,12 +81,12 @@ Object_Handler :: #type proc(^nats.Connection, Object_Result, Object_Store_Error
 Object_Delete_Handler :: #type proc(^nats.Connection, Object_Store_Error, rawptr)
 
 object_bucket_create :: proc(c: ^nats.Connection, config: Object_Bucket_Config, handler: Object_Bucket_Handler,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	if !valid_object_bucket_config(config) || handler == nil || timeout <= 0 { return .Invalid_Argument }
 	payload, err := object_bucket_create_payload(config)
 	defer delete(payload)
 	if err != nil { return .Invalid_Argument }
-	return object_bucket_request(c, config.name, "CREATE", payload, handler, data, timeout)
+	return object_bucket_request_until(c, config.name, "CREATE", payload, handler, data, time.tick_add(time.tick_now(), timeout), route)
 }
 
 @(private)
@@ -137,29 +140,28 @@ object_bucket_create_payload :: proc(config: Object_Bucket_Config) -> ([]byte, j
 // only the bucket token. Opening a mirror also checks the origin's stream
 // configuration. A mirror handle cannot be used to write objects.
 object_bucket_open :: proc(c: ^nats.Connection, name: string, handler: Object_Bucket_Handler,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	if !valid_object_bucket(name) || handler == nil || timeout <= 0 { return .Invalid_Argument }
-	return object_bucket_request(c, name, "INFO", nil, handler, data, timeout)
+	return object_bucket_request_until(c, name, "INFO", nil, handler, data, time.tick_add(time.tick_now(), timeout), route)
 }
 
 // Permanently removes the OBJ_<name> stream. Mirrors are read-only; use the
 // Stream API to remove one. Wait for in-flight operations before deletion.
 object_bucket_delete :: proc(c: ^nats.Connection, name: string, handler: Object_Delete_Handler,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> nats.Error {
 	if !valid_object_bucket(name) || handler == nil || timeout <= 0 { return .Invalid_Argument }
-	Pending :: struct { handler: Object_Delete_Handler, data: rawptr, deadline: time.Tick }
-	p := new_clone(Pending{handler, data, time.tick_add(time.tick_now(), timeout)}, runtime.heap_allocator())
-	info_buf, stream_buf: [160]byte
+	Pending :: struct { handler: Object_Delete_Handler, data: rawptr, deadline: time.Tick, route: Route }
+	p := new_clone(Pending{handler, data, time.tick_add(time.tick_now(), timeout), route}, runtime.heap_allocator())
+	stream_buf: [160]byte
 	stream := fmt.bprintf(stream_buf[:], "OBJ_%s", name)
-	_, err := rpc_until(Object_Bucket_Info, c, fmt.bprintf(info_buf[:], "$JS.API.STREAM.INFO.%s", stream), nil,
+	_, err := rpc_until(Object_Bucket_Info, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.INFO.%s", stream), nil,
 		proc(c: ^nats.Connection, info: Object_Bucket_Info, err: Error, data: rawptr) {
 		p := (^Pending)(data)
 		result := object_error(err)
 		if err == nil {
 			if info.config.mirror != nil { result = Object_Error.Bad_Bucket }
 			else {
-				buf: [160]byte
-				_, start_err := rpc_until(Delete_Result, c, fmt.bprintf(buf[:], "$JS.API.STREAM.DELETE.%s", info.config.name), nil,
+				_, start_err := rpc_until(Delete_Result, c, api_subject(&Routed_Subject_Buffer{}, p.route, "STREAM.DELETE.%s", info.config.name), nil,
 					proc(c: ^nats.Connection, _: Delete_Result, err: Error, data: rawptr) {
 						p := (^Pending)(data)
 						defer free(p, runtime.heap_allocator())
@@ -186,16 +188,11 @@ valid_object_bucket :: proc(name: string) -> bool {
 }
 
 @(private)
-object_bucket_request :: proc(c: ^nats.Connection, name, action: string, payload: []byte,
-	handler: Object_Bucket_Handler, data: rawptr, timeout: time.Duration) -> nats.Error {
-	return object_bucket_request_until(c, name, action, payload, handler, data, time.tick_add(time.tick_now(), timeout))
-}
-
-@(private)
 object_bucket_request_until :: proc(c: ^nats.Connection, name, action: string, payload: []byte,
-	handler: Object_Bucket_Handler, data: rawptr, deadline: time.Tick, request: ^nats.Request_ID = nil) -> nats.Error {
+	handler: Object_Bucket_Handler, data: rawptr, deadline: time.Tick, route: Route, request: ^nats.Request_ID = nil) -> nats.Error {
 	p := new_clone(Object_Bucket_Request{handler = handler, data = data, writable = action != "INFO",
 		deadline = deadline, request = request}, runtime.heap_allocator())
+	p.bucket.route = route
 	p.bucket.length = copy(p.bucket.name[:], name)
 	err := send_object_bucket_request(c, p, name, action, payload)
 	if err != .None { free(p, runtime.heap_allocator()) }
@@ -214,8 +211,7 @@ object_bucket_request_until :: proc(c: ^nats.Connection, name, action: string, p
 @(private)
 send_object_bucket_request :: proc(c: ^nats.Connection, p: ^Object_Bucket_Request, name, action: string,
 	payload: []byte) -> nats.Error {
-	buf: [192]byte
-	subject := fmt.bprintf(buf[:], "$JS.API.STREAM.%s.OBJ_%s", action, name)
+	subject := api_subject(&Routed_Subject_Buffer{}, p.bucket.route, "STREAM.%s.OBJ_%s", action, name)
 	id, err := rpc_until(Object_Bucket_Info, c, subject, payload, on_object_bucket_reply, p, p.deadline)
 	if p.request != nil { p.request^ = id }
 	return err
@@ -301,6 +297,7 @@ object_delete :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, 
 	show_deleted: bool,
 	name, stream, meta_subject, chunk_subject, consumer: string,
 	bucket, metadata_bucket: string, // Subject namespace and expected JSON bucket, respectively.
+	route: Route,
 	chunk_size, offset: int,
 	count: u32,
 	revision, last_chunk_revision: u64,
@@ -345,6 +342,7 @@ start_object :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, i
 	heap := runtime.heap_allocator()
 	p := new_clone(initial, heap)
 	p.c = c
+	p.route = b.route
 	p.deadline = time.tick_add(time.tick_now(), timeout)
 	mem.dynamic_arena_init(&p.arena, heap, heap, block_size = 4096)
 	a := mem.dynamic_arena_allocator(&p.arena)
@@ -386,12 +384,11 @@ object_meta_subject :: proc(bucket, name: string, allocator: mem.Allocator) -> s
 
 @(private)
 request_object_meta :: proc(p: ^Object_Operation, handler: proc(^nats.Connection, Stored_KV_Response, Error, rawptr), subject := "") -> nats.Error {
-	buf: [192]byte
 	payload, json_err := json.marshal(struct { last_by_subj: string }{p.meta_subject if subject == "" else subject})
 	defer delete(payload)
 	if json_err != nil { return .Invalid_Argument }
 	err: nats.Error
-	p.request, err = rpc_until(Stored_KV_Response, p.c, fmt.bprintf(buf[:], "$JS.API.STREAM.MSG.GET.%s", p.stream),
+	p.request, err = rpc_until(Stored_KV_Response, p.c, api_subject(&Routed_Subject_Buffer{}, p.route, "STREAM.MSG.GET.%s", p.stream),
 		payload, handler, p, p.deadline)
 	return err
 }
@@ -589,8 +586,7 @@ start_object_get :: proc(p: ^Object_Operation) {
 	payload, json_err := json.marshal(struct { stream_name, action: string, config: KV_Scan_Config }{p.stream, "create", config})
 	defer delete(payload)
 	if json_err != nil { finish_object(p, Object_Error.Bad_Object); return }
-	buf: [256]byte
-	subject := fmt.bprintf(buf[:], "$JS.API.CONSUMER.CREATE.%s.%s", p.stream, p.consumer)
+	subject := api_subject(&Routed_Subject_Buffer{}, p.route, "CONSUMER.CREATE.%s.%s", p.stream, p.consumer)
 	_, err := rpc_until(KV_Scan_Info, p.c, subject, payload, proc(_: ^nats.Connection, info: KV_Scan_Info, err: Error, data: rawptr) {
 		p := (^Object_Operation)(data)
 		p.await_side_effect = false
@@ -619,7 +615,7 @@ get_object_chunk :: proc(p: ^Object_Operation) {
 	// subject and JetStream ACK subject while remaining below the core frame limit.
 	err: nats.Error
 	p.pull, err = fetch_until(p.c, p.stream, p.consumer, 1, p.deadline, on_object_chunk, on_object_chunk_done,
-		p, no_wait = true, max_bytes = OBJECT_MAX_CHUNK + 1024)
+		p, no_wait = true, max_bytes = OBJECT_MAX_CHUNK + 1024, route = p.route)
 	if err != .None { finish_object(p, err); return }
 	if p.cancelled { _ = cancel_fetch(p.c, p.pull) }
 }
@@ -713,11 +709,11 @@ cleanup_object :: proc(p: ^Object_Operation, failed: bool) {
 	if p.c.state != .Ready { return }
 	context.allocator = runtime.heap_allocator()
 	if p.consumer != "" {
-		_, _ = consumer_delete(p.c, p.stream, p.consumer, proc(_: ^nats.Connection, _: Delete_Result, _: Error, _: rawptr) {}, timeout = time.Second)
+		_, _ = consumer_delete(p.c, p.stream, p.consumer, proc(_: ^nats.Connection, _: Delete_Result, _: Error, _: rawptr) {}, timeout = time.Second, route = p.route)
 	}
 	if p.mode == .Put && failed && p.chunk_sent && !p.meta_sent && !p.chunk_unconfirmed {
 		_, _ = stream_purge(p.c, p.stream, proc(_: ^nats.Connection, _: Purge_Result, _: Error, _: rawptr) {},
-			timeout = time.Second, filter = p.chunk_subject)
+			timeout = time.Second, filter = p.chunk_subject, route = p.route)
 	}
 }
 

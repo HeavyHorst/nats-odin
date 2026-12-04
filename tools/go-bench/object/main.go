@@ -54,6 +54,10 @@ func main() {
 	goHeaders := nats.Header{"": {"empty key"}, "X-From": {"Go", "second"}, controlKey: {"control", "second"}, nonBMPKey: {"non-BMP"}, "X-Null": nil, "X-Empty": {}}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if os.Args[2] == "route-setup" || os.Args[2] == "route-verify" {
+		objectRouteFixture(ctx, os.Args[1], os.Args[3], os.Args[4], os.Args[2] == "route-setup")
+		return
+	}
 	c := must(nats.Connect("nats://" + os.Args[1]))
 	defer c.Close()
 	js := must(jetstream.New(c))

@@ -12,6 +12,7 @@ OBJECT_MAX_LINK_DEPTH :: 16
 
 // Like Go AddLink, target is a metadata snapshot, not a pinned revision.
 // Get follows its bucket-relative name and therefore sees later replacements.
+// Links do not encode a route; targets are resolved on the linking bucket's route.
 object_add_link :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, target: Object_Info,
 	handler: Object_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
 	if target.deleted || len(target.name) == 0 || len(target.name) > OBJECT_MAX_NAME ||
@@ -22,7 +23,7 @@ object_add_link :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string
 }
 
 // Creates metadata only. Get on a bucket link returns Bucket_Link; open the
-// referenced bucket explicitly to access its objects.
+// referenced bucket explicitly on the linking bucket's route to access its objects.
 object_add_bucket_link :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, target: Object_Bucket,
 	handler: Object_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
 	if target.length <= 0 || target.length > len(target.name) { return .Invalid_Argument }
@@ -67,7 +68,7 @@ resolve_object_link :: proc(p: ^Object_Operation, link: Object_Link) {
 				b := bucket
 				p.metadata_bucket = strings.clone(object_metadata_bucket(&b), mem.dynamic_arena_allocator(&p.arena))
 				if start_err := request_object_meta(p, on_object_meta); start_err != .None { finish_object(p, start_err) }
-			}, p, p.deadline, &p.request)
+			}, p, p.deadline, p.route, &p.request)
 		if err != .None { finish_object(p, err) }
 	} else if err := request_object_meta(p, on_object_meta); err != .None { finish_object(p, err) }
 }
