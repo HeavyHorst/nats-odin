@@ -219,6 +219,23 @@ object_probe_scan_script :: proc(endpoint: net.Endpoint) {
 	assert(js.object_scan_stop(&c, deadline_probe.id) == .Invalid_Argument)
 
 	p = {}
+	p.id, err = js.object_watch(&c, b, proc(c: ^nats.Connection, e: js.Object_Scan_Entry, data: rawptr) {
+		object_scan_entry(c, e, data)
+		p := (^Object_Scan_Probe)(data)
+		if p.entries == 2 {
+			assert(p.snapshot && js.object_scan_stop(c, p.id) == .None)
+		}
+	}, proc(c: ^nats.Connection, data: rawptr) {
+		assert((^Object_Scan_Probe)(data).entries == 1)
+		object_scan_snapshot(c, data)
+	}, object_scan_done, &p, options = {auto_recover = true})
+	assert(err == .None && nbio.run_until(&p.done) == nil && p.done)
+	assert(p.err == js.Object_Store_Error(nats.Error.Cancelled), fmt.tprintf("Object leadership watch: %v", p.err))
+	assert(c.state == .Ready && p.entries == 2 && slice.equal(p.revisions[:2], []u64{51, 52}))
+	assert(js.object_scan_stop(&c, p.id) == .Invalid_Argument)
+	flush(&c)
+
+	p = {}
 	p.id, err = js.object_watch(&c, b, object_scan_entry, object_scan_snapshot, proc(c: ^nats.Connection, err: js.Object_Store_Error, data: rawptr) {
 		assert(c.state != .Ready, "pending stop must complete during the disconnect, not after reconnect")
 		object_scan_done(c, err, data)
@@ -237,4 +254,5 @@ object_probe_scan_script :: proc(endpoint: net.Endpoint) {
 	flush(&c)
 	assert(js.object_scan_stop(&c, p.id) == .Invalid_Argument)
 	fmt.println("PASS: Object scan stop during CREATE reply/deadline/disconnect, List deduplication with and without tombstones, and Watch pull/cleanup across scratch resets")
+	fmt.println("PASS: Object watch recovered from leadership change on the same socket, after the last revision and without repeating the snapshot")
 }

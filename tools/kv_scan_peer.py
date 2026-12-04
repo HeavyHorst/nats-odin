@@ -1,4 +1,4 @@
-"""Loopback peer for deterministic KV pull-boundary and timeout tests."""
+"""Loopback peer for deterministic KV pull-boundary, timeout and recovery tests."""
 import json
 import socket
 import sys
@@ -8,7 +8,9 @@ def serve(conn, scenario):
     subs = {}
     pulls = 0
     end_pending = None
-    deleted = False
+    conflict = scenario in ("leadership", "leadership-default", "unrelated-conflict")
+    consumers, removed = [], []
+    batch = 1 if conflict else 2 if scenario == "keys-repeat" else 16
     conn.sendall(b'INFO {"max_payload":1048576,"headers":true}\r\n')
 
     def frame(subject, sid, body, reply=""):
@@ -49,18 +51,42 @@ def serve(conn, scenario):
             elif subject.startswith("$JS.API.CONSUMER.CREATE.KV_SCRIPT."):
                 config = json.loads(payload)["config"]
                 assert config.get("inactive_threshold", 0) == 0 and config.get("max_batch", 0) == 0, config
-                config.update(inactive_threshold=5_000_000_000, max_batch=2 if scenario == "keys-repeat" else 16)
+                consumer = subject.rsplit(".", 1)[1]
+                assert config["name"] == consumer and consumer not in consumers
+                if consumers:
+                    assert scenario == "leadership" and len(consumers) == 1 and pulls == 2 and removed == consumers
+                    assert config["deliver_policy"] == "by_start_sequence" and config["opt_start_seq"] == 42, config
+                elif conflict:
+                    assert config["deliver_policy"] == "last_per_subject" and not config.get("opt_start_seq"), config
+                consumers.append(consumer)
+                config.update(inactive_threshold=5_000_000_000, max_batch=batch)
                 response = {"stream_name": "KV_SCRIPT", "name": config["name"], "config": config,
                             "num_pending": 4 if scenario == "keys-repeat" else 1, "delivered": {"consumer_seq": 0}}
             elif subject.startswith("$JS.API.CONSUMER.MSG.NEXT.KV_SCRIPT."):
                 pulls += 1
                 request = json.loads(payload)
-                assert request["batch"] == (2 if scenario == "keys-repeat" else 16)
+                assert request["batch"] == batch
                 consumer = subject.rsplit(".", 1)[1]
+                assert consumer == consumers[-1] and consumer not in removed
 
-                def delivery(seq, pending, key="key"):
-                    metadata = f"$JS.ACK.KV_SCRIPT.{consumer}.1.{seq}.{seq}.1767225600000000000.{pending}"
-                    return frame(f"$KV.SCRIPT.{key}", sid, bytes([seq]), metadata)
+                def delivery(seq, pending, key="key", revision=None):
+                    revision = seq if revision is None else revision
+                    metadata = f"$JS.ACK.KV_SCRIPT.{consumer}.1.{revision}.{seq}.1767225600000000000.{pending}"
+                    return frame(f"$KV.SCRIPT.{key}", sid, bytes([revision]), metadata)
+
+                if conflict:
+                    if pulls == 1:
+                        assert request.get("no_wait") is True
+                        conn.sendall(delivery(1, 0, revision=41))
+                    elif pulls == 2:
+                        assert len(consumers) == 1 and request["expires"] > 0
+                        description = "Leadership Change Rejected" if scenario == "unrelated-conflict" else "Leadership Change"
+                        hdr = f"NATS/1.0 409 {description}\r\n\r\n".encode()
+                        conn.sendall(f"HMSG {inbox} {sid} {len(hdr)} {len(hdr)}\r\n".encode() + hdr + b"\r\n")
+                    else:
+                        assert scenario == "leadership" and pulls == 3 and len(consumers) == 2 and request["expires"] > 0
+                        conn.sendall(delivery(1, 0, revision=42))
+                    continue
 
                 if scenario == "keys-repeat":
                     assert request.get("no_wait") is True and pulls in (1, 2)
@@ -81,19 +107,22 @@ def serve(conn, scenario):
                     conn.sendall(delivery(3, 0))
                 continue
             elif subject.startswith("$JS.API.CONSUMER.DELETE.KV_SCRIPT."):
-                assert not deleted
-                deleted = True
+                consumer = subject.rsplit(".", 1)[1]
+                assert consumer == consumers[-1] and consumer not in removed
+                removed.append(consumer)
                 response = {"success": True}
             else:
                 raise AssertionError(subject)
             conn.sendall(frame(inbox, sid, json.dumps(response).encode()))
-    assert deleted and pulls == (2 if scenario in ("watch", "legacy", "keys-repeat") else 1), (scenario, pulls, deleted)
+    expected_pulls = 3 if scenario == "leadership" else 2 if conflict or scenario in ("watch", "legacy", "keys-repeat") else 1
+    assert removed == consumers and pulls == expected_pulls, (scenario, pulls, removed, consumers)
 
 
 with socket.create_server(("127.0.0.1", int(sys.argv[1]))) as server:
     server.settimeout(5)
     print("LISTENING", flush=True)
-    for scenario in ("watch", "legacy", "bad-count", "keys", "history", "timeout", "keys-repeat"):
+    for scenario in ("watch", "legacy", "bad-count", "keys", "history", "timeout", "keys-repeat",
+                     "leadership", "leadership-default", "unrelated-conflict"):
         conn, _ = server.accept()
         with conn:
             conn.settimeout(5)

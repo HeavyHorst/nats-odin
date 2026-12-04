@@ -22,7 +22,7 @@ KV_Scan_Entry :: struct {
 KV_Watch_Options :: struct {
 	updates_only, include_history, ignore_deletes, headers_only: bool,
 	resume_from_revision: u64, // Inclusive; nonzero overrides history/updates-only delivery, zero uses their policy.
-	auto_recover: bool, // Recreate the consumer after disconnect or consumer loss.
+	auto_recover: bool, // Recreate the consumer after disconnect, consumer loss or pull leadership change.
 }
 KV_History_Options :: struct {
 	ignore_deletes, headers_only: bool,
@@ -344,6 +344,7 @@ on_kv_pull_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: rawptr)
 	if result.error != nil {
 		status, has_status := result.error.(Status)
 		if result.error == Error(nats.Error.Disconnected) || result.error == Error(nats.Error.No_Responders) ||
+		   pull_leadership_changed(result.error) ||
 		   has_status && (status.code == 409 && (status.description == "Consumer Deleted" || p.on_raw != nil && status.description == "Server Shutdown") ||
 		                  status.code == 404 && status.description == "Consumer Not Found") {
 			recover_kv_scan(p, result.error)

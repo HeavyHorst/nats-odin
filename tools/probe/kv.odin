@@ -653,7 +653,8 @@ kv_scan_paths :: proc(c, writer: ^nats.Connection, go_bucket: js.Bucket, endpoin
 }
 
 kv_scripted_scans :: proc(endpoint: net.Endpoint) {
-	for mode in ([7]string{"watch", "legacy", "bad-count", "keys", "history", "timeout", "keys-repeat"}) {
+	for mode in ([]string{"watch", "legacy", "bad-count", "keys", "history", "timeout", "keys-repeat",
+		"leadership", "leadership-default", "unrelated-conflict"}) {
 		c: nats.Connection
 		connect(&c, endpoint)
 		bucket: KV_Result
@@ -664,7 +665,8 @@ kv_scripted_scans :: proc(endpoint: net.Endpoint) {
 		switch mode {
 		case "watch", "legacy", "bad-count", "timeout":
 			if mode == "watch" || mode == "legacy" { r.stop_count = 3 }
-			r.id, err = js.kv_watch(&c, bucket.bucket, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r)
+			r.id, err = js.kv_watch(&c, bucket.bucket, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r,
+				options = {auto_recover = mode == "timeout" || mode == "bad-count"})
 			assert(err == .None)
 			if mode != "timeout" {
 				for !r.done && len(r.keys) < 2 { assert(nbio.tick(50 * time.Millisecond) == nil) }
@@ -694,12 +696,47 @@ kv_scripted_scans :: proc(endpoint: net.Endpoint) {
 			assert(err == .None)
 			kv_scan_wait(&r)
 			assert(slice.equal(r.values[:], []int{1}))
+		case "leadership", "leadership-default", "unrelated-conflict":
+			kv_scripted_conflict(&c, bucket.bucket, mode)
 		}
 		flush(&c) // Let the peer verify cleanup and the exact pull count.
 		close(&c)
 		kv_scan_reset(&r)
 	}
-	fmt.println("PASS: KV pull boundaries, key uniqueness across batches and no renewal after local timeout")
+	fmt.println("PASS: KV pull boundaries, key uniqueness, and opt-in recovery only for the exact leadership conflict (not unrelated conflicts or ambiguous timeouts)")
+}
+
+kv_scripted_conflict :: proc(c: ^nats.Connection, b: js.Bucket, mode: string) {
+	Conflict_Probe :: struct {
+		using scan: KV_Scan_Probe,
+		description: string,
+	}
+	p: Conflict_Probe
+	defer kv_scan_reset(&p.scan)
+	switch mode {
+	case "leadership": p.stop_count = 2
+	case "leadership-default": p.description = "Leadership Change"
+	case "unrelated-conflict": p.description = "Leadership Change Rejected"
+	}
+	id, err := js.kv_watch(c, b, kv_scan_entry, kv_scan_snapshot, proc(c: ^nats.Connection, err: js.Error, data: rawptr) {
+		p := (^Conflict_Probe)(data)
+		if p.description != "" {
+			status, ok := err.(js.Status)
+			assert(ok && status.code == 409 && status.description == p.description)
+			kv_scan_done(c, nil, &p.scan)
+		} else { kv_scan_done(c, err, &p.scan) }
+	}, &p, options = {auto_recover = mode != "leadership-default"})
+	p.id = id
+	assert(err == .None)
+	if mode == "leadership" {
+		kv_scan_wait(&p.scan, nats.Error.Cancelled)
+		assert(slice.equal(p.revisions[:], []u64{41, 42}))
+	} else {
+		kv_scan_wait(&p.scan)
+		assert(slice.equal(p.revisions[:], []u64{41}))
+	}
+	assert(c.state == .Ready && p.snapshot && p.snapshot_count == 1)
+	assert(js.kv_stop(c, p.id) == .Invalid_Argument)
 }
 
 kv_race :: proc(left, right: ^KV_Result, failure: js.KV_Error, alternate: Maybe(js.KV_Error) = nil) -> (byte, u64) {

@@ -566,8 +566,9 @@ Call `kv_stop` on the same connection and event-loop thread to finish with
 `auto_recover` to recreate the consumer after reconnect or consumer loss and
 continue without replaying delivered revisions. Only retained revisions can
 be recovered; the snapshot signal is not sent twice. Each recovery has its own
-timeout. Explicit consumer-leadership-change statuses and ambiguous pull
-timeouts still end the watch. Keep the connection alive until its terminal callback.
+timeout. An explicit `409 Leadership Change` can trigger recovery on the same
+connection. Ambiguous pull timeouts still end the watch. Keep the connection
+alive until its terminal callback.
 The client attempts to delete its temporary broker consumer on completion,
 with broker inactivity expiry as a fallback.
 Set `resume_from_revision` to watch from an inclusive revision instead of
@@ -736,13 +737,14 @@ Use `modified_unix_ns` for the broker timestamp and copy callback data if needed
 after the callback returns.
 
 With `auto_recover`, Watch resumes after its last observed stream revision when
-the connection reconnects. Replay can include only metadata the broker still
-retains; a replacement or deletion can roll up earlier revisions. An initial
-snapshot that spans a reconnect is not a point-in-time view. Keep the connection
-alive until `on_done`; use `object_scan_stop` to stop a list or watch. If consumer
-creation is pending, stop completes on the CREATE reply, deadline, or connection
-loss. Cleanup is best effort and requires a ready connection. If the outcome is
-unknown, the broker can retain the consumer until its inactivity timeout.
+the connection reconnects or a pull reports `409 Leadership Change`. Replay can
+include only metadata the broker still retains; a replacement or deletion can
+roll up earlier revisions. An initial snapshot that spans recovery is not a
+point-in-time view. Keep the connection alive until `on_done`; use
+`object_scan_stop` to stop a list or watch. If consumer creation is pending,
+stop completes on the CREATE reply, deadline, or connection loss. Cleanup is
+best effort and requires a ready connection. If the outcome is unknown, the
+broker can retain the consumer until its inactivity timeout.
 Watch's `timeout` bounds creation and recovery setup; each pull has a separate
 deadline.
 

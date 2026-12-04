@@ -10,6 +10,7 @@ def serve(conn):
     subs = {}
     scan = pulls = releases = 0
     consumer = None
+    previous_consumer = None
     create_reply = pending = delete_reply = None
     deadline_barrier = False
 
@@ -17,9 +18,10 @@ def serve(conn):
         reply = f" {reply}" if reply else ""
         return f"MSG {subject} {sid}{reply} {len(body)}\r\n".encode() + body + b"\r\n"
 
-    def delivery(sid, seq, remaining, name, deleted=False):
+    def delivery(sid, seq, remaining, name, deleted=False, revision=None):
         subject = "$O.SCRIPT.M." + base64.urlsafe_b64encode(name.encode()).decode()
-        ack = f"$JS.ACK.OBJ_SCRIPT.{consumer}.1.{seq}.{seq}.1767225600000000000.{remaining}"
+        revision = seq if revision is None else revision
+        ack = f"$JS.ACK.OBJ_SCRIPT.{consumer}.1.{revision}.{seq}.1767225600000000000.{remaining}"
         body = {"name": name, "bucket": "SCRIPT", "nuid": "id", "deleted": deleted}
         return frame(subject, sid, json.dumps(body).encode(), ack)
 
@@ -55,7 +57,7 @@ def serve(conn):
                     assert deadline_barrier and consumer is None and create_reply is not None
                     conn.sendall(create_reply)
                     create_reply = None
-                elif scan == 6:
+                elif scan == 7:
                     assert create_reply is not None and pulls == 0
                     conn.shutdown(socket.SHUT_RDWR)
                     return
@@ -73,17 +75,24 @@ def serve(conn):
                                        "retention": "limits", "discard": "new", "max_msgs": -1,
                                        "max_msgs_per_subject": -1, "allow_rollup_hdrs": True}}
             elif subject.startswith("$JS.API.CONSUMER.CREATE.OBJ_SCRIPT."):
-                assert consumer is None and create_reply is None and delete_reply is None and scan < 6
-                scan += 1
-                pulls = 0
+                assert consumer is None and create_reply is None and delete_reply is None and scan < 7
+                replacement = scan == 6 and pulls == 2
+                if not replacement:
+                    scan += 1
+                    pulls = 0
                 config = json.loads(payload)["config"]
                 consumer = config["name"]
-                assert config["deliver_policy"] == ("new" if scan == 4 else "last_per_subject")
+                assert subject.rsplit(".", 1)[1] == consumer
+                if replacement:
+                    assert consumer != previous_consumer
+                    assert config["deliver_policy"] == "by_start_sequence" and config["opt_start_seq"] == 52
+                else:
+                    assert config["deliver_policy"] == ("new" if scan == 4 else "last_per_subject")
                 assert config["filter_subject"] == "$O.SCRIPT.M.>"
-                config.update(inactive_threshold=5_000_000_000, max_batch=1 if scan == 4 else 2)
+                config.update(inactive_threshold=5_000_000_000, max_batch=1 if scan in (4, 6) else 2)
                 response = {"stream_name": "OBJ_SCRIPT", "name": consumer, "config": config,
-                            "num_pending": 4 if scan in (2, 3) else 0, "delivered": {"consumer_seq": 0}}
-                if scan in (1, 5, 6):
+                            "num_pending": {2: 4, 3: 4, 6: 1}.get(scan, 0), "delivered": {"consumer_seq": 0}}
+                if scan in (1, 5, 7):
                     create_reply = frame(inbox, sid, json.dumps(response).encode())
                     continue
             elif subject == f"$JS.API.CONSUMER.MSG.NEXT.OBJ_SCRIPT.{consumer}":
@@ -93,12 +102,29 @@ def serve(conn):
                     assert request == {"batch": 2, "no_wait": True} and pulls <= 2
                     conn.sendall(delivery(sid, 1, 3, "b", True) + delivery(sid, 2, 2, "a") if pulls == 1 else
                                  delivery(sid, 3, 1, "a") + delivery(sid, 4, 0, "b"))
+                elif scan == 6:
+                    assert request["batch"] == 1 and pulls <= 3
+                    if pulls == 1:
+                        assert request.get("no_wait") is True
+                        conn.sendall(delivery(sid, 1, 0, "a", revision=51))
+                    elif pulls == 2:
+                        assert request["expires"] > 0
+                        hdr = b"NATS/1.0 409 Leadership Change\r\n\r\n"
+                        conn.sendall(f"HMSG {inbox} {sid} {len(hdr)} {len(hdr)}\r\n".encode() + hdr + b"\r\n")
+                    else:
+                        assert previous_consumer is not None and consumer != previous_consumer and request["expires"] > 0
+                        conn.sendall(delivery(sid, 1, 0, "a", revision=52))
                 else:
                     assert scan == 4 and pending is None and request["batch"] == 1 and request["expires"] > 0
                     pending = sid
                 continue
             elif subject == f"$JS.API.CONSUMER.DELETE.OBJ_SCRIPT.{consumer}":
-                assert scan <= 5 and pulls == (0, 2, 2, 2, 0)[scan - 1]
+                if scan == 6:
+                    assert pulls == (2 if previous_consumer is None else 3)
+                    if pulls == 2:
+                        previous_consumer = consumer
+                else:
+                    assert scan <= 5 and pulls == (0, 2, 2, 2, 0)[scan - 1]
                 consumer = None
                 response = {"success": True}
                 if scan == 4:
