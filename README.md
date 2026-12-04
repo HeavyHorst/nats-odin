@@ -265,6 +265,13 @@ Both publish calls accept `conditions` for an expected last stream sequence,
 subject sequence or message ID, and a per-message TTL of at least one second. Set a
 sequence explicitly to zero to assert no previous message. The stream must
 enable message TTL for the TTL to take effect.
+`Publish_Retry` controls retries on protocol-level No Responders; by default
+there are two retries 250 ms apart under the original deadline. A timeout or
+lost ACK is not retried. The connection retains at most 2 MiB of retry data;
+an over-budget publish returns `.Backpressure` before sending.
+`publish_group_cleanup` cancels pending ACK waits for
+one group without undoing any accepted publishes. Use `stream_name_by_subject`
+to get the first matching stream in broker order.
 
 Use `ordered_consume` for a continuous, ACK-free pull with a temporary broker
 consumer. Use `ordered_fetch` for one batch (`batch = 1` for one message), or
@@ -293,9 +300,12 @@ gap, it recreates the consumer. After a delivery it resumes at the next stream
 sequence, so recovery can only replay messages still in the stream. Before the
 first delivery, `.Last` and `.New` retain the boundary from a confirmed CREATE;
 `.Last_Per_Subject` can select a fresh set of last messages if recreated before
-the first delivery. Unlike the Go ordered consumer handle, consecutive Odin
-fetches do not share a cursor. Pass the next `start_sequence` to resume across
-calls. The broker rejects this ACK-free consumer on WorkQueue streams and its
+the first delivery. Standalone fetches have separate cursors. Use `Ordered_Cursor`
+with `ordered_cursor_fetch` or `ordered_cursor_next` to keep the position across
+calls. Cursors reject `.Last_Per_Subject`, which cannot be resumed by sequence
+without changing the broker's original selection. Set `max_reset_attempts` to
+cap consecutive recoveries with no delivery.
+The broker rejects this ACK-free consumer on WorkQueue streams and its
 single replica on replicated Interest streams.
 
 ### Domains and API prefixes
@@ -355,18 +365,18 @@ It renews after confirmed broker expiry. If transport loss interrupts a pull,
 it issues a fresh pull when Core reconnects. A local round timeout, terminal
 close, or terminal broker status (such as `409 Server Shutdown`, which may
 arrive before transport loss during a graceful restart) ends consumption.
-`consume` and `messages_next` also accept `idle_heartbeat`. Unlike Go's
-`Consume`, Odin reports `No_Heartbeat` without sending a replacement pull or
-forcing a reconnect. A later explicit `messages_next` can reuse the iterator.
+`consume` and the `Messages` iterator replace a pull after a missed heartbeat
+without forcing a Core reconnect. One-shot Fetch and Next still report
+`No_Heartbeat`.
 Acknowledge messages as with `fetch`; call `consume_stop` to stop local delivery
 without deleting the consumer, including while waiting for reconnect.
 
-For demand-driven iteration, initialize `Messages` with a connection, stream,
-and consumer, then call `messages_next` for one borrowed message at a time.
-This callback-based iterator does not prefetch between calls. A pending call
-renews idle pulls and follows the same reconnect and error rules as `consume`.
-Its timeout applies per pull round, not to the whole wait. Call `messages_stop`
-to cancel a pending call.
+Initialize `Messages` with a connection, stream and consumer, then call
+`messages_next` for one borrowed message at a time. The iterator prefetches
+between calls. Use `messages_start` to choose the message and byte limits and
+refill thresholds. Call `messages_stop` to cancel and discard the buffer, or
+`messages_drain` to keep the buffered messages without issuing another pull.
+See [the consumer guide](jetstream/consumers.md) for callback and lifetime rules.
 
 For durable push delivery, call `push_start` with a dedicated Core delivery
 subject and the same `Consumer_Config` you use to create the consumer. Start

@@ -29,7 +29,7 @@ done :: proc(_: ^nats.Connection, err: js.Error, data: rawptr) {
 }
 
 main :: proc() {
-	assert(len(os.args) == 2)
+	assert(len(os.args) == 2 || len(os.args) == 3 && os.args[2] == "wire")
 	assert(nbio.acquire_thread_event_loop() == nil)
 	defer nbio.release_thread_event_loop()
 	tracker: mem.Tracking_Allocator
@@ -37,10 +37,19 @@ main :: proc() {
 	defer mem.tracking_allocator_destroy(&tracker)
 	defer assert(len(tracker.allocation_map) == 0, fmt.tprintf("leaked allocations: %v", tracker.allocation_map))
 	context.allocator = mem.tracking_allocator(&tracker)
+	connect := proc(c: ^nats.Connection, url: string) {
+		assert(nats.connect_urls(c, {url}) == .None)
+		for c.state != .Ready && c.state != .Closed { assert(nbio.tick(time.Millisecond) == nil) }
+		assert(c.state == .Ready)
+	}
+	if len(os.args) == 3 {
+		c := new(nats.Connection)
+		connect(c, os.args[1])
+		wire(c) // Releases the closed connection from its final Next callback.
+		return
+	}
 	c: nats.Connection
-	assert(nats.connect_urls(&c, {os.args[1]}) == .None)
-	for c.state != .Ready && c.state != .Closed { assert(nbio.tick(time.Millisecond) == nil) }
-	assert(c.state == .Ready)
+	connect(&c, os.args[1])
 	r: Result
 	_, err := js.consumer_info(&c, "CP_GO", "GO_CONFIG", proc(_: ^nats.Connection, info: js.Consumer_Info, err: js.Error, data: rawptr) {
 		check(err)
@@ -70,8 +79,7 @@ main :: proc() {
 	assert(err == .None); wait(&r); assert(r.count == 3)
 	assert(js.consume_stop(&c, r.id) == .Invalid_Argument)
 
-	// Messages is demand driven: Next takes the remaining message only, then
-	// NextNoWait reports exhaustion rather than consuming the previous round.
+	// Keep the pull within this broker consumer's MaxRequestBatch.
 	r = {}
 	reason_seen := false
 	_, err = nats.subscribe(&c, "$JS.EVENT.ADVISORY.CONSUMER.MSG_TERMINATED.CP_GO.GO_CONFIG",
@@ -83,13 +91,15 @@ main :: proc() {
 		}, &reason_seen)
 	assert(err == .None)
 	it := js.Messages{connection = &c, stream = "CP_GO", consumer = "GO_CONFIG"}
+	assert(js.messages_start(&it, {max_messages = 3}, expires = 200 * time.Millisecond) == .None)
 	assert(js.messages_next(&it, proc(c: ^nats.Connection, msg: nats.Message, err: js.Error, data: rawptr) {
 		check(err)
 		assert(string(msg.data) == "a6")
 		assert(js.term_with_reason(c, msg.reply, "consumer parity") == .None)
 		(^Result)(data).done = true
-	}, &r, expires = 200 * time.Millisecond) == .None)
+	}, &r) == .None)
 	wait(&r)
+	assert(js.messages_stop(&it) == .None)
 	assert(nbio.run_until(&reason_seen) == nil && reason_seen)
 	r = {}
 	_, err = js.next_no_wait(&c, "CP_GO", "GO_CONFIG", proc(_: ^nats.Connection, _: nats.Message, _: rawptr) {
@@ -188,6 +198,8 @@ main :: proc() {
 		r.count += 1
 	}, done, &r, options = {filter_subject = "cp.go.a"}, expires = 200 * time.Millisecond)
 	assert(err == .None); wait(&r); assert(r.count == 2)
+	broker_prefetch(&c)
+	broker_ordered_cursor(&c)
 	priority(&c)
 	r = {}
 	_, err = js.consumer_create(&c, "CP_GO", {name = "QUOTA"}, consumer, &r)
@@ -214,7 +226,7 @@ main :: proc() {
 	nats.close(&c)
 	for c.state != .Closed { assert(nbio.tick(time.Millisecond) == nil) }
 	assert(nbio.run() == nil)
-	fmt.println("PASS: Go config/ACK/Next, Odin config, StopAfter, byte budgets, drain, ordered multi-filter, pinned groups/Unpin, reconnect opt-out")
+	fmt.println("PASS: Go config/ACK/Next, StopAfter, byte budgets, Messages prefetch/drain, ordered cursor and multi-filter recovery, priority, reconnect opt-out")
 }
 
 priority :: proc(c: ^nats.Connection) {

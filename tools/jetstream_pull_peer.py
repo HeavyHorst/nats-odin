@@ -112,11 +112,11 @@ def serve(conn, version):
 
             if consumer == "ITERATOR":
                 assert request["batch"] == 1
+                assert request["expires"] == 400_000_001 and request["idle_heartbeat"] == 200_000_000
                 if seen.count(consumer) == 1:
-                    assert request["expires"] == 400_000_001 and request["idle_heartbeat"] == 200_000_000
                     continue  # Core still answers PING; this pull never responds.
-                assert seen.count(consumer) == 2 and "idle_heartbeat" not in request
-                conn.sendall(delivery(1))
+                if seen.count(consumer) == 2:
+                    conn.sendall(delivery(1))
                 continue
 
             assert request["batch"] == (3 if consumer == "PARTIAL" else 2)

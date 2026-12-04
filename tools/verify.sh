@@ -195,6 +195,8 @@ EOF
     timeout 10 "$scratch/go" "$endpoint" stream-options
     timeout 10 "$scratch/go" "$endpoint"
     timeout 10 "$scratch/odin" jetstream "$endpoint" go-reply
+    odin build tools/publish-probe -out:"$scratch/publish-probe"
+    timeout 15 "$scratch/publish-probe" "nats://$endpoint"
     timeout 15 "$scratch/odin" jetstream "$endpoint" reconnect >"$scratch/probe.log" 2>&1 &
     probe_pid=$!
     wait_for_log PULL_WAITING "$scratch/probe.log" "$probe_pid"

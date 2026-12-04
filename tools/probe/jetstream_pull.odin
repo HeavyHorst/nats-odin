@@ -274,25 +274,20 @@ integration_jetstream_pull_script :: proc(endpoint: net.Endpoint) {
 		expires = 2 * Heartbeat, idle_heartbeat = Heartbeat)
 	assert(invalid_consume == 0 && equal == .Invalid_Argument)
 	it := js.Messages{connection = &c, stream = JS_Pull_Stream, consumer = "ITERATOR"}
-	missed := false
-	assert(js.messages_next(&it, proc(c: ^nats.Connection, _: nats.Message, err: js.Error, data: rawptr) {
-		missed := (^bool)(data)
-		assert(!missed^ && err == js.Error(js.Client_Error.No_Heartbeat) && c.state == .Ready)
-		missed^ = true
-	}, &missed, expires = 2 * Heartbeat + time.Nanosecond, idle_heartbeat = Heartbeat) == .None)
-	assert(nbio.run_until(&missed) == nil && missed)
-	flush(&c)
-	assert(c.state == .Ready && nats.stats(&c).reconnects == 0)
-	delivered := false
+	assert(js.messages_start(&it, {max_messages = 1}, expires = 2 * Heartbeat + time.Nanosecond, idle_heartbeat = Heartbeat) == .None)
+	Delivery :: struct { it: ^js.Messages, done: bool }
+	delivered := Delivery{it = &it}
 	assert(js.messages_next(&it, proc(c: ^nats.Connection, msg: nats.Message, err: js.Error, data: rawptr) {
-		delivered := (^bool)(data)
-		assert(!delivered^ && err == nil && string(msg.data) == "a")
+		delivered := (^Delivery)(data)
+		assert(!delivered.done && err == nil && string(msg.data) == "a")
 		assert(js.ack(c, msg.reply) == .None)
-		delivered^ = true
+		assert(js.messages_stop(delivered.it) == .None)
+		delivered.done = true
 	}, &delivered) == .None)
-	assert(nbio.run_until(&delivered) == nil && delivered)
+	assert(nbio.run_until(&delivered.done) == nil && delivered.done)
+	assert(c.state == .Ready && nats.stats(&c).reconnects == 0)
 	flush(&c)
-	fmt.println("PASS: Fetch ACK identity, exact heartbeat boundary, and explicit Next after watchdog expiry")
+	fmt.println("PASS: Fetch ACK identity, exact heartbeat boundary, and automatic iterator recovery after watchdog expiry")
 	for test in ([?]struct { consumer: string, batch: int, expected: []string, end: js.Fetch_End }{
 		{"COMPLETE", 2, {"a", "b"}, .Filled},
 		{"PARTIAL", 3, {"a", "b"}, .Exhausted},

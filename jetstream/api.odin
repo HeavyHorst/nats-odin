@@ -18,7 +18,7 @@ import "core:time"
 Error :: union { nats.Error, API_Error, Status, Client_Error, KV_Error }
 API_Error :: struct { code, err_code: int, description: string }
 Status :: struct { code: int, description: string }
-Client_Error :: enum { Invalid_Response, Message_TTL_Not_Supported, Not_Push_Durable, Push_Group_Mismatch, Push_Already_Bound, No_Heartbeat }
+Client_Error :: enum { Invalid_Response, Message_TTL_Not_Supported, Not_Push_Durable, Push_Group_Mismatch, Push_Already_Bound, No_Heartbeat, No_Stream_Response, Publisher_Closed }
 DEFAULT_TIMEOUT :: 5 * time.Second
 
 Storage :: enum { File, Memory }
@@ -184,6 +184,11 @@ Publish_Conditions :: struct {
 	last_subject, last_msg_id: string,
 	ttl: time.Duration, // At least one second; zero omits the header.
 }
+Publish_Retry :: struct {
+	attempts: int, // Additional sends after protocol 503; zero disables retries.
+	wait: time.Duration, // Must be positive when attempts is positive.
+}
+DEFAULT_PUBLISH_RETRY :: Publish_Retry{2, 250 * time.Millisecond}
 Delete_Result :: struct { success: bool }
 Purge_Result :: struct { success: bool, purged: u64 }
 Account_Limits :: struct {
@@ -235,6 +240,7 @@ Delete_Handler :: #type proc(c: ^nats.Connection, value: Delete_Result, err: Err
 Purge_Handler :: #type proc(c: ^nats.Connection, value: Purge_Result, err: Error, data: rawptr)
 Account_Handler :: #type proc(c: ^nats.Connection, value: Account_Info, err: Error, data: rawptr)
 Names_Handler :: #type proc(c: ^nats.Connection, value: Names_Page, err: Error, data: rawptr)
+Stream_Name_Handler :: #type proc(c: ^nats.Connection, name: string, err: Error, data: rawptr)
 Streams_Handler :: #type proc(c: ^nats.Connection, value: Streams_Page, err: Error, data: rawptr)
 Consumers_Handler :: #type proc(c: ^nats.Connection, value: Consumers_Page, err: Error, data: rawptr)
 
@@ -249,6 +255,25 @@ stream_names :: proc(c: ^nats.Connection, offset: int, handler: Names_Handler, d
 	if offset < 0 || (filter != "" && !valid_filter(filter)) { return 0, .Invalid_Argument }
 	return control(Names_Page, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.NAMES"),
 		struct { offset: int, subject: string `json:",omitempty"` }{offset, filter}, handler, data, timeout)
+}
+
+// Return the first name in broker order for an intersecting subject filter.
+// No match reports API_Error 404/10059. The name is borrowed.
+stream_name_by_subject :: proc(c: ^nats.Connection, subject: string, handler: Stream_Name_Handler, data: rawptr = nil,
+	timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (nats.Request_ID, nats.Error) {
+	if handler == nil || !valid_filter(subject) || timeout <= 0 { return 0, .Invalid_Argument }
+	Pending :: struct { handler: Stream_Name_Handler, data: rawptr, allocator: mem.Allocator }
+	p := new_clone(Pending{handler, data, context.allocator})
+	id, err := stream_names(c, 0, proc(c: ^nats.Connection, page: Names_Page, err: Error, data: rawptr) {
+		p := (^Pending)(data)^
+		free(data, p.allocator)
+		if err != nil { p.handler(c, "", err, p.data) }
+		else if len(page.streams) == 0 { p.handler(c, "", API_Error{404, 10059, "stream not found"}, p.data) }
+		else if page.streams[0] == "" { p.handler(c, "", Client_Error.Invalid_Response, p.data) }
+		else { p.handler(c, page.streams[0], nil, p.data) }
+	}, p, timeout, route, filter = subject)
+	if err != .None { free(p, p.allocator) }
+	return id, err
 }
 
 // List detailed stream information. A subject filter selects streams whose
@@ -688,17 +713,19 @@ consumer_unpin :: proc(c: ^nats.Connection, stream, consumer, group: string, han
 	return id, err
 }
 
+// Retry only explicit no-responders replies. Every attempt shares the same
+// deadline and Request_ID; a timeout can mean the original message was stored.
 publish :: proc(c: ^nats.Connection, subject: string, payload: []byte, handler: Publish_Handler,
 	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, headers: []nats.Header = nil, msg_id := "", expected_stream := "",
-	conditions: Publish_Conditions = {}) -> (nats.Request_ID, nats.Error) {
+	conditions: Publish_Conditions = {}, retry := DEFAULT_PUBLISH_RETRY) -> (nats.Request_ID, nats.Error) {
 	if timeout <= 0 { return 0, .Invalid_Argument }
-	return publish_until(c, subject, payload, handler, data, time.tick_add(time.tick_now(), timeout), headers, msg_id, expected_stream, conditions)
+	return publish_until(c, subject, payload, handler, data, time.tick_add(time.tick_now(), timeout), headers, msg_id, expected_stream, conditions, retry)
 }
 
 @(private)
 publish_until :: proc(c: ^nats.Connection, subject: string, payload: []byte, handler: Publish_Handler,
 	data: rawptr, deadline: time.Tick, headers: []nats.Header, msg_id, expected_stream: string,
-	conditions: Publish_Conditions = {}) -> (nats.Request_ID, nats.Error) {
+	conditions: Publish_Conditions = {}, retry: Maybe(Publish_Retry) = nil) -> (nats.Request_ID, nats.Error) {
 	if len(headers) > 128 || (expected_stream != "" && !valid_name(expected_stream)) ||
 	   (conditions.last_subject != "" && (conditions.last_subject_sequence == nil ||
 	     !valid_filter(conditions.last_subject) || strings.contains_any(conditions.last_subject, "*>"))) ||
@@ -728,7 +755,7 @@ publish_until :: proc(c: ^nats.Connection, subject: string, payload: []byte, han
 	for header in headers {
 		for option in fields[start:n] { if strings.equal_fold(header.name, option.name) { return 0, .Invalid_Argument } }
 	}
-	return rpc_until(Pub_Ack, c, subject, payload, handler, data, deadline, fields[:n], expected_stream)
+	return rpc_until(Pub_Ack, c, subject, payload, handler, data, deadline, fields[:n], expected_stream, publish_retry = retry)
 }
 
 @(private)
@@ -738,7 +765,7 @@ RPC :: struct($T: typeid) {
 	expected_stream: string,
 	allocator: mem.Allocator,
 	config_payload: []byte,
-	confirm_config, upsert_update: bool,
+	confirm_config, upsert_update, publish_response: bool,
 }
 
 @(private)
@@ -764,16 +791,23 @@ rpc :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []byte,
 @(private)
 rpc_until :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []byte,
 	handler: proc(^nats.Connection, T, Error, rawptr), data: rawptr, deadline: time.Tick,
-	headers: []nats.Header = nil, expected_stream := "", confirm_config := false, upsert_update := false) -> (nats.Request_ID, nats.Error) {
+	headers: []nats.Header = nil, expected_stream := "", confirm_config := false, upsert_update := false,
+	publish_retry: Maybe(Publish_Retry) = nil) -> (nats.Request_ID, nats.Error) {
 	if handler == nil { return 0, .Invalid_Argument }
 	p := new_clone(RPC(T){handler = handler, data = data, expected_stream = strings.clone(expected_stream),
 		allocator = context.allocator, confirm_config = confirm_config, upsert_update = upsert_update})
+	when T == Pub_Ack { p.publish_response = publish_retry != nil }
 	when T == Stream_Info { if confirm_config { p.config_payload = slice.clone(payload) } }
-	id, err := nats.request_until(c, subject, payload, deadline, proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
+	retry := publish_retry.? or_else Publish_Retry{}
+	id, err := nats.request_until_with_retry(c, subject, payload, deadline, {retry.attempts, retry.wait},
+		proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
 		p := (^RPC(T))(data)^
 		free((^RPC(T))(data), p.allocator)
 		defer delete(p.expected_stream, p.allocator)
 		defer delete(p.config_payload, p.allocator)
+		when T == Pub_Ack {
+			if err == .No_Responders && p.publish_response { p.handler(c, {}, Client_Error.No_Stream_Response, p.data); return }
+		}
 		if err != .None { p.handler(c, {}, err, p.data); return }
 		if status, found := wire_status(msg); found { p.handler(c, {}, status, p.data); return }
 		arena: mem.Dynamic_Arena

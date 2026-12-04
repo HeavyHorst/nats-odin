@@ -1,6 +1,9 @@
 package jetstream
 
+import "../nats"
+import "core:nbio"
 import "core:testing"
+import "core:time"
 
 @(test)
 test_message_metadata_numeric_boundaries :: proc(t: ^testing.T) {
@@ -28,4 +31,32 @@ test_pull_pinned_header_size :: proc(t: ^testing.T) {
 	testing.expect(t, pin == "broker" && added == len(no_stored_headers))
 	pin, added = pull_pin_header({headers = "NATS/1.0\r\nNats-Pin-Id: stored\r\nX: y\r\n" + added_line + "\r\n"})
 	testing.expect(t, pin == "broker" && added == len(added_line))
+}
+
+@(test)
+test_messages_waiting_deadline_during_close :: proc(t: ^testing.T) {
+	assert(nbio.acquire_thread_event_loop() == nil)
+	defer nbio.release_thread_event_loop()
+	Result :: struct { calls: int, err: Error }
+	r: Result
+	c := nats.Connection{state = .Ready, receiving = true}
+	it := Messages{connection = &c}
+	p := new_clone(Messages_State{it = &it, c = &c, allocator = context.allocator,
+		timeout = time.Millisecond})
+	it.state = p
+	messages_wait_for_slot(p, {code = 409, description = "Exceeded MaxWaiting"})
+	assert(p.waiting_retry != nil)
+	nats.close(&c)
+	assert(c.state == .Closing) // Neither the socket completion nor its waiter has run.
+	assert(messages_next(&it, proc(_: ^nats.Connection, _: nats.Message, err: Error, data: rawptr) {
+		r := (^Result)(data)
+		r.calls += 1
+		r.err = err
+	}, &r) == .None)
+	assert(nbio.run() == nil)
+	testing.expect(t, r.calls == 0, "the retry deadline must not finish Next during close")
+	// Model socket completion after the timer has run.
+	c.state, c.receiving = .Closed, false
+	if it.state != nil { messages_drive(it.state) }
+	testing.expect(t, r.calls == 1 && r.err == Error(nats.Error.Disconnected) && it.closed)
 }

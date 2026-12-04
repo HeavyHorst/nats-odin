@@ -175,17 +175,24 @@ integration_jetstream_messages_reconnect :: proc(writer: ^nats.Connection, endpo
 	for s.received != 2 && time.tick_since(started) < 3 * time.Second { assert(nbio.tick(time.Millisecond) == nil) }
 	assert(s.received == 2)
 
-	// Check broker-side delivery state while data exists and no Next is pending.
+	// Prefetch claims the third message before the application calls Next.
 	flush(&c)
 	js_consume_publish(&c, "three")
-	r: JS_Result
-	_, err := js.consumer_info(&c, JS_Consume_Stream, JS_Consume_Consumer,
-		proc(_: ^nats.Connection, info: js.Consumer_Info, e: js.Error, data: rawptr) {
-			assert(e == nil && info.num_pending == 1 && info.num_ack_pending == 0)
-			js_result(data, e)
-		}, &r)
-	assert(err == .None)
-	js_wait(&r)
+	Prefetch :: struct { result: JS_Result, seen: bool }
+	start_check := time.tick_now()
+	for {
+		p: Prefetch
+		_, err := js.consumer_info(&c, JS_Consume_Stream, JS_Consume_Consumer,
+			proc(_: ^nats.Connection, info: js.Consumer_Info, e: js.Error, data: rawptr) {
+				p := (^Prefetch)(data)
+				p.seen = info.num_pending == 0 && info.num_ack_pending == 1
+				js_result(&p.result, e)
+			}, &p)
+		assert(err == .None)
+		js_wait(&p.result)
+		if p.seen { break }
+		assert(time.tick_since(start_check) < time.Second, "expected broker-side prefetch before Next")
+	}
 	assert(js.messages_next(&s.it, proc(c: ^nats.Connection, msg: nats.Message, e: js.Error, data: rawptr) {
 		s := (^State)(data)
 		assert(e == nil && s.received == 2 && string(msg.data) == "three")
@@ -205,11 +212,11 @@ integration_jetstream_messages_reconnect :: proc(writer: ^nats.Connection, endpo
 	started = time.tick_now()
 	for nats.stats(&c).reconnects == 1 && time.tick_since(started) < 2 * time.Second { assert(nbio.tick(time.Millisecond) == nil) }
 	assert(nats.stats(&c).reconnects == 2 && s.cancelled == 1)
-	r = {}
-	_, err = js.stream_delete(writer, JS_Consume_Stream, js_delete_result, &r)
+	r: JS_Result
+	_, err := js.stream_delete(writer, JS_Consume_Stream, js_delete_result, &r)
 	assert(err == .None)
 	js_wait(&r)
-	fmt.println("PASS: pull iterator resumes after reconnect, supports chained Next and cancellation, and does not prefetch")
+	fmt.println("PASS: pull iterator resumes after reconnect, prefetches, and supports chained Next and cancellation")
 }
 
 integration_jetstream_messages_ws_reconnect :: proc(url: string, tls: Maybe(nats.TLS_Options)) {
@@ -218,14 +225,18 @@ integration_jetstream_messages_ws_reconnect :: proc(url: string, tls: Maybe(nats
 		reconnect = nats.Reconnect_Options{max_attempts = 1, delay = proc(_: int, _: rawptr) -> time.Duration { return time.Millisecond }}) == .None)
 	wait_for_ready(&c)
 	it := js.Messages{connection = &c, stream = JS_Consume_Stream, consumer = JS_Consume_Consumer}
-	called := false
+	Delivery :: struct { it: ^js.Messages, called: bool }
+	delivery := Delivery{it = &it}
+	assert(js.messages_start(&it, {max_messages = 1}, expires = 650 * time.Millisecond,
+		timeout = 800 * time.Millisecond, idle_heartbeat = 250 * time.Millisecond) == .None)
 	assert(js.messages_next(&it, proc(c: ^nats.Connection, msg: nats.Message, err: js.Error, data: rawptr) {
-		called := (^bool)(data)
-		assert(!called^ && err == nil && string(msg.data) == "x" && nats.stats(c).reconnects == 1,
+		delivery := (^Delivery)(data)
+		assert(!delivery.called && err == nil && string(msg.data) == "x" && nats.stats(c).reconnects == 1,
 			fmt.tprintf("expected delivery after WebSocket reconnect, got %v", err))
-		called^ = true
-	}, &called, expires = 650 * time.Millisecond, timeout = 800 * time.Millisecond, idle_heartbeat = 250 * time.Millisecond) == .None)
-	assert(nbio.run_until(&called) == nil && called)
+		assert(js.messages_stop(delivery.it) == .None)
+		delivery.called = true
+	}, &delivery) == .None)
+	assert(nbio.run_until(&delivery.called) == nil && delivery.called)
 	flush(&c)
 	close(&c)
 	assert(nbio.run() == nil && nbio.num_waiting() == 0)

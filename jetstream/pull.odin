@@ -32,6 +32,7 @@ Pull_Priority :: struct {
 	terminal_count: Maybe(int),
 	no_wait, confirmed_end: bool,
 	pinned: bool,
+	byte_rejected: ^bool, // Optional feedback for a prefetch round.
 	on_message: Fetch_Handler,
 	on_done: Fetch_Done,
 	data: rawptr,
@@ -76,7 +77,7 @@ fetch_until :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, d
 fetch_batch :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, deadline: time.Tick,
 	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr, no_wait: bool, broker_expiry: time.Duration = 0,
 	confirmed_end := false, max_bytes: i64 = 0, route: Route = {}, idle_heartbeat: time.Duration = 0,
-	priority: Pull_Priority = {}) -> (Fetch_ID, nats.Error) {
+	priority: Pull_Priority = {}, byte_rejected: ^bool = nil) -> (Fetch_ID, nats.Error) {
 	if c == nil || !valid_name(stream) || !valid_name(consumer) || batch <= 0 || batch > MAX_BATCH || max_bytes < 0 ||
 		priority.min_pending < 0 || priority.min_ack_pending < 0 || priority.pinned && priority.group == "" ||
 		on_message == nil || on_done == nil { return 0, .Invalid_Argument }
@@ -110,7 +111,7 @@ fetch_batch :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, d
 	if encode_err != nil { return 0, .Invalid_Argument }
 	defer delete(payload)
 	p := new_clone(Pull{batch = batch, bytes_left = max_bytes, no_wait = no_wait, confirmed_end = confirmed_end, pinned = priority.pinned,
-		on_message = on_message, on_done = on_done, data = data, allocator = context.allocator})
+		on_message = on_message, on_done = on_done, data = data, allocator = context.allocator, byte_rejected = byte_rejected})
 	if idle_heartbeat > 0 && !confirmed_end {
 		p.stream, p.consumer = strings.clone(stream), strings.clone(consumer)
 	}
@@ -213,6 +214,7 @@ on_pull_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
 			if have_count || !ok || pending > u64(p.batch - p.result.received) || (pending == 0) != batch_completed {
 				p.result.error = Client_Error.Invalid_Response
 			} else {
+				if p.byte_rejected != nil { p.byte_rejected^ = !batch_completed }
 				p.result.end = .Filled if batch_completed else .Exhausted
 				target := p.batch - int(pending)
 				if p.result.received < target {
@@ -237,12 +239,7 @@ on_pull_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
 	}
 	filled := p.result.received + 1 == p.batch
 	if p.bytes_left > 0 {
-		header_size := len(msg.headers)
-		if p.pinned {
-			_, added := pull_pin_header(msg)
-			header_size -= added
-		}
-		size := i64(len(msg.subject)) + i64(len(msg.reply)) + i64(header_size) + i64(len(msg.data))
+		size := pull_message_size(msg, p.pinned)
 		if size > p.bytes_left {
 			p.result.error = Client_Error.Invalid_Response
 			_ = nats.end_reply_stream(c, p.sid, .None)
@@ -263,6 +260,13 @@ on_pull_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
 	if !p.confirmed_end { nats.set_reply_stream_idle(c, p.sid, true) }
 	p.on_message(c, msg, p.data)
 	if filled || have_count && p.result.received == terminal_count { _ = nats.end_reply_stream(c, p.sid, .None) }
+}
+
+@(private)
+pull_message_size :: proc(msg: nats.Message, pinned: bool) -> i64 {
+	added := 0
+	if pinned { _, added = pull_pin_header(msg) }
+	return i64(len(msg.subject)) + i64(len(msg.reply)) + i64(len(msg.headers) - added) + i64(len(msg.data))
 }
 
 // The broker appends its pin after the stored headers, after charging the pull.

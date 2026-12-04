@@ -22,10 +22,39 @@ All returned strings, slices and maps are borrowed during their callback.
 ## Pulling and iteration
 
 `fetch`/`fetch_no_wait` make one pull; `next`/`next_no_wait` request one message.
-`messages_next` waits for one message across idle pull rounds and reconnects.
-Unlike Go's `Messages`, it does not prefetch or retain a message queue between
-calls. It accepts a byte budget, priority parameters and `stop_on_disconnect`.
-Its timeout is per round; use `next` for a bounded one-shot wait instead.
+The `Messages` iterator prefetches and retains a bounded queue between
+`messages_next` calls. Initialize the handle with a connection, stream and
+consumer, then call `messages_start` to configure and start prefetching before
+the first Next. Calling `messages_next` on a fresh handle starts it lazily;
+its pull options are used only on that first call.
+
+- `max_messages` defaults to 500 (up to `MAX_BATCH`); lower it if the broker
+  consumer limits the batch size. `max_bytes` optionally caps buffered plus
+  outstanding wire bytes, and has the same server version floor as Fetch.
+  Both limits include outstanding pull reservations, not just the local queue.
+- Refill below `threshold_messages` or `threshold_bytes` (each defaults to
+  half the applicable capacity, rounded up). The request only reserves free
+  capacity. Only one pull can be active, so low-water refill waits for that
+  pull to finish (including with `MaxWaiting = 1`). Service imports use one
+  message per round. A message that cannot fit even in an empty
+  byte budget produces the broker's size error rather than spinning.
+- A stopped pull's waiting slot can remain occupied on the broker briefly.
+  On `409 Exceeded MaxWaiting`, Messages schedules retries with backoff
+  (20 ms up to 250 ms) within the configured timeout, then reports the status. Stop,
+  drain, and terminal close cancel the retry. Other 409 statuses keep their
+  existing behavior.
+- Next borrows one delivery and may call back inline if a message is already
+  buffered. Only one Next may be pending, and its callback may queue another.
+  The pull timeout is per round; use one-shot `next` for a bounded wait.
+- `messages_stop` detaches the pulls, discards the queue, and cancels a pending
+  Next. `messages_drain` detaches pulls but preserves buffered messages; read
+  through the final error to finish draining. The terminal callback runs
+  after iterator cleanup. Stop detaches the public handle immediately; if
+  called inside a delivery, keep the allocator alive until that callback
+  returns and any queued Next completes. Reinitialize a closed handle to reuse it.
+- Next waits across idle pull rounds and Core reconnect by default. With
+  `stop_on_disconnect`, no further pulls are issued after transport loss;
+  buffered messages precede the terminal error.
 
 `consume` accepts `Consume_Options`:
 
@@ -40,10 +69,10 @@ Its timeout is per round; use `next` for a bounded one-shot wait instead.
 
 For pinned consumers, set `priority.pinned = true` alongside the group. This
 lets byte-limited pulls exclude the broker-added pin header from the budget.
-`consume` remembers the broker's `Nats-Pin-Id` across rounds and requests a
-new pin if the broker reports that the saved pin is stale.
-Separate Fetch/Next calls and `messages_next` callers must retain that header
-and pass it as `priority.id` themselves. `consumer_unpin` releases a group's
+`consume` and `Messages` remember the broker's `Nats-Pin-Id` across rounds and
+request a new pin if the broker reports that the saved pin is stale.
+Separate one-shot Fetch/Next calls must retain that header and pass it as
+`priority.id` themselves. `consumer_unpin` releases a group's
 current pin without replacing the consumer configuration. Unpin, pause and
 consumer management accept the same `Route` as other JetStream APIs.
 
@@ -52,19 +81,32 @@ can wait until the round expires and still accepts messages sent during that
 round. It differs from Go's drain of an already-prefetched queue. A disconnect
 does not restart a draining consume. `consume_stop` cancels immediately.
 
-Missing heartbeats still finish the operation with `No_Heartbeat`; this client
-does not automatically replace that pull as Go does. A caller can start a new
-operation. Pull thresholds and prefetch buffers from Go have no counterpart
-in this callback implementation.
+Heartbeat monitoring is opt-in via `idle_heartbeat`. One-shot Fetch and Next
+still fail with `No_Heartbeat` after two silent intervals. `consume` and
+`Messages` replace a silent pull instead; draining operations do not renew.
+An ordinary local round deadline or fatal broker status is not retried as a
+heartbeat failure.
 
 ## Ordered delivery and ACKs
 
-`Ordered_Options` also accepts multiple filters, original-timing replay,
-inactivity expiry and `stop_after` for continuous consumption. These settings
-survive consumer recreation. `ordered_drain` finishes a round without another
-pull or recovery attempt. Separate ordered Fetch calls still have independent
-cursors: pass the next stream sequence explicitly to resume. There is no
-persistent Go-style ordered Messages handle or configurable reset-attempt cap.
+`Ordered_Options` accepts multiple filters, original-timing replay, inactivity
+expiry, and `stop_after` for continuous consumption. An opt-in heartbeat loss
+in continuous consumption recreates the ephemeral at the saved position.
+`max_reset_attempts` caps consecutive recreation attempts without a delivery
+(`0` means unlimited within the existing timeout budget). On exhaustion the
+operation reports the last recovery error. `ordered_drain` finishes a round
+without another pull or recovery attempt.
+
+Use an `Ordered_Cursor` with `ordered_cursor_fetch`,
+`ordered_cursor_fetch_no_wait`, or `ordered_cursor_next` to share a stream
+position across calls. Only one call can be pending on a cursor. Each call
+creates an ephemeral at the saved position, honoring filters and skipping
+stream sequence gaps. Delivered revisions advance the cursor even if an
+operation later fails or is cancelled. Next reports `Timeout` on an empty
+round. The standalone `ordered_fetch` variants remain independent; there is
+no persistent ordered `Messages` prefetch iterator. `Ordered_Cursor` rejects
+`Last_Per_Subject`, since resuming by stream sequence cannot preserve the
+initial per-subject selection.
 
 `message_metadata` parses either broker ACK-subject format and returns stream,
 consumer, domain, delivery count, both sequences, Unix timestamp and pending
@@ -82,6 +124,11 @@ entry needs modification. Setting `NRC_ROOT` also runs 1,000 Hegel cases over
 ACK metadata, including full-width sequence numbers and invalid overflow.
 The broker probe checks allocation cleanup, configuration in both directions,
 headers-only multi-filter delivery, ACK progress, termination advisories,
-StopAfter, byte budgets, round drain, pin reuse/Unpin, overflow thresholds and
-disconnect opt-out. The existing JetStream suite covers push binding, flow
+StopAfter, byte budgets, round drain, pin reuse/Unpin, overflow thresholds,
+disconnect opt-out, iterator prefetch/refill/drain and ordered cursor reuse.
+`bash tools/consumer-probe/verify-wire.sh` additionally checks pull sizes and
+thresholds, one-shot vs. continuous heartbeat behavior, late replies, iterator
+cancellation, MaxWaiting backoff after reentrant restart, reconnect, final
+close and the ordered recreation cap against a scripted peer. The existing
+JetStream suite also covers push binding, flow
 control, ACK variants and ordered restart recovery.

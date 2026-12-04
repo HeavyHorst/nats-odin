@@ -21,6 +21,52 @@ Ordered_Options :: struct {
 	replay_original: bool,
 	inactive_threshold: time.Duration, // Zero uses five minutes.
 	stop_after: int, // Continuous consumption only; zero is unlimited.
+	idle_heartbeat: time.Duration, // Zero disables monitoring.
+	max_reset_attempts: int, // Consecutive recreation attempts without delivery; zero is unlimited.
+}
+
+// Reuse this handle across Fetch and Next calls. Keep it and the options' filter
+// strings alive, and do not change or copy it while an operation is pending.
+// Each operation creates its own ephemeral consumer at the saved position.
+// Last_Per_Subject is not supported: recreating at a sequence cannot resume
+// the broker's initial per-subject selection without including older values.
+Ordered_Cursor :: struct {
+	connection: ^nats.Connection,
+	stream: string,
+	options: Ordered_Options,
+	route: Route,
+	pending: Ordered_ID,
+	revision: Maybe(u64), // Last delivered revision (or confirmed initial boundary).
+}
+
+ordered_cursor_fetch :: proc(cursor: ^Ordered_Cursor, batch: int, on_message: Fetch_Handler,
+	on_done: Fetch_Done, data: rawptr = nil, expires := time.Second, timeout := DEFAULT_TIMEOUT) -> (Ordered_ID, nats.Error) {
+	return ordered_cursor_start(cursor, batch, on_message, on_done, data, expires, timeout, false)
+}
+
+ordered_cursor_fetch_no_wait :: proc(cursor: ^Ordered_Cursor, batch: int, on_message: Fetch_Handler,
+	on_done: Fetch_Done, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> (Ordered_ID, nats.Error) {
+	return ordered_cursor_start(cursor, batch, on_message, on_done, data, 0, timeout, true)
+}
+
+// Unlike a batch Fetch, Next reports Timeout if the broker round ends empty.
+ordered_cursor_next :: proc(cursor: ^Ordered_Cursor, on_message: Fetch_Handler,
+	on_done: Fetch_Done, data: rawptr = nil, expires := time.Second, timeout := DEFAULT_TIMEOUT) -> (Ordered_ID, nats.Error) {
+	return ordered_cursor_start(cursor, 1, on_message, on_done, data, expires, timeout, false, require_message = true)
+}
+
+@(private)
+ordered_cursor_start :: proc(cursor: ^Ordered_Cursor, batch: int, on_message: Fetch_Handler,
+	on_done: Fetch_Done, data: rawptr, expires, timeout: time.Duration, no_wait: bool, require_message := false) -> (Ordered_ID, nats.Error) {
+	if cursor == nil || on_done == nil || cursor.options.start == .Last_Per_Subject { return 0, .Invalid_Argument }
+	if cursor.pending != 0 { return 0, .Invalid_State }
+	options := cursor.options
+	if floor, have_floor := cursor.revision.?; have_floor {
+		if floor == max(u64) { return 0, .Invalid_State }
+		options.start, options.start_sequence, options.start_time = .By_Start_Sequence, floor + 1, nil
+	}
+	return ordered_start(cursor.connection, cursor.stream, batch, on_message, nil, on_done, data,
+		options, expires, timeout, no_wait, cursor.route, cursor, require_message)
 }
 
 // Deliver an ordered, continuous pull using a client-owned ephemeral consumer.
@@ -53,13 +99,15 @@ ordered_fetch_no_wait :: proc(c: ^nats.Connection, stream: string, batch: int,
 @(private)
 ordered_start :: proc(c: ^nats.Connection, stream: string, batch: int, on_message: Fetch_Handler,
 	on_done: Consume_Done, on_fetched: Fetch_Done, data: rawptr, options: Ordered_Options,
-	expires, timeout: time.Duration, no_wait: bool, route: Route) -> (Ordered_ID, nats.Error) {
+	expires, timeout: time.Duration, no_wait: bool, route: Route, cursor: ^Ordered_Cursor = nil, require_message := false) -> (Ordered_ID, nats.Error) {
 	start_time, has_time := options.start_time.?
 	if c == nil || !valid_name(stream) || batch <= 0 || batch > MAX_BATCH || on_message == nil ||
 	   (on_done == nil && on_fetched == nil) || (!no_wait && expires <= 0) || timeout <= expires ||
 	   options.start > .By_Start_Time || has_time != (options.start == .By_Start_Time) ||
 	   (options.start != .By_Start_Sequence && options.start_sequence != 0) ||
 	   options.inactive_threshold < 0 || options.stop_after < 0 ||
+	   options.max_reset_attempts < 0 || options.idle_heartbeat < 0 ||
+	   (!no_wait && options.idle_heartbeat > (expires - 1) / 2) ||
 	   (options.stop_after != 0 && on_fetched != nil) ||
 	   (options.filter_subject != "" && len(options.filter_subjects) > 0) ||
 	   (options.filter_subject != "" && !valid_filter(options.filter_subject)) { return 0, .Invalid_Argument }
@@ -80,12 +128,14 @@ ordered_start :: proc(c: ^nats.Connection, stream: string, batch: int, on_messag
 		expires = expires, timeout = timeout, deadline = time.tick_add(time.tick_now(), timeout), route = route,
 		on_message = on_message, on_done = on_done, on_fetched = on_fetched, data = data, allocator = context.allocator,
 		replay_original = options.replay_original, stop_after = options.stop_after,
+		cursor = cursor, require_message = require_message, max_reset_attempts = options.max_reset_attempts, heartbeat = options.idle_heartbeat,
 		inactive_threshold = options.inactive_threshold if options.inactive_threshold > 0 else 5 * time.Minute})
 	p.filters = make([]string, len(options.filter_subjects))
 	for filter, i in options.filter_subjects { p.filters[i] = strings.clone(filter) }
 	if err := ordered_create(p); err != .None { ordered_free(p); return 0, err }
 	if ordered_active == nil { ordered_active = make(map[Ordered_ID]^Ordered_State, runtime.heap_allocator()) }
 	ordered_active[p.id] = p
+	if cursor != nil { cursor.pending = p.id }
 	return p.id, .None
 }
 
@@ -145,6 +195,10 @@ ordered_drain :: proc(c: ^nats.Connection, id: Ordered_ID) -> nats.Error {
 	replay_original: bool,
 	inactive_threshold: time.Duration,
 	stop_after: int,
+	cursor: ^Ordered_Cursor,
+	require_message: bool,
+	heartbeat: time.Duration,
+	max_reset_attempts, reset_attempts: int,
 }
 
 @(private) Ordered_Create_Info :: struct {
@@ -218,6 +272,7 @@ on_ordered_create :: proc(_: ^nats.Connection, info: Ordered_Create_Info, err: E
 		floor, ok := info.delivered.stream_seq.?
 		if !ok { ordered_finish(p, Client_Error.Invalid_Response); return }
 		p.revision, p.start = floor, .By_Start_Sequence
+		if p.cursor != nil { p.cursor.revision = floor }
 	}
 	p.sequence = 0
 	ordered_pull(p)
@@ -233,6 +288,7 @@ ordered_pull :: proc(p: ^Ordered_State) {
 	err: nats.Error
 	p.phase = .Starting
 	expires := min(p.expires, remaining / 2) if p.recovering && p.on_fetched == nil else p.expires
+	heartbeat := min(p.heartbeat, (expires - 1) / 2) if !p.no_wait else 0
 	batch := p.batch - p.received
 	if p.on_fetched == nil {
 		batch = p.batch
@@ -242,7 +298,7 @@ ordered_pull :: proc(p: ^Ordered_State) {
 	if p.route.length != 0 && !p.route.domain { batch = 1 }
 	context.allocator = runtime.heap_allocator()
 	p.pull, err = fetch_batch(p.c, p.stream, string(p.name[:]), batch, deadline,
-		on_ordered_message, on_ordered_pull_done, p, p.no_wait, expires, confirmed_end = true, route = p.route)
+		on_ordered_message, on_ordered_pull_done, p, p.no_wait, expires, confirmed_end = true, route = p.route, idle_heartbeat = heartbeat)
 	if err == .None { p.phase = .Pulling }
 	if p.stopped {
 		if p.pull != 0 { _ = cancel_fetch(p.c, p.pull) }
@@ -264,6 +320,9 @@ on_ordered_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr)
 	if p.invalid || p.gap { _ = cancel_fetch(c, p.pull); return }
 	p.sequence, p.revision = meta.sequence, meta.revision
 	p.start = .By_Start_Sequence
+	p.reset_attempts = 0
+	if p.heartbeat > 0 { nats.set_reply_stream_idle(c, nats.Subscription_ID(p.pull), true) }
+	if p.cursor != nil { p.cursor.revision = meta.revision }
 	if p.on_fetched != nil || p.stop_after > 0 { p.received += 1 }
 	p.recovering = false
 	p.on_message(c, msg, p.data)
@@ -284,11 +343,14 @@ on_ordered_pull_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: ra
 	if p.draining { ordered_finish(p, result.error); return }
 	status, has_status := result.error.(Status)
 	if p.gap || result.error == Error(nats.Error.Disconnected) || result.error == Error(nats.Error.No_Responders) ||
+	   (p.on_fetched == nil && result.error == Error(Client_Error.No_Heartbeat)) ||
 	   has_status && (status.code == 409 && (status.description == "Consumer Deleted" || status.description == "Server Shutdown") ||
 	                  status.code == 404 && status.description == "Consumer Not Found") {
 		ordered_recover(p, Client_Error.Invalid_Response if p.gap else result.error)
 	} else if result.error != nil { ordered_finish(p, result.error) }
-	else if p.on_fetched != nil && result.end == .Exhausted { ordered_finish(p, nil) }
+	else if p.on_fetched != nil && result.end == .Exhausted {
+		ordered_finish(p, Error(nats.Error.Timeout) if p.require_message else nil)
+	}
 	else {
 		p.recovering = false
 		ordered_pull(p)
@@ -299,6 +361,7 @@ on_ordered_pull_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: ra
 ordered_recover :: proc(p: ^Ordered_State, err: Error) {
 	if p.draining { ordered_finish(p, err); return }
 	if p.c.state == .Closed || p.revision == max(u64) { ordered_finish(p, err); return }
+	if p.max_reset_attempts > 0 && p.reset_attempts >= p.max_reset_attempts { ordered_finish(p, err); return }
 	first := !p.recovering
 	if !p.recovering {
 		p.recovering = true
@@ -334,6 +397,7 @@ ordered_retry :: proc(p: ^Ordered_State) {
 	if p.c.state != .Ready { ordered_recover(p, nats.Error.Disconnected); return }
 	ordered_delete(p)
 	p.gap = false
+	if p.max_reset_attempts > 0 { p.reset_attempts += 1 }
 	err := nats.Error.Cancelled if p.stopped else (ordered_create(p) if p.c.state == .Ready else nats.Error.Disconnected)
 	if p.stopped && p.create != 0 { _ = nats.cancel_request(p.c, p.create) }
 	else if !p.stopped && (err == .Disconnected || p.c.state != .Ready) { ordered_recover(p, nats.Error.Disconnected) }
@@ -360,6 +424,7 @@ ordered_finish :: proc(p: ^Ordered_State, err: Error) {
 	ordered_delete(p)
 	c, done, data, stopped := p.c, p.on_done, p.data, p.stopped
 	fetched, received, batch := p.on_fetched, p.received, p.batch
+	if p.cursor != nil { p.cursor.pending = 0 }
 	ordered_free(p)
 	final_err := Error(nats.Error.Cancelled) if stopped else err
 	if fetched != nil {

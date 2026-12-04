@@ -1,0 +1,329 @@
+package main
+
+import "../../nats"
+import js "../../jetstream"
+import "core:fmt"
+import "core:mem"
+import "core:nbio"
+import "core:time"
+
+barrier :: proc(c: ^nats.Connection) {
+	r: Result
+	assert(nats.flush(c, proc(_: ^nats.Connection, err: nats.Error, data: rawptr) {
+		assert(err == .None)
+		(^Result)(data).done = true
+	}, &r) == .None)
+	wait(&r)
+}
+
+read_item :: proc(it: ^js.Messages, expected: string, synchronous := false) {
+	state := struct { expected: string, done: bool }{expected, false}
+	assert(js.messages_next(it, proc(_: ^nats.Connection, msg: nats.Message, err: js.Error, data: rawptr) {
+		s := (^struct { expected: string, done: bool })(data)
+		check(err)
+		assert(msg.subject != "" && string(msg.data) == s.expected && !s.done)
+		s.done = true
+	}, &state) == .None)
+	if synchronous { assert(state.done) }
+	assert(nbio.run_until(&state.done) == nil && state.done)
+}
+
+wait_prefetch_info :: proc(c: ^nats.Connection, revision, pending: u64) {
+	// PONG confirms Core parsed the pull, not that JetStream's consumer
+	// goroutine has delivered it. INFO is a snapshot, not a delivery barrier.
+	Observation :: struct { r: Result, revision, pending: u64 }
+	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+	for {
+		s: Observation
+		_, err := js.consumer_info(c, "CP_GO", "PREFETCH", proc(_: ^nats.Connection, info: js.Consumer_Info, err: js.Error, data: rawptr) {
+			check(err)
+			s := (^Observation)(data)
+			s.revision, s.pending = info.delivered.stream_seq, info.num_pending
+			s.r.done = true
+		}, &s, timeout = 250 * time.Millisecond)
+		assert(err == .None); wait(&s.r)
+		if s.revision == revision && s.pending == pending { return }
+		assert(s.revision <= revision && s.pending >= pending && time.tick_diff(time.tick_now(), deadline) > 0,
+			fmt.tprintf("prefetch: delivered %d, pending %d; want %d/%d", s.revision, s.pending, revision, pending))
+		time.sleep(5 * time.Millisecond)
+	}
+}
+
+broker_prefetch :: proc(c: ^nats.Connection) {
+	r: Result
+	_, err := js.consumer_create(c, "CP_GO", {name = "PREFETCH", ack_policy = "none", max_waiting = 1}, consumer, &r)
+	assert(err == .None); wait(&r)
+	it := js.Messages{connection = c, stream = "CP_GO", consumer = "PREFETCH"}
+	assert(js.messages_start(&it, {max_messages = 3, threshold_messages = 2}) == .None)
+	wait_prefetch_info(c, 3, 3)
+	barrier(c)
+	read_item(&it, "a1", true)
+	read_item(&it, "b2", true)
+	wait_prefetch_info(c, 5, 1)
+	barrier(c)
+	assert(js.messages_drain(&it) == .None)
+	for payload in ([3]string{"c3", "a4", "b5"}) { read_item(&it, payload, true) }
+	r = {}
+	assert(js.messages_next(&it, proc(_: ^nats.Connection, _: nats.Message, err: js.Error, data: rawptr) {
+		assert(err == js.Error(nats.Error.Cancelled))
+		(^Result)(data).done = true
+	}, &r) == .None && r.done)
+	assert(js.messages_stop(&it) == .None)
+
+	// A partially filled pull holds the only broker waiting slot. Reading
+	// below the water mark must not try a second request against that slot.
+	it = {connection = c, stream = "CP_GO", consumer = "PREFETCH"}
+	assert(js.messages_start(&it, {max_messages = 3, threshold_messages = 3}) == .None)
+	read_item(&it, "a6")
+	r = {}
+	_, err = js.consumer_info(c, "CP_GO", "PREFETCH", proc(_: ^nats.Connection, info: js.Consumer_Info, err: js.Error, data: rawptr) {
+		check(err)
+		assert(info.num_waiting == 1 && info.delivered.stream_seq == 6)
+		(^Result)(data).done = true
+	}, &r)
+	assert(err == .None); wait(&r)
+	r = {}
+	assert(js.messages_next(&it, proc(_: ^nats.Connection, _: nats.Message, err: js.Error, data: rawptr) {
+		assert(err == js.Error(nats.Error.Cancelled))
+		(^Result)(data).done = true
+	}, &r) == .None)
+	assert(js.messages_stop(&it) == .None && r.done)
+}
+
+broker_ordered_cursor :: proc(c: ^nats.Connection) {
+	Cursor_Test :: struct { r: Result, expected: string, interrupt: bool }
+	on_message := proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		s := (^Cursor_Test)(data)
+		assert(s.r.count == 0 && string(msg.data) == s.expected)
+		s.r.count += 1
+		if s.interrupt { assert(nats.force_reconnect(c) == .None) }
+	}
+	on_done := proc(_: ^nats.Connection, res: js.Fetch_Result, data: rawptr) {
+		s := (^Cursor_Test)(data)
+		check(res.error)
+		assert(!s.r.done && res.received == s.r.count && res.end == (.Filled if s.expected != "" else .Exhausted))
+		s.r.done = true
+	}
+	cursor := js.Ordered_Cursor{connection = c, stream = "CP_GO",
+		options = {start_sequence = 2, filter_subject = "cp.go.a", max_reset_attempts = 2}}
+	s := Cursor_Test{expected = "a4", interrupt = true}
+	_, err := js.ordered_cursor_fetch_no_wait(&cursor, 1, on_message, on_done, &s)
+	assert(err == .None)
+	_, err = js.ordered_cursor_next(&cursor, on_message, on_done, &s)
+	assert(err == .Invalid_State)
+	wait(&s.r)
+	for c.state != .Ready && c.state != .Closed { assert(nbio.tick(time.Millisecond) == nil) }
+	assert(c.state == .Ready)
+	s = {expected = "a6"}
+	_, err = js.ordered_cursor_next(&cursor, on_message, on_done, &s)
+	assert(err == .None); wait(&s.r)
+	s = {}
+	_, err = js.ordered_cursor_fetch_no_wait(&cursor, 2, on_message, on_done, &s)
+	assert(err == .None); wait(&s.r)
+	s = {}
+	_, err = js.ordered_cursor_next(&cursor, on_message, proc(_: ^nats.Connection, res: js.Fetch_Result, data: rawptr) {
+		assert(res.error == js.Error(nats.Error.Timeout) && res.end == .Failed && res.received == 0)
+		(^Cursor_Test)(data).r.done = true
+	}, &s, expires = 100 * time.Millisecond)
+	assert(err == .None); wait(&s.r)
+	cursor.options.start = .Last_Per_Subject
+	cursor.options.start_sequence, cursor.revision = 0, nil
+	id, unsupported := js.ordered_cursor_fetch_no_wait(&cursor, 1, on_message, on_done, &s)
+	assert(id == 0 && unsupported == .Invalid_Argument && cursor.pending == 0)
+}
+
+wire :: proc(c: ^nats.Connection) {
+	HB :: 80 * time.Millisecond
+	Expiry :: time.Second
+	Budget :: 2 * time.Second
+	fail_message := proc(_: ^nats.Connection, _: nats.Message, _: rawptr) { panic("unexpected delivery") }
+	r: Result
+	_, err := js.fetch(c, "WIRE", "ONESHOT", 1, fail_message, proc(_: ^nats.Connection, result: js.Fetch_Result, data: rawptr) {
+		assert(result.error == js.Error(js.Client_Error.No_Heartbeat) && result.received == 0 && result.end == .Failed)
+		(^Result)(data).done = true
+	}, &r, timeout = Budget, idle_heartbeat = HB)
+	assert(err == .None); wait(&r)
+	r = {}
+	_, err = js.consume(c, "WIRE", "CONTINUOUS", 2, proc(_: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		assert(string(msg.data) == "a")
+		(^Result)(data).count += 1
+	}, done, &r, expires = Expiry, timeout = Budget, idle_heartbeat = HB, options = {stop_after = 1})
+	assert(err == .None); wait(&r); assert(r.count == 1)
+
+	it := js.Messages{connection = c, stream = "WIRE", consumer = "HEARTBEAT"}
+	assert(js.messages_start(&it, {max_messages = 1}, expires = Expiry, timeout = Budget, idle_heartbeat = HB) == .None)
+	read_item(&it, "a")
+	assert(nats.stats(c).reconnects == 0)
+	r = {}
+	assert(js.messages_next(&it, proc(_: ^nats.Connection, _: nats.Message, err: js.Error, data: rawptr) {
+		assert(err == js.Error(nats.Error.Cancelled))
+		(^Result)(data).count += 1
+	}, &r) == .None)
+	assert(js.messages_stop(&it) == .None && r.count == 1)
+	assert(js.messages_stop(&it) == .None && r.count == 1)
+
+	it = {connection = c, stream = "WIRE", consumer = "COUNT"}
+	assert(js.messages_start(&it, {max_messages = 4, threshold_messages = 2}) == .None)
+	barrier(c)
+	before := nats.stats(c).out_messages
+	read_item(&it, "a", true); read_item(&it, "b", true)
+	assert(nats.stats(c).out_messages == before)
+	read_item(&it, "c", true)
+	assert(nats.stats(c).out_messages == before)
+	assert(nats.publish(c, "finish.count", nil) == .None)
+	before += 1
+	barrier(c)
+	assert(nats.stats(c).out_messages == before + 1)
+	read_item(&it, "d", true)
+	barrier(c)
+	assert(js.messages_stop(&it) == .None)
+
+	Size :: len("test$JS.ACK.WIRE.BYTES.1.1.1.1.0a")
+	it = {connection = c, stream = "WIRE", consumer = "BYTES"}
+	assert(js.messages_start(&it, {max_messages = 4, threshold_messages = 1, max_bytes = 2 * Size, threshold_bytes = Size + 1}) == .None)
+	barrier(c)
+	before = nats.stats(c).out_messages
+	read_item(&it, "a", true)
+	assert(nats.stats(c).out_messages == before + 1)
+	barrier(c)
+	assert(js.messages_drain(&it) == .None)
+	read_item(&it, "b", true); read_item(&it, "c", true)
+	assert(js.messages_stop(&it) == .None)
+
+	it = {connection = c, stream = "WIRE", consumer = "PIN"}
+	assert(js.messages_start(&it, {max_messages = 2, priority = {group = "one", id = "stale", pinned = true}}) == .None)
+	read_item(&it, "a")
+	assert(js.messages_stop(&it) == .None)
+	wire_lifetime(c)
+	wire_waiting_limit(c)
+
+	r = {}
+	_, err = js.ordered_fetch_no_wait(c, "CAP", 1, fail_message, proc(_: ^nats.Connection, result: js.Fetch_Result, data: rawptr) {
+		api, ok := result.error.(js.API_Error)
+		assert(ok && api.err_code == 10008 && result.received == 0)
+		(^Result)(data).done = true
+	}, &r, options = {max_reset_attempts = 1}, timeout = Budget)
+	assert(err == .None); wait(&r)
+
+	r = {}
+	_, err = js.ordered_consume(c, "ORDERED", 2, proc(_: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		r := (^Result)(data)
+		meta, ok := js.message_metadata(msg)
+		assert(ok && meta.sequence == 1 && meta.revision == u64(r.count + 1))
+		r.count += 1
+	}, done, &r, options = {max_reset_attempts = 1, idle_heartbeat = HB, stop_after = 2}, expires = Expiry, timeout = Budget)
+	assert(err == .None); wait(&r); assert(r.count == 2)
+
+	it = {connection = c, stream = "WIRE", consumer = "RECONNECT"}
+	assert(js.messages_start(&it, {max_messages = 2}) == .None)
+	barrier(c)
+	assert(nats.force_reconnect(c) == .None)
+	read_item(&it, "a", true) // Old socket's queued delivery survives.
+	read_item(&it, "b") // Next waits through reconnect.
+	assert(nats.stats(c).reconnects == 1)
+	assert(js.messages_stop(&it) == .None)
+
+	closed_it := js.Messages{connection = c, stream = "WIRE", consumer = "CLOSED"}
+	assert(js.messages_start(&closed_it, {max_messages = 1}) == .None)
+	it = {connection = c, stream = "WIRE", consumer = "CLOSE"}
+	assert(js.messages_start(&it, {max_messages = 1}) == .None)
+	barrier(c)
+	r = {}
+	assert(js.messages_next(&it, proc(_: ^nats.Connection, _: nats.Message, err: js.Error, data: rawptr) {
+		assert(err == js.Error(nats.Error.Disconnected))
+		(^Result)(data).count += 1
+	}, &r) == .None)
+	nats.close(c)
+	assert(nbio.run() == nil && r.count == 1 && c.state == .Closed)
+	r = {}
+	assert(js.messages_next(&closed_it, proc(c: ^nats.Connection, _: nats.Message, err: js.Error, data: rawptr) {
+		assert(c.state == .Closed && err == js.Error(nats.Error.Disconnected))
+		free(c)
+		(^Result)(data).done = true
+	}, &r) == .None && r.done)
+}
+
+wire_lifetime :: proc(c: ^nats.Connection) {
+	Stop_Test :: struct { it: ^js.Messages, r: Result }
+	s := Stop_Test{it = new_clone(js.Messages{connection = c, stream = "WIRE", consumer = "STOP"})}
+	assert(js.messages_start(s.it, {max_messages = 2}) == .None)
+	assert(js.messages_next(s.it, proc(_: ^nats.Connection, msg: nats.Message, err: js.Error, data: rawptr) {
+		s := (^Stop_Test)(data)
+		check(err)
+		assert(string(msg.data) == "a")
+		assert(js.messages_next(s.it, proc(_: ^nats.Connection, _: nats.Message, err: js.Error, data: rawptr) {
+			s := (^Stop_Test)(data)
+			assert(err == js.Error(nats.Error.Cancelled) && s.it == nil && !s.r.done)
+			s.r.done = true
+		}, s) == .None)
+		assert(js.messages_stop(s.it) == .None && s.it.state == nil && s.it.closed)
+		free(s.it)
+		s.it = nil
+	}, &s) == .None)
+	wait(&s.r)
+
+	Terminal_Test :: struct { tracker: mem.Tracking_Allocator, it: ^js.Messages, r: Result }
+	t: Terminal_Test
+	mem.tracking_allocator_init(&t.tracker, context.allocator)
+	t.it = new_clone(js.Messages{connection = c, stream = "WIRE", consumer = "TERMINAL"})
+	{
+		context.allocator = mem.tracking_allocator(&t.tracker)
+		assert(js.messages_start(t.it, {max_messages = 1}) == .None)
+	}
+	assert(js.messages_next(t.it, proc(_: ^nats.Connection, _: nats.Message, err: js.Error, data: rawptr) {
+		t := (^Terminal_Test)(data)
+		assert(t.it.state == nil && t.it.closed && len(t.tracker.allocation_map) == 0)
+		free(t.it)
+		mem.tracking_allocator_destroy(&t.tracker)
+		status, ok := err.(js.Status)
+		assert(ok && status.code == 409 && status.description == "Scripted terminal status")
+		t.r.done = true
+	}, &t) == .None)
+	wait(&t.r)
+}
+
+wire_waiting_limit :: proc(c: ^nats.Connection) {
+	it := js.Messages{connection = c, stream = "WIRE", consumer = "RESTART"}
+	assert(js.messages_start(&it, {max_messages = 2}) == .None)
+	r: Result
+	Restart :: struct { it: ^js.Messages, r: ^Result }
+	s := Restart{&it, &r}
+	assert(js.messages_next(&it, proc(c: ^nats.Connection, msg: nats.Message, err: js.Error, data: rawptr) {
+		s := (^Restart)(data)
+		check(err)
+		assert(string(msg.data) == "a")
+		assert(js.messages_stop(s.it) == .None)
+		s.it^ = {connection = c, stream = "WIRE", consumer = "RESTART"}
+		assert(js.messages_start(s.it, {max_messages = 2}) == .None)
+		assert(js.messages_next(s.it, proc(_: ^nats.Connection, msg: nats.Message, err: js.Error, data: rawptr) {
+			check(err)
+			assert(string(msg.data) == "b")
+			(^Result)(data).done = true
+		}, s.r) == .None)
+	}, &s) == .None)
+	wait(&r)
+	assert(js.messages_stop(&it) == .None)
+
+	for drain in ([2]bool{false, true}) {
+		it = {connection = c, stream = "WIRE", consumer = "WAIT_DRAIN" if drain else "WAIT_STOP"}
+		assert(js.messages_start(&it, {max_messages = 1}) == .None)
+		r = {}
+		assert(js.messages_next(&it, proc(_: ^nats.Connection, _: nats.Message, err: js.Error, data: rawptr) {
+			assert(err == js.Error(nats.Error.Cancelled))
+			(^Result)(data).done = true
+		}, &r) == .None)
+		barrier(c) // Peer puts the 409 before PONG, so backoff is armed.
+		assert(!r.done)
+		assert((js.messages_drain(&it) if drain else js.messages_stop(&it)) == .None && r.done)
+	}
+
+	it = {connection = c, stream = "WIRE", consumer = "WAIT_FULL"}
+	assert(js.messages_start(&it, {max_messages = 1}, expires = 20 * time.Millisecond, timeout = 100 * time.Millisecond) == .None)
+	r = {}
+	assert(js.messages_next(&it, proc(_: ^nats.Connection, _: nats.Message, err: js.Error, data: rawptr) {
+		status, ok := err.(js.Status)
+		assert(ok && status.code == 409 && status.description == "Exceeded MaxWaiting")
+		(^Result)(data).done = true
+	}, &r) == .None)
+	wait(&r)
+}
