@@ -55,8 +55,14 @@ err := nats.connect_urls(&connection, {"tls://nats-a.example.net", "tls://nats-b
 
 Use `nats://`, `tls://`, or a bare host, with an optional port (default 4222).
 For WebSockets, use `ws://` or `wss://` (default ports 80 and 443) with an
-optional path. Use one WebSocket scheme per pool; compression and HTTP proxy
-negotiation are not supported. The client uses [NRC's frame and masking
+optional path. Use one WebSocket scheme per pool. Set `Client_Options.compression`
+to request per-message DEFLATE; a server can decline it. The decoder streams
+inflated bytes into the NATS parser, so a compressed frame can carry several
+deliveries. The normal per-delivery limit and the 2 MiB outbound frame limit
+still apply. If the compressed message ends with invalid data, the connection
+closes with `.Protocol`; callbacks already delivered from its valid prefix are
+not rolled back. `proxy_path` overrides the upgrade path and query for a reverse
+proxy on the same host; it does not open an HTTP CONNECT tunnel. The client uses [NRC's frame and masking
 primitives](nats/wswire/README.md) and parses binary payloads as they arrive,
 without buffering entire WebSocket frames.
 IPv6 literals use brackets. Set credentials with `auth = ...`, not URL userinfo.
@@ -192,9 +198,9 @@ the connection. Set `handshake_first = true` if the broker expects TLS before
 only after verification, and never falls back to plaintext. For mutual TLS, set
 both `certificate_file` (PEM chain) and `private_key_file` (unencrypted PEM key).
 
-The package links against OpenSSL (`libssl` and `libcrypto`), even for plaintext
-connections. TLS uses OpenSSL for the handshake and encryption, but `nbio` still
-owns socket I/O. `connect` loads certificate files synchronously before dialing.
+The package links against OpenSSL (`libssl` and `libcrypto`) and zlib even for
+plaintext connections. TLS uses OpenSSL for the handshake and encryption, but
+`nbio` still owns socket I/O. `connect` loads certificate files synchronously before dialing.
 `close` aborts the connection without a TLS `close_notify`; flush first if the
 server must process queued commands before closing.
 
@@ -697,6 +703,7 @@ bash tools/verify.sh permissions
 bash tools/verify.sh core
 bash tools/verify.sh ws
 bash tools/verify.sh wss
+bash tools/ws-probe/verify-burst.sh
 bash tools/verify.sh jetstream
 bash tools/verify.sh jetstream-replicas
 bash tools/verify.sh kv

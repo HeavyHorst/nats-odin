@@ -10,6 +10,7 @@ import "core:time"
 connect_urls :: proc(c: ^Connection, urls: []string, timeout := 5 * time.Second, auth: Auth = nil, tls: Maybe(TLS_Options) = nil, reconnect: Maybe(Reconnect_Options) = nil, heartbeat := DEFAULT_HEARTBEAT, client := Client_Options{}) -> Error {
 	if len(urls) == 0 || len(urls) > MAX_SERVERS { return .Invalid_Argument }
 	targets: [MAX_SERVERS]Server_Target
+	proxy_target: [1024]byte
 	tls := tls
 	websocket, secure_ws := false, false
 	for url, i in urls {
@@ -26,6 +27,15 @@ connect_urls :: proc(c: ^Connection, urls: []string, timeout := 5 * time.Second,
 		if ws != websocket || (ws && secure != secure_ws) { return .Invalid_Argument }
 		if ws {
 			if at := strings.index_any(authority, "/?"); at >= 0 { authority, path = authority[:at], authority[at:] }
+			if client.proxy_path != "" {
+				path = client.proxy_path
+				if !strings.has_prefix(path, "/") {
+					if len(path) >= len(proxy_target) { return .Invalid_Argument }
+					proxy_target[0] = '/'
+					copy(proxy_target[1:], path)
+					path = string(proxy_target[:1+len(path)])
+				}
+			}
 			if len(path) > 1024 || strings.contains(path, "#") { return .Invalid_Argument }
 			if strings.has_prefix(path, "?") { return .Invalid_Argument } // Use /?query for the root path.
 		}

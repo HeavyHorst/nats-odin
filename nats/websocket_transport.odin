@@ -10,6 +10,7 @@ import "core:time"
 	decoder: WS_Decoder,
 	control: [125]byte,
 	outgoing: []byte,
+	inflater: WS_Inflater,
 	phase: enum { Upgrade, Open, Await_Close, Echo_Close },
 	close_reason: Error,
 }
@@ -17,14 +18,23 @@ import "core:time"
 @(private)
 start_ws_upgrade :: proc(c: ^Connection) {
 	c.state = .WS_Upgrade
-	request, err := ws_upgrade_request(&c.ws.upgrade, c.ws.outgoing, c.ws.authority, c.ws.path)
+	request, err := ws_upgrade_request(&c.ws.upgrade, c.ws.outgoing, c.ws.authority, c.ws.path, c.options.compression)
 	if err != .None { stop(c, err); return }
 	if send_err := enqueue(c, string(request)); send_err != .None { stop(c, send_err) }
 }
 
 @(private)
 frame_pending :: proc(c: ^Connection, start: int) {
-	frame, err := ws_encode_frame(c.ws.outgoing, c.pending[start:])
+	payload := c.pending[start:]
+	compressed := false
+	// Keep credentials out of zlib's internal workspace and preserve the
+	// existing explicit wipe on the temporary and queued CONNECT frame.
+	if c.ws.upgrade.compression && !c.wipe_pending {
+		if data := ws_deflate(c.ws.outgoing[WS_MAX_FRAME_HEADER:], payload); data != nil {
+			payload, compressed = data, true
+		}
+	}
+	frame, err := ws_encode_frame(c.ws.outgoing, payload, compressed = compressed)
 	assert(err == .None)
 	resize(&c.pending, start + len(frame))
 	copy(c.pending[start:], frame)
@@ -41,6 +51,7 @@ receive_transport :: proc(c: ^Connection, input: []byte) {
 		if err != .None { stop(c, err); return }
 		if !done { return }
 		c.ws.phase = .Open
+		c.ws.decoder.compression = c.ws.upgrade.compression
 		c.state = .Await_Info
 		input = input[n:]
 	}
@@ -51,8 +62,21 @@ receive_transport :: proc(c: ^Connection, input: []byte) {
 		input = input[n:]
 		switch frame.opcode {
 		case .Binary, .Continuation:
-			for i := 0; i < len(frame.payload) && c.state != .Closing && c.ws.phase == .Open; i += len(c.read_buffer) {
-				receive_plaintext(c, frame.payload[i:min(i + len(c.read_buffer), len(frame.payload))])
+			if c.ws.phase != .Open { continue }
+			if frame.compressed {
+				inflated: [len(c.read_buffer)]byte = ---
+				err = ws_inflate(&c.ws.inflater, inflated[:], frame.payload, frame.final, proc(data: []byte, arg: rawptr) -> bool {
+					c := (^Connection)(arg)
+					receive_plaintext(c, data)
+					return c.state != .Closing && c.ws != nil && c.ws.phase == .Open
+				}, c)
+				if err != .None { stop(c, err); return }
+				if c.ws == nil { return }
+				continue
+			}
+			payload := frame.payload
+			for i := 0; i < len(payload) && c.state != .Closing && c.ws.phase == .Open; i += len(c.read_buffer) {
+				receive_plaintext(c, payload[i:min(i + len(c.read_buffer), len(payload))])
 			}
 		case .Ping, .Close:
 			// Enqueue control frames raw, without wrapping them in a binary frame.

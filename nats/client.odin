@@ -49,6 +49,7 @@ Connection :: struct {
 	inbox_allocator: mem.Allocator,
 	request_id: Request_ID,
 	requests: map[Request_ID]^Pending_Request,
+	request_retry_bytes: int,
 	flushes: [64]Pending_Flush,
 	flush_head, flush_count: int,
 	ping_sent, pong_received, heartbeat_ping: u64,
@@ -302,6 +303,7 @@ finish_close :: proc(c: ^Connection) {
 	}
 	if c.ws != nil {
 		delete(c.ws.outgoing)
+		ws_end_inflate(&c.ws.inflater)
 		free(c.ws)
 		c.ws = nil
 	}

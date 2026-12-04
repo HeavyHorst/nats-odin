@@ -77,6 +77,94 @@ test_ws_bad_upgrade :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_ws_deflate_negotiation :: proc(t: ^testing.T) {
+	response_start :: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+	extension :: "Sec-WebSocket-Extensions: "
+	cases := [?]struct { offer: bool, headers: string, err: Error, compressed: bool } {
+		{true, "", .None, false},
+		{true, extension + WS_DEFLATE_OFFER + "\r\n", .None, true},
+		{true, extension + "PerMessage-Deflate; CLIENT_NO_CONTEXT_TAKEOVER ; server_no_context_takeover\r\n", .None, true},
+		{false, extension + WS_DEFLATE_OFFER + "\r\n", .Protocol, false},
+		{true, extension + "permessage-deflate; server_no_context_takeover\r\n", .None, true},
+		{true, extension + "permessage-deflate; client_no_context_takeover\r\n", .Protocol, false},
+		{true, extension + WS_DEFLATE_OFFER + "; client_no_context_takeover\r\n", .Protocol, false},
+		{true, extension + WS_DEFLATE_OFFER + "; server_max_window_bits=8\r\n", .None, true},
+		{true, extension + WS_DEFLATE_OFFER + "; SERVER_MAX_WINDOW_BITS=\"15\"\r\n", .None, true},
+		{true, extension + WS_DEFLATE_OFFER + "; server_max_window_bits=\"1\\2\"\r\n", .None, true},
+		{true, extension + WS_DEFLATE_OFFER + "; server_max_window_bits=\"1\\6\"\r\n", .Protocol, false},
+		{true, extension + WS_DEFLATE_OFFER + "; server_max_window_bits=\"8\\\"\r\n", .Protocol, false},
+		{true, extension + WS_DEFLATE_OFFER + "; server_max_window_bits=1\\2\r\n", .Protocol, false},
+		{true, extension + WS_DEFLATE_OFFER + "; server_max_window_bits=07\r\n", .Protocol, false},
+		{true, extension + WS_DEFLATE_OFFER + "; server_max_window_bits=16\r\n", .Protocol, false},
+		{true, extension + WS_DEFLATE_OFFER + "; server_max_window_bits=9; server_max_window_bits=9\r\n", .Protocol, false},
+		{true, extension + WS_DEFLATE_OFFER + "; client_max_window_bits=12\r\n", .Protocol, false},
+		{true, extension + WS_DEFLATE_OFFER + ", unknown\r\n", .Protocol, false},
+		{true, extension + WS_DEFLATE_OFFER + "\r\n" + extension + WS_DEFLATE_OFFER + "\r\n", .Protocol, false},
+	}
+	for tc in cases {
+		upgrade: WS_Upgrade
+		request_buf, response_buf: [512]byte
+		request, err := ws_upgrade_request(&upgrade, request_buf[:], "example.test", compression = tc.offer)
+		if !testing.expect_value(t, err, .None) { return }
+		testing.expect_value(t, strings.contains(string(request), extension + WS_DEFLATE_OFFER + "\r\n"), tc.offer)
+		response := fmt.bprintf(response_buf[:], "%sSec-WebSocket-Accept: %s\r\n%s\r\n", response_start, string(upgrade.expected[:]), tc.headers)
+		_, done, consume_err := ws_upgrade_consume(&upgrade, transmute([]byte)response)
+		testing.expect(t, consume_err == tc.err && done == (tc.err == .None) && upgrade.compression == tc.compressed, tc.headers)
+	}
+}
+
+@(test)
+test_ws_deflate_rfc_vectors :: proc(t: ^testing.T) {
+	sync :: "\xf2\x48\xcd\xc9\xc9\x07\x00" // RFC 7692 §7.2.3.1
+	last :: "\xf3\x48\xcd\xc9\xc9\x07\x00" // §7.2.3.4, before its empty stored block
+	cases := [?]struct { data, want: string, err: Error } {
+		{sync, "Hello", .None}, {last + "\x00", "Hello", .None},
+		{last + last + "\x00", "HelloHello", .None}, {last + sync, "HelloHello", .None},
+		{"\x00", "", .None},
+		{last, "", .Protocol}, {last + "\xff", "", .Protocol}, {last + "\x00\xff", "", .Protocol},
+		{last[:6] + "\x80\x00", "", .Protocol}, // Nonzero padding after BFINAL.
+		{sync[:6], "", .Protocol}, {"\xff\xff", "", .Protocol},
+	}
+	for tc in cases {
+		for split in 0..=len(tc.data) {
+			inflater: WS_Inflater
+			defer ws_end_inflate(&inflater)
+			dst: [1]byte
+			output: [dynamic]byte
+			defer delete(output)
+			emit :: proc(data: []byte, arg: rawptr) -> bool {
+				append((^[dynamic]byte)(arg), ..data)
+				return true
+			}
+			data := transmute([]byte)tc.data
+			err := ws_inflate(&inflater, dst[:], data[:split], false, emit, &output)
+			if err == .None { err = ws_inflate(&inflater, dst[:], data[split:], true, emit, &output) }
+			testing.expect(t, err == tc.err && (err != .None || string(output[:]) == tc.want), fmt.tprintf("wire %q split %d: %v %q", tc.data, split, err, string(output[:])))
+		}
+	}
+}
+
+@(test)
+test_ws_bad_compressed_frames :: proc(t: ^testing.T) {
+	scratch: [125]byte
+	cases := [?]string{"\xc9\x00", "\xca\x00", "\xc8\x00", "\xe2\x00", "\xd2\x00", "\xc1\x00", "\xc2\x80", "\xc0\x00", "\xc2\x00"}
+	for wire in cases {
+		decoder: WS_Decoder
+		ws_decoder_init(&decoder, scratch[:], stream = true)
+		decoder.compression = true
+		_, frame, done, err := ws_decode_frame(&decoder, {0x42, 0})
+		testing.expect(t, err == .None && done && frame.compressed && !frame.final)
+		_, _, done, err = ws_decode_frame(&decoder, transmute([]byte)wire)
+		testing.expect(t, !done && err == .Protocol, fmt.tprintf("wire: %q", wire))
+	}
+	decoder: WS_Decoder
+	ws_decoder_init(&decoder, scratch[:], stream = true)
+	decoder.compression = true
+	_, _, done, err := ws_decode_frame(&decoder, {0xc2, 127, 0, 0, 0, 0, 0, 32, 0, 1})
+	testing.expect(t, !done && err == .None) // Streaming header larger than the buffered/outgoing limit.
+}
+
+@(test)
 test_ws_frame_length_boundaries :: proc(t: ^testing.T) {
 	payload: [65536]byte
 	wire: [len(payload)+WS_MAX_FRAME_HEADER]byte

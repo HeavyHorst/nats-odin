@@ -9,6 +9,11 @@ import "core:time"
 Client_Options :: struct {
 	name, inbox_prefix: string,
 	no_echo: bool,
+	// WebSocket only. Request per-message DEFLATE without context takeover.
+	compression: bool,
+	// WebSocket only. Override the URL's upgrade target for a reverse proxy;
+	// an initial slash is optional. Use an escaped path and optional query.
+	proxy_path: string,
 	credentials: proc(data: rawptr) -> Auth,
 	// Write a raw 64-byte Ed25519 signature. Return a public NKey and/or a user JWT.
 	sign: proc(nonce: string, output: ^[64]byte, data: rawptr) -> (public_key, jwt: string, ok: bool),
