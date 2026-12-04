@@ -29,6 +29,7 @@ Messages_Options :: struct {
 	threshold_bytes: i64, // Refill below this budget; zero defaults to half, rounded up.
 	priority: Pull_Priority,
 	stop_on_disconnect: bool,
+	stop_after: int, // Limit accepted deliveries (including buffered ones); zero is unlimited.
 }
 
 // Start prefetching even without a pending Next. The iterator owns copies of
@@ -45,10 +46,14 @@ messages_start_prefetch :: proc(it: ^Messages, options: Messages_Options, expire
 	if it.state != nil || it.closed || it.connection.state != .Ready { return .Invalid_State }
 	opts := options
 	if opts.max_messages == 0 { opts.max_messages = 500 }
-	if opts.max_messages < 0 || opts.max_messages > MAX_BATCH || opts.max_bytes < 0 ||
+	if opts.max_messages < 0 || opts.max_messages > MAX_BATCH || opts.max_bytes < 0 || opts.stop_after < 0 ||
 		opts.threshold_messages < 0 || opts.threshold_messages > opts.max_messages ||
 		opts.threshold_bytes < 0 || opts.threshold_bytes > opts.max_bytes || expires <= 0 || timeout <= expires {
 		return .Invalid_Argument
+	}
+	if ordered != nil && ordered.stop_after != 0 {
+		if opts.stop_after != 0 { return .Invalid_Argument }
+		opts.stop_after = ordered.stop_after
 	}
 	if ordered != nil && opts.max_bytes > 0 && !supports_pull_bytes(nats.server_info(it.connection).version) {
 		return .Unsupported_Server
@@ -59,7 +64,7 @@ messages_start_prefetch :: proc(it: ^Messages, options: Messages_Options, expire
 	p := new_clone(Messages_State{it = it, c = it.connection, stream = strings.clone(it.stream),
 		consumer = strings.clone(it.consumer), route = it.route, options = opts, allocator = context.allocator,
 		expires = expires, timeout = timeout, heartbeat = idle_heartbeat, session = session,
-		queue = make([]Messages_Entry, opts.max_messages)})
+		queue = make([]Messages_Entry, opts.max_messages), stop_remaining = opts.stop_after})
 	p.options.priority.group = strings.clone(opts.priority.group)
 	p.options.priority.id = strings.clone(opts.priority.id)
 	err := ordered_create(ordered) if ordered != nil else messages_refill(p)
@@ -175,6 +180,7 @@ messages_drain :: proc(it: ^Messages) -> nats.Error {
 	session: time.Tick,
 	queue: []Messages_Entry,
 	head, count: int,
+	stop_remaining: int,
 	queued_bytes: i64,
 	pull: Fetch_ID,
 	pull_bytes: i64,
@@ -210,8 +216,8 @@ messages_refill :: proc(p: ^Messages_State) -> nats.Error {
 	batch := p.options.max_messages - count
 	if p.ordered != nil {
 		if p.ordered.phase != .Starting || p.err != nil { return .None }
-		if p.ordered.stop_after > 0 { batch = min(batch, p.ordered.stop_after - p.ordered.received) }
 	}
+	if p.options.stop_after > 0 { batch = min(batch, p.stop_remaining) }
 	if p.route.length != 0 && !p.route.domain { batch = 1 }
 	p.pull_bytes, p.byte_rejected = available_bytes, false
 	deadline := time.tick_add(time.tick_now(), p.timeout)
@@ -246,7 +252,6 @@ on_messages_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr
 		ordered.sequence, ordered.revision = meta.sequence, meta.revision
 		ordered.start = .By_Start_Sequence
 		ordered.recovering, ordered.reset_attempts = false, 0
-		if ordered.stop_after > 0 { ordered.received += 1 }
 	}
 	nats.set_reply_stream_idle(c, nats.Subscription_ID(p.pull), true)
 	if p.options.priority.pinned {
@@ -262,8 +267,9 @@ on_messages_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr
 		slice.clone(msg.data, p.allocator), strings.clone(msg.headers, p.allocator)}, size}
 	p.queued_bytes += size
 	p.count += 1
-	if ordered != nil && ordered.stop_after > 0 && ordered.received == ordered.stop_after {
-		messages_end(p, nats.Error.Cancelled)
+	if p.options.stop_after > 0 {
+		p.stop_remaining -= 1
+		if p.stop_remaining == 0 { messages_end(p, nats.Error.Cancelled) }
 	}
 	messages_drive(p)
 }

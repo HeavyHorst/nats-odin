@@ -32,6 +32,12 @@ its pull options are used only on that first call.
   consumer limits the batch size. `max_bytes` optionally caps buffered plus
   outstanding wire bytes, and has the same server version floor as Fetch.
   Both limits include outstanding pull reservations, not just the local queue.
+- Set `Messages_Options.stop_after` to cap total deliveries across pulls.
+  Prefetch counts unread messages toward the cap and each new pull requests
+  at most the remaining credit. During recovery, an old pull that was
+  cancelled locally may still hold credit at the broker until it expires.
+  After the last buffered message, Next reports `Cancelled`. Zero leaves the
+  iterator unlimited.
 - Refill below `threshold_messages` or `threshold_bytes` (each defaults to
   half the applicable capacity, rounded up). The request only reserves free
   capacity. Only one pull can be active, so low-water refill waits for that
@@ -151,6 +157,7 @@ retention and filters.
   iterator rejects those three policies and priority options at Start.
 - `stop_after` caps total deliveries, including buffered messages, and limits
   pull credit to that count. Next reports `Cancelled` after the limit is read.
+  Set it in either `Ordered_Options` or `Messages_Options`, not both.
   With `stop_on_disconnect`, buffered messages precede `Disconnected` and no
   replacement is created for a new connection session.
 - Stop discards unread messages and cancels pending Next. Drain detaches the

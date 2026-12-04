@@ -248,6 +248,9 @@ def serve(conn, session, seen):
                 if attempt == 1:
                     count_sid = sid
                     send(1, 2, 3)  # Hold the only waiting slot until finish.count.
+            elif name == "STOP_AFTER":
+                assert attempt in (1, 2) and request["batch"] == 3 - attempt
+                send(1, 2) if attempt == 1 else send(3)
             elif name == "BYTES":
                 size = len("test$JS.ACK.WIRE.BYTES.1.1.1.1.0a")
                 assert attempt <= 2
@@ -431,5 +434,5 @@ if __name__ == "__main__":
                     "NEXT_WAIT_PULL": 1, "NEXT_WAIT_RELEASE": 2,
                     "OP_NEXT_WAIT": 1, "OP_NEXT_WAIT_PULL": 1, "OP_NEXT_WAIT_RELEASE": 2, "OP_NEXT_WAIT_DELETE": 1,
                     "RESTART": 4, "WAIT_STOP": 1, "WAIT_DRAIN": 1,
-                    "PIN": 2, "STOP": 1, "TERMINAL": 1, "RECONNECT": 2, "CLOSE": 1, "CLOSED": 1}, seen
+                    "PIN": 2, "STOP": 1, "STOP_AFTER": 2, "TERMINAL": 1, "RECONNECT": 2, "CLOSE": 1, "CLOSED": 1}, seen
     print("PASS: refill credits, MaxWaiting backoff/cancellation, pin and heartbeat recovery, leadership status frames, ordered CREATE boundaries, persistent Ordered prefetch/recovery, byte budgets and last-per-subject, per-Next wait, callback teardown, reconnect, reset cap and shutdown")

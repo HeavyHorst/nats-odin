@@ -202,6 +202,21 @@ wire :: proc(c: ^nats.Connection) {
 	wire_ordered_messages(c)
 	wire_next_wait(c, false)
 	wire_next_wait(c, true)
+	it = {connection = c, stream = "WIRE", consumer = "STOP_AFTER"}
+	assert(js.messages_start(&it, {max_messages = 2, stop_after = -1}) == .Invalid_Argument)
+	assert(js.messages_start(&it, {max_messages = 2, stop_after = 3}) == .None)
+	barrier(c)
+	read_item(&it, "a", true); read_item(&it, "b", true)
+	barrier(c)
+	read_item(&it, "c", true)
+	r = {}
+	assert(js.messages_next(&it, proc(_: ^nats.Connection, msg: nats.Message, err: js.Error, data: rawptr) {
+		assert(msg.subject == "" && err == js.Error(nats.Error.Cancelled))
+		(^Result)(data).count += 1
+	}, &r) == .None && r.count == 1)
+	assert(js.messages_next(&it, proc(_: ^nats.Connection, _: nats.Message, _: js.Error, _: rawptr) {
+		panic("Next on a finished iterator invoked its callback")
+	}) == .Invalid_State)
 
 	r = {}
 	_, err = js.ordered_fetch_no_wait(c, "CAP", 1, fail_message, proc(_: ^nats.Connection, result: js.Fetch_Result, data: rawptr) {
