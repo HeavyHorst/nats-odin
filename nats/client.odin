@@ -79,6 +79,9 @@ Connection :: struct {
 	user_data: rawptr,
 	command: string,
 	command_allocator: mem.Allocator,
+	// Subject and group borrow from command.
+	subject, group: string,
+	server_error: Error,
 	draining: bool,
 	delivered, limit, session_start: u64,
 	queue: ^Receive_Queue,
@@ -224,8 +227,11 @@ subscribe :: proc(c: ^Connection, subject: string, handler: Message_Handler, use
 	if len(line) > MAX_CONTROL { return 0, .Invalid_Argument }
 	if err := enqueue(c, line); err != .None { return 0, err }
 	c.next_sid = sid
-	command := strings.clone(line) if c.pool != nil && c.pool.options.max_attempts > 0 else ""
-	c.subscriptions[sid] = {handler = handler, user_data = user_data, command = command, command_allocator = context.allocator}
+	command := strings.clone(line)
+	sub := Subscription{handler = handler, user_data = user_data, command = command,
+		command_allocator = context.allocator, subject = command[4:][:len(subject)]}
+	if queue != "" { sub.group = command[5+len(subject):][:len(queue)] }
+	c.subscriptions[sid] = sub
 	return sid, .None
 }
 
@@ -239,6 +245,10 @@ unsubscribe :: proc(c: ^Connection, sid: Subscription_ID) -> Error {
 	return .None
 }
 
+// No separate callback barrier is needed: subscription handlers run inline
+// on the loop thread, not in background queues. A successful flush callback
+// also runs after handlers for messages preceding its PONG on this socket.
+// It does not wait for unread Receive_Queue messages or work handed off by a handler.
 flush :: proc(c: ^Connection, handler: Flush_Handler, user_data: rawptr = nil, timeout := 5 * time.Second) -> Error {
 	if timeout <= 0 { return .Invalid_Argument }
 	return flush_until(c, handler, time.tick_add(time.tick_now(), timeout), user_data)
@@ -562,7 +572,7 @@ parse_input :: proc(c: ^Connection) {
 				if remove {
 					sub.limit = 0
 					if sub.command != "" { delete(sub.command, sub.command_allocator) }
-					sub.command = ""
+					sub.command, sub.subject, sub.group = "", "", ""
 				}
 				handler(c, msg, data)
 				if remove { remove_subscription(c, sid) }

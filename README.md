@@ -91,7 +91,10 @@ them. Reconnect does not guarantee delivery across an outage.
 Register `set_lifecycle_handler` before connecting for connect, disconnect,
 reconnect, close, discovered-server, and lame-duck notifications. Use
 `force_reconnect` to rotate a live connection with reconnect enabled. `stats`,
-`buffered`, `server_info`, and `rtt` expose connection diagnostics. Reconnect
+`buffered`, `server_info`, and `rtt` expose connection diagnostics. Use
+`rtt_until` for a monotonic deadline. Subscription callbacks run inline;
+`flush` waits for a server PONG, not for unread receive-queue messages or work
+handed off by a callback. Reconnect
 options can randomize seed order, retry initial connection failures, and set a
 custom delay and an outage buffer limit.
 
@@ -113,6 +116,8 @@ full, the newest arrival is dropped and counted in `queue_stats`. The error
 handler reports `.Slow_Consumer`; subscription permission errors also reach a
 waiting queue reader as `.Permission_Violation`. `last_error` retains the most
 recent connection error without changing the terminal `Connection.error`.
+Use `set_queue_limits` to resize an active queue. Shrinking preserves all
+pending messages in FIFO order; the new limits apply to later arrivals.
 
 ## Request/reply
 

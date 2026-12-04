@@ -76,3 +76,72 @@ on_property_message :: proc(_: ^Connection, message: Message, data: rawptr) {
 	}
 	delivery.calls += 1
 }
+
+@(test)
+test_queue_resize_model :: proc(test: ^testing.T) {
+	result, err := hgl.run(property_queue_resize, nil, {
+		test_cases = 2_000, seed = 1733, disable_database = true,
+	})
+	testing.expectf(test, err == nil && result.passed && result.executed_test_cases >= 2_000,
+		"Hegel: err=%v, result=%v", err, result)
+}
+
+property_queue_resize :: proc(test_case: ^hgl.Test_Case, _: rawptr) -> hgl.Body_Result {
+	operations, err := hgl.draw_bytes(test_case, 1, 192)
+	if err == .Stop_Test { return hgl.abort() }
+	if err != nil { return hgl.interesting("draw queue operations") }
+	defer delete(operations)
+	c := Connection{state = .Ready, sending = true, pending = make([dynamic]byte, 0, MAX_PENDING)}
+	defer delete(c.pending)
+	q: Receive_Queue
+	message_limit, byte_limit := 4, 12
+	sid, start := subscribe_queue(&c, &q, "q", message_limit = message_limit, byte_limit = byte_limit)
+	if start != .None { return hgl.interesting("subscribe queue") }
+	defer {
+		remove_subscription(&c, sid)
+		delete(c.subscriptions)
+		assert(destroy_receive_queue(&q) == .None)
+	}
+	// A plain FIFO is independent of the implementation's wrap and resize logic.
+	Entry :: struct { value: byte, size: int }
+	model: [dynamic]Entry
+	defer delete(model)
+	bytes: int
+	dropped: u64
+	deliver := proc(_: ^Connection, msg: Message, err: Error, data: rawptr) {
+		if err == .None && msg.subject == "q" && len(msg.data) > 0 {
+			(^Entry)(data)^ = {msg.data[0], len(msg.data)+1}
+		}
+	}
+	for op, index in operations {
+		switch op & 3 {
+		case 0, 1:
+			payload: [4]byte
+			payload[0] = byte(index)
+			n := 1 + int(op>>2 & 3)
+			queue_message(&c, {subject = "q", data = payload[:n]}, &q)
+			if len(model) < message_limit && bytes+n+1 <= byte_limit {
+				append(&model, Entry{byte(index), n+1})
+				bytes += n+1
+			} else { dropped += 1 }
+		case 2:
+			if len(model) == 0 { continue }
+			seen: Entry
+			if next_message(&q, deliver, &seen) != .None || seen != model[0] {
+				return hgl.interesting("read was not the oldest retained entry")
+			}
+			bytes -= seen.size
+			ordered_remove(&model, 0)
+		case 3:
+			message_limit, byte_limit = 1+int(op>>2 & 7), 1+int(op>>5)*3
+			if set_queue_limits(&q, message_limit, byte_limit) != .None { return hgl.interesting("resize rejected") }
+		}
+		m, b, d := queue_stats(&q)
+		if m != len(model) || b != bytes || d != dropped { return hgl.interesting("pending counters differed from model") }
+	}
+	for expected in model {
+		seen: Entry
+		if next_message(&q, deliver, &seen) != .None || seen != expected { return hgl.interesting("drain order changed") }
+	}
+	return hgl.valid()
+}

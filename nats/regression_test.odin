@@ -193,7 +193,7 @@ test_queue_reads_buffered_messages_during_ws_shutdown :: proc(t: ^testing.T) {
 	c := Connection{state = .Ready, ws = &ws}
 	for phase in ([2]type_of(ws.phase){.Await_Close, .Echo_Close}) {
 		entries: [1]Message
-		q := Receive_Queue{connection = &c, entries = entries[:], byte_limit = 16}
+		q := Receive_Queue{connection = &c, allocator = context.allocator, entries = entries[:], message_limit = len(entries), byte_limit = 16}
 		queue_message(&c, {subject = "test", data = {42}}, &q)
 		ws.phase = phase
 		delivered := 0

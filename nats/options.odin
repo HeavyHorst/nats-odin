@@ -1,9 +1,9 @@
 package nats
 
 import "core:encoding/json"
-import "core:time"
 import "core:net"
 import "core:strings"
+import "core:time"
 
 // Options and callback data are borrowed through .Closed.
 Client_Options :: struct {
@@ -33,22 +33,6 @@ server_info :: proc(c: ^Connection) -> Server_Info { return c.server }
 buffered :: proc(c: ^Connection) -> int {
 	return len(c.pending) + len(c.in_flight) + (len(c.pool.pending) if c.pool != nil else 0)
 }
-
-// Same as flush, but returns the round-trip interval for its own PING.
-RTT_Handler :: #type proc(c: ^Connection, duration: time.Duration, err: Error, data: rawptr)
-rtt :: proc(c: ^Connection, handler: RTT_Handler, data: rawptr = nil, timeout := 5 * time.Second) -> Error {
-	if handler == nil { return .Invalid_Argument }
-	probe := new_clone(RTT_Probe{time.tick_now(), handler, data})
-	err := flush(c, proc(c: ^Connection, err: Error, data: rawptr) {
-		p := (^RTT_Probe)(data)^
-		free((^RTT_Probe)(data))
-		p.handler(c, time.tick_since(p.start) if err == .None else 0, err, p.data)
-	}, probe, timeout)
-	if err != .None { free(probe) }
-	return err
-}
-
-@(private) RTT_Probe :: struct { start: time.Tick, handler: RTT_Handler, data: rawptr }
 
 @(private)
 clear_server_info :: proc(c: ^Connection) {

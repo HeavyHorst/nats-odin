@@ -127,8 +127,11 @@ connected :: proc(c: ^Connection) {
 		// Restore interest before sending publications queued during the outage.
 		start := len(c.pending)
 		for sid, &sub in c.subscriptions {
+			if sub.command == "" { continue }
 			sub.session_start = sub.delivered
 			append(&c.pending, sub.command)
+			sub.server_error = .None
+			if sub.queue != nil && sub.queue.err == .Permission_Violation { sub.queue.err = .None }
 			if sub.limit != 0 {
 				buf: [48]byte
 				append(&c.pending, fmt.bprintf(buf[:], "UNSUB %d %d\r\n", sid, sub.limit - sub.delivered))

@@ -1,6 +1,7 @@
 package nats
 
 import "core:fmt"
+import "core:mem"
 import "core:nbio"
 import "core:strings"
 import "core:time"
@@ -21,11 +22,13 @@ Queued_Message_Handler :: #type proc(c: ^Connection, msg: Message, err: Error, d
 
 // Keep at a stable address until detached. Messages queued here are owned by
 // the queue; next_message borrows a message for the duration of its callback.
+// The allocator used to subscribe must remain valid until the queue is destroyed.
 Receive_Queue :: struct {
 	connection: ^Connection,
+	allocator: mem.Allocator,
 	subject, group: string,
 	entries: []Message,
-	head, count, bytes, byte_limit: int,
+	head, count, bytes, message_limit, byte_limit: int,
 	dropped: u64,
 	err: Error,
 	timer: ^nbio.Operation,
@@ -35,18 +38,46 @@ Receive_Queue :: struct {
 }
 
 subscribe_queue :: proc(c: ^Connection, q: ^Receive_Queue, subject: string, group := "", message_limit := 128, byte_limit := 1024 * 1024) -> (Subscription_ID, Error) {
-	if q.entries != nil || message_limit <= 0 || message_limit > 4096 || byte_limit <= 0 || byte_limit > 16 * 1024 * 1024 { return 0, .Invalid_Argument }
+	if q.entries != nil || !valid_queue_limits(message_limit, byte_limit) { return 0, .Invalid_Argument }
 	sid, err := subscribe(c, subject, queue_message, q, group)
 	if err != .None { return 0, err }
-	q^ = {connection = c, subject = strings.clone(subject), group = strings.clone(group), entries = make([]Message, message_limit), byte_limit = byte_limit}
+	q^ = {connection = c, allocator = context.allocator, subject = strings.clone(subject), group = strings.clone(group), entries = make([]Message, message_limit), message_limit = message_limit, byte_limit = byte_limit}
 	sub := &c.subscriptions[sid]
 	sub.queue = q
 	return sid, .None
 }
 
+@(private)
+valid_queue_limits :: proc(message_limit, byte_limit: int) -> bool {
+	return 0 < message_limit && message_limit <= 4096 && 0 < byte_limit && byte_limit <= 16 * 1024 * 1024
+}
+
+// Change the pending limits on an attached queue. Limits are 1–4096 messages
+// and 1–16 MiB in bytes (counting subject, reply, headers and payload).
+// Already queued messages are kept in FIFO order, even above the new limits;
+// new arrivals that do not fit are dropped. A waiting reader is unaffected.
+// If a shrink retains extra slots for existing messages, call again after
+// reading them to release the extra slots.
+set_queue_limits :: proc(q: ^Receive_Queue, message_limit, byte_limit: int) -> Error {
+	if q == nil || q.connection == nil { return .Invalid_State }
+	if !valid_queue_limits(message_limit, byte_limit) { return .Invalid_Argument }
+	capacity := max(message_limit, q.count)
+	if capacity != len(q.entries) {
+		entries, err := make([]Message, capacity, q.allocator)
+		if err != nil { return .Backpressure }
+		for i in 0..<q.count { entries[i] = q.entries[(q.head + i) % len(q.entries)] }
+		delete(q.entries, q.allocator)
+		q.entries, q.head = entries, 0
+	}
+	q.message_limit, q.byte_limit = message_limit, byte_limit
+	return .None
+}
+
 // Detached queues may still be read until empty. Destroy after consumption.
 destroy_receive_queue :: proc(q: ^Receive_Queue) -> Error {
 	if q.connection != nil { return .Invalid_State }
+	if q.entries == nil { return .None }
+	context.allocator = q.allocator
 	for i in 0..<q.count { free_queued_message(q.entries[(q.head + i) % len(q.entries)]) }
 	delete(q.entries)
 	delete(q.subject)
@@ -71,12 +102,14 @@ next_message_until :: proc(q: ^Receive_Queue, handler: Queued_Message_Handler, d
 	remaining := time.tick_diff(time.tick_now(), deadline)
 	if remaining <= 0 { return .Timeout }
 	if q.count != 0 {
+		allocator := q.allocator
 		msg := q.entries[q.head]
 		q.entries[q.head] = {}
 		q.head = (q.head + 1) % len(q.entries)
 		q.count -= 1
 		q.bytes -= queued_size(msg)
 		handler(q.connection, msg, .None, data)
+		context.allocator = allocator // The handler may destroy or reuse q.
 		free_queued_message(msg)
 		return .None
 	}
@@ -129,14 +162,15 @@ queue_message :: proc(c: ^Connection, msg: Message, data: rawptr) {
 	if q.waiter != nil && time.tick_diff(time.tick_now(), q.deadline) > 0 { complete_queue_wait(q, msg, .None); return }
 	if q.err != .None { return }
 	size := queued_size(msg)
-	if q.count == len(q.entries) || size > q.byte_limit - q.bytes {
+	if q.count >= q.message_limit || size > q.byte_limit - q.bytes {
 		q.dropped += 1
 		c.last_error = .Slow_Consumer
 		if c.server_error_handler != nil { c.server_error_handler(c, .Slow_Consumer, q.subject, c.server_error_data) }
 		return
 	}
 	entry := &q.entries[(q.head + q.count) % len(q.entries)]
-	entry^ = {strings.clone(msg.subject), strings.clone(msg.reply), make([]byte, len(msg.data)), strings.clone(msg.headers)}
+	entry^ = {strings.clone(msg.subject, q.allocator), strings.clone(msg.reply, q.allocator),
+		make([]byte, len(msg.data), q.allocator), strings.clone(msg.headers, q.allocator)}
 	copy(entry.data, msg.data)
 	q.count += 1
 	q.bytes += size
