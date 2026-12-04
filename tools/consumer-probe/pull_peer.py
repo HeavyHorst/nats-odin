@@ -209,10 +209,13 @@ def serve(conn, session, seen):
                     assert session == 1 and attempt <= 2 and attempt == seen[name]
                     assert request["batch"] == 3 - attempt
                     conn.sendall(prefetch(12, 1, "a") + prefetch(14, 3, "x") if attempt == 1 else prefetch(13, 1, "b"))
-                elif name in ("OP_LPS_EARLY", "OP_LPS_GAP"):
+                elif name in ("OP_LPS_EARLY", "OP_LPS_GAP", "OP_LPS_HEARTBEAT"):
                     assert session == attempt == seen[name] == 1 and request["batch"] == 3
                     if name == "OP_LPS_EARLY":
                         conn.sendall(status_frame(inbox, sid, 409, "Consumer Deleted"))
+                    elif name == "OP_LPS_HEARTBEAT":
+                        assert request["idle_heartbeat"] == 80_000_000
+                        conn.sendall(prefetch(1, 1, "a"))  # Leave the pull open without heartbeats.
                     else:
                         conn.sendall(prefetch(1, 1, "a") + prefetch(4, 2, "b") + prefetch(7, 4, "x"))
                 elif name in relative_floors:
@@ -490,6 +493,7 @@ if __name__ == "__main__":
                     "OP_GAP": 2, "OP_GAP_PULL": 2, "OP_GAP_DELETE": 2,
                     "OP_LPS_EARLY": 1, "OP_LPS_EARLY_PULL": 1, "OP_LPS_EARLY_DELETE": 1,
                     "OP_LPS_GAP": 1, "OP_LPS_GAP_PULL": 1, "OP_LPS_GAP_DELETE": 1, "OP_LPS_UNREAD": 1,
+                    "OP_LPS_HEARTBEAT": 1, "OP_LPS_HEARTBEAT_PULL": 1, "OP_LPS_HEARTBEAT_DELETE": 1,
                     "OP_LPS_UNAVAILABLE": 1, "OP_LPS_UNAVAILABLE_DELETE": 1,
                     "OP_LPS_TIMEOUT": 1, "OP_LPS_TIMEOUT_DELETE": 1, "OP_LPS_LOST": 1,
                     "OP_LAST": 2, "OP_LAST_PULL": 2, "OP_LAST_DELETE": 2,

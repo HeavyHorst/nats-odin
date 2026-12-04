@@ -327,6 +327,24 @@ wire_ordered_per_subject :: proc(c: ^nats.Connection) {
 		panic("Next on a finished iterator invoked its callback")
 	}) == .Invalid_State)
 
+	// Leave the accepted delivery unread until the heartbeat watchdog has
+	// ended the pull and submitted cleanup for the original consumer.
+	cleanup: Result
+	it = {connection = c, stream = "OP_LPS_HEARTBEAT", route = js.route_with_client_trace({}, {
+		request_sent = proc(subject: string, _: []byte, data: rawptr) {
+			if strings.has_prefix(subject, "$JS.API.CONSUMER.DELETE.OP_LPS_HEARTBEAT.") {
+				r := (^Result)(data)
+				assert(!r.done)
+				r.done = true
+			}
+		}, data = &cleanup,
+	})}
+	assert(js.ordered_messages_start(&it, {start = .Last_Per_Subject, idle_heartbeat = 80 * time.Millisecond},
+		{max_messages = 3}) == .None)
+	wait(&cleanup)
+	ordered_item(&it, "a", 1, 1, true)
+	ordered_terminal(&it, js.Client_Error.No_Heartbeat)
+
 	it = {connection = c, stream = "OP_LPS_UNAVAILABLE"}
 	assert(js.ordered_messages_start(&it, {start = .Last_Per_Subject, filter_subject = "test.*"}) == .None)
 	barrier(c) // The API error must be owned after the CREATE callback returns.
