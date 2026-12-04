@@ -27,6 +27,11 @@ async def main(port, upstream):
     released_rename = False
     dropped_rename_ack = False
     dropped_source_ack = False
+    held_acks = {}
+    released_acks = set()
+    targets = {'OBJ_CANCEL_CHUNK': 1, 'OBJ_CANCEL_META': 2}
+    consumer_create = b''
+    consumer_released = False
     deliveries = 0
     try:
         while line := await asyncio.wait_for(broker.readline(), 5):
@@ -34,8 +39,32 @@ async def main(port, upstream):
             body = b''
             if fields[0] in (b'MSG', b'HMSG'):
                 body = await broker.readexactly(int(fields[-1]) + 2)
+            if fields[0] == b'MSG' and fields[1].startswith(b'object.cancel.release.'):
+                suffix = fields[1].rsplit(b'.', 1)[1]
+                if suffix == b'CREATE':
+                    assert consumer_create and not consumer_released
+                    consumer_released = True
+                    downstream.write(consumer_create + line + body)
+                    await downstream.drain()
+                    continue
+                stream = 'OBJ_CANCEL_' + suffix.decode()
+                assert stream in targets and stream not in released_acks and stream in held_acks
+                released_acks.add(stream)
+                downstream.write(held_acks.pop(stream) + line + body)
+                await downstream.drain()
+                continue
             if fields[0] == b'MSG' and fields[1].startswith(b'_INBOX.') and body.startswith(b'{'):
                 reply = json.loads(body)
+                if (not consumer_released and reply.get('type') == 'io.nats.jetstream.api.v1.consumer_create_response'
+                        and reply.get('stream_name') == 'OBJ_CANCEL_META'):
+                    assert not consumer_create and reply.get('name')
+                    consumer_create = line + body
+                    continue
+                stream = reply.get('stream')
+                if isinstance(stream, str) and stream in targets and reply.get('seq') == targets[stream]:
+                    assert stream not in held_acks and stream not in released_acks
+                    held_acks[stream] = line + body
+                    continue
                 message = reply.get('message', {})
                 if message.get('subject') == '$O.RENAME_CAS.M.b2xk' and not released_rename:
                     assert message['seq'] == 2 and not rename_lookup
@@ -90,6 +119,8 @@ async def main(port, upstream):
             downstream.write(line + body)
             await downstream.drain()
         assert dropped_put_acks == {'OBJ_ACK_OBJ', 'OBJ_ACK_STREAM'}
+        assert released_acks == targets.keys() and not held_acks
+        assert consumer_released
         assert released_delete and released_rename and dropped_rename_ack and dropped_source_ack and deliveries == 2
     finally:
         sender.cancel()

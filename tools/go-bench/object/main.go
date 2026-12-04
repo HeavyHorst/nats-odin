@@ -61,11 +61,19 @@ func main() {
 			large[i] = byte((i*37 + 9) % 251)
 		}
 		must(bucket.PutBytes(ctx, "go-large", large))
+		must(bucket.PutString(ctx, "string-go", "Go 世界\x00\xff"))
 		fmt.Println("PASS: Go link, memory/TTL and large streaming fixtures")
 		return
 	}
 	if os.Args[2] == "parity-verify" {
 		bucket := must(js.ObjectStore(ctx, "ODIN_PARITY"))
+		file := must(bucket.GetBytes(ctx, "file-large"))
+		require(len(file) == 8*1024*1024+137, "Odin file object size")
+		for i, b := range file {
+			require(b == byte((i*37+9)%251), "Odin file object bytes")
+		}
+		require(len(must(bucket.GetBytes(ctx, "file-empty"))) == 0, "Odin empty file")
+		require(must(bucket.GetString(ctx, "string-odin")) == "Odin 世界\x00\xff", "Odin binary string")
 		for i, size := range []int{0, 1, 128*1024 + 17, 8*1024*1024 + 137, 1025} {
 			name := fmt.Sprintf("stream-%d", i)
 			value := must(bucket.GetBytes(ctx, name))

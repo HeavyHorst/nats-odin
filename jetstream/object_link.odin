@@ -61,9 +61,11 @@ resolve_object_link :: proc(p: ^Object_Operation, link: Object_Link) {
 		err := object_bucket_request_until(p.c, p.bucket, "INFO", nil,
 			proc(_: ^nats.Connection, _: Object_Bucket, err: Object_Store_Error, data: rawptr) {
 				p := (^Object_Operation)(data)
+				p.request = 0
+				if p.cancelled { finish_object(p, nats.Error.Cancelled); return }
 				if err != nil { finish_object(p, err); return }
 				if start_err := request_object_meta(p, on_object_meta); start_err != .None { finish_object(p, start_err) }
-			}, p, p.deadline)
+			}, p, p.deadline, &p.request)
 		if err != .None { finish_object(p, err) }
 	} else if err := request_object_meta(p, on_object_meta); err != .None { finish_object(p, err) }
 }

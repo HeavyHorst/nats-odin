@@ -1163,6 +1163,7 @@ object_probe_lost_ack :: proc(endpoint: net.Endpoint) {
 	connect(&c, endpoint)
 	object_probe_put_delete(&c)
 	object_probe_rename_races(&c)
+	object_probe_cancel_real_ack(&c)
 	r: Object_Probe_Result
 	assert(js.object_bucket_create(&c, {name = "ACK_STREAM", storage = .Memory}, object_probe_bucket, &r) == .None)
 	object_probe_wait(&r)

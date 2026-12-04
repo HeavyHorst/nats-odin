@@ -173,6 +173,8 @@ object_probe_parity :: proc(endpoint: net.Endpoint) {
 	assert(js.object_get_stream(&c, r.bucket, "bad-digest", object_stream_sink, object_stream_done, &p) == .None)
 	object_probe_wait(&p.result, js.Object_Error.Bad_Object)
 	assert(p.offset == p.total, "streaming checksum failure must be reported after delivery, not success")
+	object_probe_files(&c, b, gb, r.bucket)
+	object_probe_cancel_io(&c, b)
 	for name in ([2]string{"cross-link", "delete-cross"}) {
 		r = {}
 		assert(js.object_add_link(&c, b, name, {bucket = "GO_PARITY", name = "go-target"}, object_probe_value, &r) == .None)
@@ -271,8 +273,9 @@ object_probe_check_heap :: proc(operation: string, peak: i64) {
 }
 
 // A Core-only peer holds a specific PubAck and records every write and purge.
-// Exercise timeout on a live connection as well as close with a request pending.
+// Exercise timeout, disconnect, and cancellation with a request pending.
 object_probe_stream_interrupt :: proc(endpoint: net.Endpoint) {
+	Interrupt :: enum { Timeout, Disconnect, Cancel_Ack, Cancel_Rejected }
 	State :: struct {
 		metadata: bool,
 		p: Object_Stream_Probe,
@@ -316,7 +319,7 @@ object_probe_stream_interrupt :: proc(endpoint: net.Endpoint) {
 	_, err = nats.subscribe(&peer, "$JS.API.STREAM.PURGE.OBJ_STREAM_WIRE", proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
 		s := (^State)(data)
 		s.purges += 1
-		assert(s.held && !s.metadata && s.purges == 1)
+		assert(s.held && s.purges == 1)
 		filter: struct { filter: string }
 		assert(json.unmarshal(msg.data, &filter) == nil)
 		defer delete(filter.filter)
@@ -328,19 +331,27 @@ object_probe_stream_interrupt :: proc(endpoint: net.Endpoint) {
 	b: js.Object_Bucket
 	b.length = copy(b.name[:], "STREAM_WIRE")
 	for metadata in ([2]bool{false, true}) {
-		for disconnect in ([2]bool{false, true}) {
+		for action in Interrupt {
+			disconnect := action == .Disconnect
+			cancel := action == .Cancel_Ack || action == .Cancel_Rejected
 			c: nats.Connection
 			connect(&c, endpoint)
 			defer close(&c)
 			// At the chunk hold there are bytes still to request. At the
 			// metadata hold the first source call must already have signaled EOF.
 			s = {metadata = metadata, p = {total = 7 if metadata else 20}}
-			assert(js.object_put_stream(&c, b, {name = "item"}, object_stream_source, object_stream_done, &s.p,
-				timeout = 600 * time.Millisecond, chunk_size = 8) == .None)
+			id, start_err := js.object_put_stream_cancellable(&c, b, {name = "item"}, object_stream_source, object_stream_done, &s.p,
+				timeout = (3 * time.Second if cancel else 600 * time.Millisecond), chunk_size = 8)
+			assert(start_err == .None && id != 0)
 			for !s.held && !s.p.result.done { assert(nbio.tick(10 * time.Millisecond) == nil) }
 			assert(s.held && !s.p.result.done && s.p.calls == 1 && s.p.offset == 7)
 			if disconnect { nats.close(&c) }
-			object_probe_wait(&s.p.result, nats.Error.Disconnected if disconnect else nats.Error.Timeout)
+			if cancel {
+				assert(js.object_cancel(&peer, id) == .Invalid_Argument)
+				assert(js.object_cancel(&c, id) == .None && s.p.result.done && s.purges == 0)
+				assert(js.object_cancel(&c, id) == .Invalid_Argument)
+			}
+			object_probe_wait(&s.p.result, nats.Error.Cancelled if cancel else nats.Error.Disconnected if disconnect else nats.Error.Timeout)
 			if disconnect { close(&c) }
 			// Release the stale ack only after completion. On the live
 			// connection a following marker proves it traversed the socket.
@@ -353,6 +364,7 @@ object_probe_stream_interrupt :: proc(endpoint: net.Endpoint) {
 				flush(&c)
 			}
 			ack := `{"stream":"OBJ_STREAM_WIRE","seq":2}` if metadata else `{"stream":"OBJ_STREAM_WIRE","seq":1}`
+			if action == .Cancel_Rejected { ack = `{"error":{"code":400,"err_code":10071}}` }
 			assert(nats.publish(&peer, string(s.reply[:s.reply_len]), transmute([]byte)ack) == .None)
 			if !disconnect {
 				assert(nats.publish(&peer, "object.stream.wire.barrier", nil) == .None)
@@ -361,10 +373,103 @@ object_probe_stream_interrupt :: proc(endpoint: net.Endpoint) {
 			}
 			flush(&peer)
 			assert(s.p.completions == 1 && s.p.calls == 1 && s.lookups == 1 && s.chunks == 1)
-			assert(s.commits == (1 if metadata else 0) && s.purges == (1 if !metadata && !disconnect else 0))
+			want_purge := action == .Cancel_Rejected || action == .Cancel_Ack && !metadata
+			assert(s.commits == (1 if metadata else 0) && s.purges == (1 if want_purge else 0))
 		}
 	}
-	fmt.println("PASS: Object Stream timeout and disconnect at held chunk/metadata PubAcks; one completion, one source call, only safe purge")
+	fmt.println("PASS: Object Stream timeout, disconnect, and cancellation at held chunk/metadata PubAcks; one completion, one source call, only safe purge")
+}
+
+// The proxy withholds a real JetStream PubAck until the release marker.
+object_probe_cancel_real_ack :: proc(c: ^nats.Connection) {
+	for metadata in ([2]bool{false, true}) {
+		suffix := "META" if metadata else "CHUNK"
+		bucket_name := fmt.tprintf("CANCEL_%s", suffix)
+		stream := fmt.tprintf("OBJ_%s", bucket_name)
+		marker := fmt.tprintf("object.cancel.release.%s", suffix)
+		r: Object_Probe_Result
+		assert(js.object_bucket_create(c, {name = bucket_name, storage = .Memory}, object_probe_bucket, &r) == .None)
+		object_probe_wait(&r)
+		b := r.bucket
+		seen := false
+		sid, err := nats.subscribe(c, marker, proc(_: ^nats.Connection, _: nats.Message, data: rawptr) {
+			(^bool)(data)^ = true
+		}, &seen)
+		assert(err == .None)
+		p := Object_Stream_Probe{total = 7 if metadata else 20}
+		id, start := js.object_put_stream_cancellable(c, b, {name = "item"}, object_stream_source, object_stream_done, &p, chunk_size = 8)
+		assert(start == .None)
+		State :: struct { done: bool, messages: u64 }
+		deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+		for {
+			state: State
+			_, info_err := js.stream_info(c, stream, proc(_: ^nats.Connection, info: js.Stream_Info, err: js.Error, data: rawptr) {
+				assert(err == nil)
+				(^State)(data)^ = {true, info.state.messages}
+			}, &state)
+			assert(info_err == .None && nbio.run_until(&state.done) == nil && !p.result.done)
+			if state.messages == (2 if metadata else 1) { break }
+			assert(time.tick_diff(time.tick_now(), deadline) > 0)
+		}
+		assert(js.object_cancel(c, id) == .None && p.result.done && p.result.err == js.Object_Store_Error(nats.Error.Cancelled))
+		assert(nats.publish(c, marker, nil) == .None)
+		assert(nbio.run_until(&seen) == nil && seen)
+		assert(nats.unsubscribe(c, sid) == .None)
+		if metadata { object_probe_cancel_real_create(c, b, stream) }
+		else { object_probe_empty_stream(c, stream) }
+		assert(p.calls == 1 && p.completions == 1)
+	}
+	fmt.println("PASS: actual canceled late JetStream PubAcks: chunk purged, committed object remains readable")
+}
+
+object_probe_cancel_real_create :: proc(c: ^nats.Connection, b: js.Object_Bucket, stream: string) {
+	// First verify the canceled metadata publish committed without opening a consumer.
+	r: Object_Probe_Result
+	assert(js.object_info(c, b, "item", object_probe_value, &r) == .None)
+	object_probe_wait(&r)
+	assert(r.size == 7 && r.chunks == 1)
+	pulls := 0
+	watch_sid, watch_err := nats.subscribe(c, "$JS.API.CONSUMER.MSG.NEXT.OBJ_CANCEL_META.>", proc(_: ^nats.Connection, _: nats.Message, data: rawptr) {
+		(^int)(data)^ += 1
+	}, &pulls)
+	assert(watch_err == .None)
+	p: Object_Stream_Probe
+	id, start := js.object_get_stream_cancellable(c, b, "item", object_stream_sink, object_stream_done, &p)
+	assert(start == .None)
+	State :: struct { done: bool, count: u64 }
+	read_count :: proc(c: ^nats.Connection, stream: string) -> u64 {
+		s: State
+		_, err := js.stream_info(c, stream, proc(_: ^nats.Connection, info: js.Stream_Info, err: js.Error, data: rawptr) {
+			assert(err == nil)
+			(^State)(data)^ = {true, info.state.consumer_count}
+		}, &s)
+		assert(err == .None && nbio.run_until(&s.done) == nil)
+		return s.count
+	}
+	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+	for read_count(c, stream) != 1 { assert(time.tick_diff(time.tick_now(), deadline) > 0 && !p.result.done) }
+	assert(js.object_cancel(c, id) == .None)
+	object_probe_wait(&p.result, nats.Error.Cancelled)
+	assert(read_count(c, stream) == 1, "cleanup must wait for the create reply")
+	seen := false
+	marker :: "object.cancel.release.CREATE"
+	sid, err := nats.subscribe(c, marker, proc(_: ^nats.Connection, _: nats.Message, data: rawptr) {
+		(^bool)(data)^ = true
+	}, &seen)
+	assert(err == .None)
+	assert(nats.publish(c, marker, nil) == .None)
+	assert(nbio.run_until(&seen) == nil && nats.unsubscribe(c, sid) == .None)
+	deadline = time.tick_add(time.tick_now(), 2 * time.Second)
+	for read_count(c, stream) != 0 { assert(time.tick_diff(time.tick_now(), deadline) > 0) }
+	flush(c)
+	assert(p.completions == 1 && p.calls == 0 && pulls == 0)
+	// The relay holds only the first create reply; verify committed bytes now.
+	p = {total = 7}
+	assert(js.object_get_stream(c, b, "item", object_stream_sink, object_stream_done, &p) == .None)
+	object_probe_wait(&p.result)
+	flush(c)
+	assert(p.offset == 7 && pulls == 1 && nats.unsubscribe(c, watch_sid) == .None)
+	fmt.println("PASS: canceled Get during real consumer CREATE; one completion, no pull or sink, consumer deleted")
 }
 
 object_probe_ttl :: proc(c: ^nats.Connection) {
