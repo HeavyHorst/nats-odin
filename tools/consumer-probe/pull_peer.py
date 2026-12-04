@@ -19,6 +19,7 @@ def serve(conn, session, seen):
     ordered_consumers = {}
     stale = None
     count_sid = None
+    next_wait_pull = None
     rejected_at = None
     with conn.makefile("rb") as stream:
         for line in stream:
@@ -38,6 +39,20 @@ def serve(conn, session, seen):
                 assert stream.read(2) == b"\r\n" and count_sid is not None
                 assert seen["COUNT"] == 1
                 conn.sendall(f"MSG test {count_sid} $JS.ACK.WIRE.COUNT.1.4.4.1.0 1\r\nd\r\n".encode())
+                continue
+            if args[0] in ("next.wait.a", "next.wait.b"):
+                assert args[1:] == ["0"] and stream.read(2) == b"\r\n"
+                assert next_wait_pull is not None
+                name, consumer, sid = next_wait_pull
+                key = (consumer if name == "WIRE" else name) + "_RELEASE"
+                seen[key] += 1
+                seq = seen[key]
+                body = "ab"[seq - 1]
+                assert args[0] == f"next.wait.{body}"
+                ack = f"$JS.ACK.{name}.{consumer}.1.{seq}.{seq}.1.0"
+                conn.sendall(f"MSG test {sid} {ack} 1\r\n{body}\r\n".encode())
+                if seq == 2:
+                    next_wait_pull = None
                 continue
             if args == ["ordered.unread", "0"]:
                 assert stream.read(2) == b"\r\n"
@@ -91,7 +106,7 @@ def serve(conn, session, seen):
                                 assert config["opt_start_seq"] == (2 if attempt == 1 else 7)
                                 assert (seen["OP_UNREAD"], seen["OP_ORDERED_DELETE"]) == (attempt - 1, attempt - 1)
                             else:
-                                assert attempt == 1 and name in ("OP_ABORT", "OP_STOP", "OP_CLOSE")
+                                assert attempt == 1 and name in ("OP_ABORT", "OP_STOP", "OP_CLOSE", "OP_NEXT_WAIT")
                                 assert config["deliver_policy"] == "by_start_sequence" and config["opt_start_seq"] == 1
                         else:
                             assert name in ("O_LEAD", "O_LAST", "O_NEW") or (name in ("O_DRAIN", "O_OTHER") and attempt == 1)
@@ -101,6 +116,16 @@ def serve(conn, session, seen):
                         ordered_consumers[name] = consumer
                         data = json.dumps(response).encode()
                 conn.sendall(f"MSG {inbox} {sid} {len(data)}\r\n".encode() + data + b"\r\n")
+                continue
+            if (subject == "$JS.API.CONSUMER.MSG.NEXT.WIRE.NEXT_WAIT" or
+                    subject.startswith("$JS.API.CONSUMER.MSG.NEXT.OP_NEXT_WAIT.")):
+                name, consumer = subject.split(".")[-2:]
+                key = (consumer if name == "WIRE" else name) + "_PULL"
+                seen[key] += 1
+                assert session == 1 and seen[key] == 1 and next_wait_pull is None
+                assert request["batch"] == 3 and request["expires"] == 5_000_000_000
+                assert name == "WIRE" or consumer == ordered_consumers[name]
+                next_wait_pull = name, consumer, subs[inbox]
                 continue
             if subject.startswith("$JS.API.CONSUMER.MSG.NEXT.ORDERED."):
                 seen["ORDERED_PULL"] += 1
@@ -403,6 +428,8 @@ if __name__ == "__main__":
                     "OP_GAP": 2, "OP_GAP_PULL": 2, "OP_GAP_DELETE": 2,
                     "OP_ABORT": 1, "OP_ABORT_DELETE": 1, "OP_STOP": 1, "OP_STOP_PULL": 1, "OP_STOP_DELETE": 1,
                     "OP_BAD": 1, "OP_BAD_DELETE": 1, "OP_CLOSE": 1, "OP_CLOSE_PULL": 1,
+                    "NEXT_WAIT_PULL": 1, "NEXT_WAIT_RELEASE": 2,
+                    "OP_NEXT_WAIT": 1, "OP_NEXT_WAIT_PULL": 1, "OP_NEXT_WAIT_RELEASE": 2, "OP_NEXT_WAIT_DELETE": 1,
                     "RESTART": 4, "WAIT_STOP": 1, "WAIT_DRAIN": 1,
                     "PIN": 2, "STOP": 1, "TERMINAL": 1, "RECONNECT": 2, "CLOSE": 1, "CLOSED": 1}, seen
-    print("PASS: refill credits, MaxWaiting backoff/cancellation, pin and heartbeat recovery, leadership status frames, ordered CREATE boundaries, persistent Ordered prefetch/recovery, byte budgets and last-per-subject, callback teardown, reconnect, reset cap and shutdown")
+    print("PASS: refill credits, MaxWaiting backoff/cancellation, pin and heartbeat recovery, leadership status frames, ordered CREATE boundaries, persistent Ordered prefetch/recovery, byte budgets and last-per-subject, per-Next wait, callback teardown, reconnect, reset cap and shutdown")

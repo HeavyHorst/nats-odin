@@ -80,10 +80,13 @@ messages_start_prefetch :: proc(it: ^Messages, options: Messages_Options, expire
 // delivered inline. Only one Next may be pending; the callback may request
 // another. Optional pull parameters are used only for the first (lazy) start;
 // use messages_start for custom prefetch counts and refill thresholds.
+// A positive max_wait limits this Next only; Timeout leaves prefetch running.
+// Zero waits indefinitely for a message or iterator termination.
 messages_next :: proc(it: ^Messages, handler: Messages_Handler, data: rawptr = nil,
 	expires := time.Second, timeout := DEFAULT_TIMEOUT, idle_heartbeat: time.Duration = 0,
-	max_bytes: i64 = 0, priority: Pull_Priority = {}, stop_on_disconnect := false) -> nats.Error {
-	if it == nil || handler == nil { return .Invalid_Argument }
+	max_bytes: i64 = 0, priority: Pull_Priority = {}, stop_on_disconnect := false,
+	max_wait: time.Duration = 0) -> nats.Error {
+	if it == nil || handler == nil || max_wait < 0 { return .Invalid_Argument }
 	if it.closed { return .Invalid_State }
 	if it.state == nil {
 		err := messages_start(it, {max_bytes = max_bytes, priority = priority, stop_on_disconnect = stop_on_disconnect},
@@ -93,8 +96,45 @@ messages_next :: proc(it: ^Messages, handler: Messages_Handler, data: rawptr = n
 	p := it.state
 	if p.handler != nil { return .Invalid_State }
 	p.handler, p.data = handler, data
+	if max_wait > 0 && p.count == 0 {
+		p.next_deadline = time.tick_add(time.tick_now(), max_wait)
+		messages_schedule_next_timeout(p, max_wait)
+	}
 	messages_drive(p)
 	return .None
+}
+
+@(private)
+messages_schedule_next_timeout :: proc(p: ^Messages_State, delay: time.Duration) {
+	// nbio may add the delay to an absolute clock. Schedule long waits in
+	// slices and keep next_deadline as the source of truth.
+	delay := min(delay, 24 * time.Hour)
+	when ODIN_OS == .Linux {
+		delay += clamp(time.diff(nbio.now(), time.now()), 1 - delay, max(time.Duration) - delay)
+	}
+	p.next_timer = nbio.timeout_poly(delay, p, proc(_: ^nbio.Operation, p: ^Messages_State) {
+		p.next_timer = nil
+		if remaining := time.tick_diff(time.tick_now(), p.next_deadline); remaining > 0 {
+			messages_schedule_next_timeout(p, remaining)
+			return
+		}
+		messages_expire_next(p)
+	})
+}
+
+@(private)
+messages_expire_next :: proc(p: ^Messages_State) {
+	messages_cancel_next_timeout(p)
+	handler, data := p.handler, p.data
+	p.handler, p.data = nil, nil
+	handler(p.c, {}, nats.Error.Timeout, data)
+}
+
+@(private)
+messages_cancel_next_timeout :: proc(p: ^Messages_State) {
+	if p.next_timer == nil { return }
+	nbio.remove(p.next_timer)
+	p.next_timer = nil
 }
 
 // Stop immediately, discard buffered messages, and cancel a pending Next.
@@ -144,6 +184,8 @@ messages_drain :: proc(it: ^Messages) -> nats.Error {
 	cancelling, byte_rejected: bool,
 	handler: Messages_Handler,
 	data: rawptr,
+	next_timer: ^nbio.Operation,
+	next_deadline: time.Tick,
 	close_waiter, reconnect_waiter: nats.Connection_Waiter,
 	waiting, busy, ended, discard, byte_blocked: bool,
 	err: Error, // Terminal if ended; otherwise an ordered reset waiting for the queue to empty.
@@ -350,6 +392,12 @@ messages_drive :: proc(p: ^Messages_State) {
 			}
 		}
 		if p.count > 0 && (p.discard || p.handler != nil) {
+			// A receive completion can run before a due timer. Keep the
+			// entry for the next call rather than delivering past the deadline.
+			if !p.discard && p.next_timer != nil && time.tick_diff(time.tick_now(), p.next_deadline) <= 0 {
+				messages_expire_next(p)
+				continue
+			}
 			entry := p.queue[p.head]
 			p.queue[p.head] = {}
 			p.head = (p.head + 1) % len(p.queue)
@@ -357,6 +405,7 @@ messages_drive :: proc(p: ^Messages_State) {
 			p.queued_bytes -= entry.size
 			p.byte_blocked = false
 			if !p.discard {
+				messages_cancel_next_timeout(p)
 				handler, data := p.handler, p.data
 				p.handler, p.data = nil, nil
 				handler(p.c, entry.msg, nil, data)
@@ -430,6 +479,7 @@ messages_detach :: proc(p: ^Messages_State) {
 
 @(private)
 messages_free :: proc(p: ^Messages_State) {
+	messages_cancel_next_timeout(p)
 	nats.remove_connection_waiter(p.c, &p.close_waiter)
 	if p.waiting { nats.remove_connection_waiter(p.c, &p.reconnect_waiter) }
 	delete(p.queue, p.allocator)

@@ -200,6 +200,8 @@ wire :: proc(c: ^nats.Connection) {
 	wire_ordered_leadership(c)
 	wire_ordered_bytes(c)
 	wire_ordered_messages(c)
+	wire_next_wait(c, false)
+	wire_next_wait(c, true)
 
 	r = {}
 	_, err = js.ordered_fetch_no_wait(c, "CAP", 1, fail_message, proc(_: ^nats.Connection, result: js.Fetch_Result, data: rawptr) {

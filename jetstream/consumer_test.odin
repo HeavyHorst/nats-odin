@@ -64,6 +64,61 @@ test_messages_waiting_deadline_during_close :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_messages_stop_and_drain_cancel_next_timer :: proc(t: ^testing.T) {
+	assert(nbio.acquire_thread_event_loop() == nil)
+	defer nbio.release_thread_event_loop()
+	Result :: struct { calls: int, err: Error }
+	for drain in ([2]bool{true, false}) {
+		r: Result
+		c := nats.Connection{state = .Reconnecting}
+		it := Messages{connection = &c}
+		it.state = new_clone(Messages_State{it = &it, c = &c, allocator = context.allocator})
+		assert(messages_next(&it, proc(_: ^nats.Connection, _: nats.Message, err: Error, data: rawptr) {
+			r := (^Result)(data)
+			r.calls += 1
+			r.err = err
+		}, &r, max_wait = max(time.Duration)) == .None)
+		// Submit the timer before cancellation; the largest delay must not
+		// overflow nbio's absolute timer or complete this Next immediately.
+		assert(nbio.tick(time.Millisecond) == nil)
+		testing.expect(t, r.calls == 0)
+		assert((messages_drain(&it) if drain else messages_stop(&it)) == .None)
+		assert(nbio.run() == nil)
+		testing.expect(t, r.calls == 1 && r.err == Error(nats.Error.Cancelled) && it.closed)
+	}
+}
+
+@(test)
+test_messages_next_deadline_precedes_late_delivery :: proc(t: ^testing.T) {
+	assert(nbio.acquire_thread_event_loop() == nil)
+	defer nbio.release_thread_event_loop()
+	Result :: struct { calls: int, err: Error, saw_message: bool }
+	r: Result
+	c := nats.Connection{state = .Reconnecting}
+	it := Messages{connection = &c}
+	p := new_clone(Messages_State{it = &it, c = &c, allocator = context.allocator,
+		queue = make([]Messages_Entry, 1)})
+	it.state = p
+	handler: Messages_Handler = proc(_: ^nats.Connection, msg: nats.Message, err: Error, data: rawptr) {
+		r := (^Result)(data)
+		r.calls += 1
+		r.err = err
+		r.saw_message = msg.subject == "late"
+	}
+	assert(messages_next(&it, handler, &r, max_wait = time.Millisecond) == .None)
+	// Let the deadline pass, but drive the queued delivery before polling timers.
+	time.sleep(2 * time.Millisecond)
+	p.queue[0].msg.subject = strings.clone("late")
+	p.count = 1
+	messages_drive(p)
+	testing.expect(t, r.calls == 1 && r.err == Error(nats.Error.Timeout) && !r.saw_message)
+	assert(messages_next(&it, handler, &r, max_wait = time.Nanosecond) == .None)
+	testing.expect(t, r.calls == 2 && r.err == nil && r.saw_message)
+	assert(messages_stop(&it) == .None && nbio.run() == nil)
+	testing.expect(t, r.calls == 2)
+}
+
+@(test)
 test_ordered_retry_send_reentrant_teardown :: proc(t: ^testing.T) {
 	assert(nbio.acquire_thread_event_loop() == nil)
 	defer nbio.release_thread_event_loop()

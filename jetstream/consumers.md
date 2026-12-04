@@ -45,7 +45,10 @@ its pull options are used only on that first call.
   existing behavior.
 - Next borrows one delivery and may call back inline if a message is already
   buffered. Only one Next may be pending, and its callback may queue another.
-  The pull timeout is per round; use one-shot `next` for a bounded wait.
+  `max_wait` bounds this Next without stopping prefetch. When that wait expires,
+  the callback gets `nats.Error.Timeout` and can call Next again. The default
+  `max_wait = 0` waits until delivery or iterator termination. The pull timeout
+  still applies per round, and an Ordered recovery timeout can end the iterator.
 - `messages_stop` detaches the pulls, discards the queue, and cancels a pending
   Next. `messages_drain` detaches pulls but preserves buffered messages; read
   through the final error to finish draining. The terminal callback runs
@@ -139,8 +142,9 @@ retention and filters.
 
 - Count and optional wire-byte limits, low-water thresholds, one active pull,
   and the one-pending-Next rule are the same as for ordinary `Messages`.
-  `timeout` applies to CREATE, each pull, and a bounded recreation attempt
-  window, not to how long Next waits. `max_reset_attempts` also applies.
+  `timeout` applies to CREATE, each pull, and the recreation window. Use
+  `max_wait` on Next to bound that call, including while recovery is in progress.
+  `max_reset_attempts` still controls recreation attempts.
 - The supported starts are `By_Start_Sequence`, `All`, and `By_Start_Time`.
   `Last` and `New` can move if the first CREATE reply is lost;
   `Last_Per_Subject` cannot be reconstructed from a stream revision. This
