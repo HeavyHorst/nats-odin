@@ -6,8 +6,8 @@ import sys
 import time
 
 
-def status_frame(inbox, sid, code, description):
-    header = f"NATS/1.0 {code} {description}\r\n\r\n".encode()
+def status_frame(inbox, sid, code, description, fields=""):
+    header = f"NATS/1.0 {code} {description}\r\n{fields}\r\n".encode()
     return f"HMSG {inbox} {sid} {len(header)} {len(header)}\r\n".encode() + header + b"\r\n"
 
 
@@ -48,7 +48,7 @@ def serve(conn, session, seen):
                 else:
                     seen[name] += 1
                     attempt = seen[name]
-                    assert attempt <= 2
+                    assert attempt <= (4 if name == "O_BYTES" else 2)
                     if name == "CAP":
                         data = b'{"error":{"code":503,"err_code":10008,"description":"temporarily unavailable"}}'
                     else:
@@ -56,6 +56,9 @@ def serve(conn, session, seen):
                         response = {"stream_name": name, "name": consumer}
                         if name == "ORDERED":
                             assert config["opt_start_seq"] == attempt
+                        elif name == "O_BYTES":
+                            assert config["deliver_policy"] == "by_start_sequence"
+                            assert config["opt_start_seq"] == (1 if attempt <= 2 else 5)
                         elif name.startswith("O_LPS"):
                             assert attempt == 1 or name == "O_LPS_EARLY"
                             assert config["deliver_policy"] == "last_per_subject" and config["filter_subject"] == ">"
@@ -90,6 +93,23 @@ def serve(conn, session, seen):
                 def ordered_delivery(revision, sequence, body):
                     ack = f"$JS.ACK.{name}.{consumer}.1.{revision}.{sequence}.1.0"
                     return f"MSG test {sid} {ack} 1\r\n{body}\r\n".encode()
+
+                if name == "O_BYTES":
+                    assert len(consumer) == 32
+                    size = len(f"test$JS.ACK.{name}.{consumer}.1.4.1.1.0a")
+                    assert request["batch"] == (2 if attempt == 3 else 3)
+                    assert request.get("no_wait", False) == (attempt in (1, 4))
+                    if attempt == 2:
+                        assert request["max_bytes"] == 2 * size - 1
+                        conn.sendall(ordered_delivery(4, 1, "a") + status_frame(inbox, sid, 409, "Consumer Deleted"))
+                    elif attempt == 3:
+                        assert request["max_bytes"] == size - 1
+                        conn.sendall(status_frame(inbox, sid, 409, "Message Size Exceeds MaxBytes",
+                                                  f"Nats-Pending-Messages: 2\r\nNats-Pending-Bytes: {size - 1}\r\n"))
+                    else:
+                        assert request["max_bytes"] == size
+                        conn.sendall(ordered_delivery(4, 1, "a") if attempt == 1 else ordered_delivery(7, 1, "b"))
+                    continue
 
                 assert request["batch"] == (1 if name == "O_LEAD" and attempt == 2 else 2)
                 if name == "O_LEAD" and attempt == 2:
@@ -220,6 +240,7 @@ if __name__ == "__main__":
                     "O_LPS": 1, "O_LPS_PULL": 1, "O_LPS_RESET": 1, "O_LPS_RESET_PULL": 1,
                     "O_LPS_DELETED": 1, "O_LPS_DELETED_PULL": 1,
                     "O_LPS_EARLY": 2, "O_LPS_EARLY_PULL": 2,
+                    "O_BYTES": 4, "O_BYTES_PULL": 4,
                     "RESTART": 4, "WAIT_STOP": 1, "WAIT_DRAIN": 1,
                     "PIN": 2, "STOP": 1, "TERMINAL": 1, "RECONNECT": 2, "CLOSE": 1, "CLOSED": 1}, seen
-    print("PASS: refill credits, MaxWaiting backoff/cancellation, pin and heartbeat recovery, leadership status frames, ordered CREATE boundaries and last-per-subject, callback teardown, reconnect, reset cap and shutdown")
+    print("PASS: refill credits, MaxWaiting backoff/cancellation, pin and heartbeat recovery, leadership status frames, ordered CREATE boundaries, byte budgets and last-per-subject, callback teardown, reconnect, reset cap and shutdown")

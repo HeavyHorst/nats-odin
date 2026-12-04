@@ -281,10 +281,14 @@ to get the first matching stream in broker order.
 Use `ordered_consume` for a continuous, ACK-free pull with a temporary broker
 consumer. Use `ordered_fetch` for one batch (`batch = 1` for one message), or
 `ordered_fetch_no_wait` to take only available messages. Both one-shot calls
-report the number of messages delivered to the callback: `.Filled` for a full
-batch, `.Exhausted` for broker-confirmed completion short of the batch size,
-or `.Failed` for an error. One timeout covers their consumer creation, pulls,
-and recovery. `ordered_consume` reports only an error on completion. It
+report the number of messages delivered to the callback. Set `max_bytes` on
+these calls or the equivalent cursor Fetch calls to limit broker delivery by
+wire bytes as well as count. Recovery uses the remaining byte and count budgets.
+Completion is `.Filled` when either limit is reached, `.Exhausted` when the
+broker ends the pull short of both limits, or `.Failed` for an error.
+Existing calls can omit `max_bytes`; explicitly typed procedure values need
+the new signature. One timeout covers consumer creation, pulls, and recovery.
+`ordered_consume` reports only an error on completion. It
 normally starts a fresh timeout for each pull; during recovery the first pull
 shares the recovery deadline. All three calls return an `Ordered_ID` for
 `ordered_stop`. Cleanup is best-effort: on completion the client attempts to

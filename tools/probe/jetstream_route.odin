@@ -307,7 +307,55 @@ route_pull :: proc(c, owner: ^nats.Connection, route: js.Route, imported, ack_v2
 			}, &empty, timeout = 500 * time.Millisecond, route = route)
 		assert(err == .None && nbio.run_until(&empty.done) == nil)
 		fmt.println("Imported batch with a headerless empty delivery:", empty.seen, "of 2 messages")
+		js_send(owner, "does-not-fit", 7)
+		route_ordered_bytes(c, route)
 	}
+}
+
+route_ordered_bytes :: proc(c: ^nats.Connection, route: js.Route) {
+	Round :: struct {
+		done: bool,
+		first: u64,
+		end: js.Fetch_End,
+		want, seen: int,
+		sizes: [3]i64,
+	}
+	on_message := proc(_: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		r := (^Round)(data)
+		meta, ok := js.message_metadata(msg)
+		assert(ok && r.seen < r.want && meta.revision == r.first + u64(r.seen))
+		expected := [3]string{"", "after-empty", "does-not-fit"}
+		assert(msg.subject == JS_Subject && string(msg.data) == expected[meta.revision - 5])
+		assert(meta.revision != 5 || msg.headers == "") // The import may close this empty reply mapping.
+		r.sizes[r.seen] = i64(len(msg.subject) + len(msg.reply) + len(msg.headers) + len(msg.data))
+		r.seen += 1
+	}
+	on_done := proc(_: ^nats.Connection, result: js.Fetch_Result, data: rawptr) {
+		r := (^Round)(data)
+		assert(!r.done && result.error == nil && result.end == r.end && result.received == r.want && r.seen == r.want,
+			fmt.tprintf("imported Ordered fetch: %v, saw %d of %d", result, r.seen, r.want))
+		r.done = true
+	}
+	initial := js.Ordered_Cursor{connection = c, stream = JS_Stream, route = route, options = {start_sequence = 5}}
+	cursor := initial
+	r := Round{first = 5, end = .Filled, want = 3}
+	_, err := js.ordered_cursor_fetch_no_wait(&cursor, 3, on_message, on_done, &r)
+	assert(err == .None && nbio.run_until(&r.done) == nil && r.done)
+	budget := r.sizes[0] + r.sizes[1] + r.sizes[2] - 1
+	last_size := r.sizes[2]
+
+	// The positive budget covers two single-message service-import rounds.
+	// Only the third round is one byte short, so it must leave revision 7 pending.
+	cursor = initial
+	r = {first = 5, end = .Exhausted, want = 2}
+	_, err = js.ordered_cursor_fetch_no_wait(&cursor, 3, on_message, on_done, &r, max_bytes = budget)
+	assert(err == .None && nbio.run_until(&r.done) == nil && r.done)
+	assert(cursor.revision == 6 && cursor.pending == 0)
+	r = {first = 7, end = .Filled, want = 1}
+	_, err = js.ordered_cursor_fetch_no_wait(&cursor, 3, on_message, on_done, &r, max_bytes = last_size)
+	assert(err == .None && nbio.run_until(&r.done) == nil && r.done)
+	assert(cursor.revision == 7 && cursor.pending == 0)
+	fmt.println("PASS: Ordered byte budget spans multiple single-message service-import rounds")
 }
 
 route_bucket_listing :: proc(c: ^nats.Connection, remote: js.Route) {

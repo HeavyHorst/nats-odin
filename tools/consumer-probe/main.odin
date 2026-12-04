@@ -200,6 +200,7 @@ main :: proc() {
 	assert(err == .None); wait(&r); assert(r.count == 2)
 	broker_prefetch(&c)
 	broker_ordered_cursor(&c)
+	broker_ordered_bytes(&c)
 	priority(&c)
 	r = {}
 	_, err = js.consumer_create(&c, "CP_GO", {name = "QUOTA"}, consumer, &r)

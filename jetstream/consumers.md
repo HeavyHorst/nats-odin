@@ -108,6 +108,15 @@ no persistent ordered `Messages` prefetch iterator. `Ordered_Cursor` rejects
 `Last_Per_Subject`, since resuming by stream sequence cannot preserve the
 initial per-subject selection.
 
+Both standalone and cursor Fetch variants accept `max_bytes` alongside
+`batch` (still capped at `MAX_BATCH`). Zero means count-only. A positive
+budget uses the same broker wire-byte accounting and NATS Server 2.11.9
+support floor as ordinary `fetch`. Recreating the consumer resumes at the
+last delivered position with the remaining count and bytes, not a fresh
+budget. An exact count or byte fill reports `Filled`. If the next message
+won't fit, the broker leaves it pending and the fetch reports `Exhausted`;
+a later cursor fetch with a larger budget can still read it.
+
 `message_metadata` parses either broker ACK-subject format and returns stream,
 consumer, domain, delivery count, both sequences, Unix timestamp and pending
 count. Its strings borrow the ACK subject. Unsigned overflow is rejected.
@@ -125,10 +134,11 @@ ACK metadata, including full-width sequence numbers and invalid overflow.
 The broker probe checks allocation cleanup, configuration in both directions,
 headers-only multi-filter delivery, ACK progress, termination advisories,
 StopAfter, byte budgets, round drain, pin reuse/Unpin, overflow thresholds,
-disconnect opt-out, iterator prefetch/refill/drain and ordered cursor reuse.
+disconnect opt-out, iterator prefetch/refill/drain, and ordered cursor reuse
+with exact fills and one-byte-short budgets before and after reconnect.
 `bash tools/consumer-probe/verify-wire.sh` additionally checks pull sizes and
 thresholds, one-shot vs. continuous heartbeat behavior, late replies, iterator
 cancellation, MaxWaiting backoff after reentrant restart, reconnect, final
-close and the ordered recreation cap against a scripted peer. The existing
-JetStream suite also covers push binding, flow
-control, ACK variants and ordered restart recovery.
+close, and ordered recreation limits and remaining budgets against a scripted
+peer. The existing JetStream suite also covers push binding, flow control, ACK
+variants and ordered restart recovery.
