@@ -24,6 +24,85 @@ func main() {
 	defer c.Close()
 	js := must(jetstream.New(c))
 	switch os.Args[2] {
+	case "topology-origin":
+		for _, name := range []string{"REMOTE", "REMOTE_SOURCE", "REMOTE_MIRROR"} {
+			kv := must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: name, Storage: jetstream.MemoryStorage, History: 4}))
+			must(kv.Put(ctx, "seed", []byte{21}))
+			must(kv.Put(ctx, "marker", []byte{22}))
+			if err := kv.Delete(ctx, "marker"); err != nil {
+				log.Fatal(err)
+			}
+		}
+	case "topology-external-go":
+		// In the account fixture REMOTE_SOURCE exercises Go's same-name
+		// external source with no namespace transform on the wire.
+		origin := jetstream.StreamSource{Name: "REMOTE_SOURCE"}
+		if os.Args[3] == "account" {
+			origin.External = &jetstream.ExternalStream{APIPrefix: "ORIGIN.API", DeliverPrefix: "deliver.kv"}
+		} else {
+			origin.Domain = "HUB"
+		}
+		must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "REMOTE_SOURCE", Storage: jetstream.MemoryStorage, Sources: []*jetstream.StreamSource{&origin}}))
+		mirror := jetstream.StreamSource{Name: "REMOTE_MIRROR", Domain: origin.Domain, External: origin.External}
+		must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "GO_EXTERNAL_MIRROR", Storage: jetstream.MemoryStorage, Mirror: &mirror}))
+	case "topology-origin-verify":
+		kv := must(js.KeyValue(ctx, "REMOTE"))
+		if entry := must(kv.Get(ctx, "marker")); !bytes.Equal(entry.Value(), []byte{23}) || entry.Revision() != 4 {
+			log.Fatalf("origin marker after Odin Create: %v", entry)
+		}
+		if entry := must(kv.Get(ctx, "chained")); !bytes.Equal(entry.Value(), []byte{26}) || entry.Revision() != 5 {
+			log.Fatalf("origin after Odin chain write: %v", entry)
+		}
+		if _, err := kv.Get(ctx, "local"); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			log.Fatalf("source unexpectedly wrote back to origin: %v", err)
+		}
+		fmt.Println("PASS: Go verified Odin external mirror CAS and source-local writes")
+	case "topology-target-verify":
+		// Watch addresses this mirror specifically. Go Direct Get can be
+		// answered by the transformed chain's replica of the same revision.
+		mirror := must(js.KeyValue(ctx, "REMOTE"))
+		watch := must(mirror.Watch(ctx, "marker"))
+		defer watch.Stop()
+		select {
+		case e := <-watch.Updates():
+			if e == nil || e.Revision() != 4 || !bytes.Equal(e.Value(), []byte{23}) {
+				log.Fatalf("Odin external mirror: %v", e)
+			}
+		case <-ctx.Done():
+			log.Fatal(ctx.Err())
+		}
+		source := must(js.KeyValue(ctx, "ODIN_EXTERNAL_SOURCE"))
+		if e := must(source.Get(ctx, "local")); !bytes.Equal(e.Value(), []byte{24}) {
+			log.Fatalf("Odin external source: %v", e)
+		}
+		fmt.Println("PASS: Go watched Odin-created external mirror and read external source")
+	case "topology-local-go":
+		origin := must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "GO_TOPO_ORIGIN", Storage: jetstream.MemoryStorage, History: 4}))
+		must(origin.Put(ctx, "one.first", []byte{31}))
+		must(origin.Put(ctx, "two.next.deep", []byte{32}))
+		must(origin.Put(ctx, "outside", []byte{33}))
+		must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "GO_TOPO_MIRROR", Storage: jetstream.MemoryStorage, History: 4,
+			Mirror: &jetstream.StreamSource{Name: "GO_TOPO_ORIGIN", SubjectTransforms: []jetstream.SubjectTransformConfig{
+				{Source: "$KV.GO_TOPO_ORIGIN.one.*", Destination: "$KV.GO_TOPO_MIRROR.one.$1"},
+				{Source: "$KV.GO_TOPO_ORIGIN.two.>", Destination: "$KV.GO_TOPO_MIRROR.two.>"},
+			}},
+		}))
+	case "topology-local-verify":
+		for bucket, value := range map[string]byte{"GO_TOPO_ORIGIN": 34, "GO_TOPO_MIRROR": 34, "ODIN_GO_TRANSFORM": 34} {
+			kv := must(js.KeyValue(ctx, bucket))
+			for {
+				entry, err := kv.Get(ctx, "one.first")
+				if err == nil && bytes.Equal(entry.Value(), []byte{value}) {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					log.Fatalf("%s did not replicate Odin write: %v %v", bucket, entry, err)
+				case <-time.After(15 * time.Millisecond):
+				}
+			}
+		}
+		fmt.Println("PASS: Go opened and read Odin's transformed mirror; Odin wrote through Go's transformed mirror")
 	case "parity-setup":
 		// Go's defaults leave both broker limits uncapped; Odin's default
 		// max value size is bounded, so use a Go-created bucket for this case.

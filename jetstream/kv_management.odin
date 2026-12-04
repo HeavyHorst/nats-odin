@@ -74,11 +74,11 @@ bucket_config_wire :: proc(config: Bucket_Config) -> Stream_Config_Wire {
 }
 
 @(private)
-bucket_create_payload :: proc(options: Stream_Config_Wire, name: string) -> ([]byte, json.Marshal_Error) {
+bucket_create_payload :: proc(options: Stream_Config_Wire, name: string, mirror := false) -> ([]byte, json.Marshal_Error) {
 	wire := options
 	name_buf, subject_buf: [256]byte
 	wire.name = fmt.bprintf(name_buf[:], "KV_%s", name)
-	if wire.mirror == nil { wire.subjects = {fmt.bprintf(subject_buf[:], "$KV.%s.>", name)} }
+	if !mirror { wire.subjects = {fmt.bprintf(subject_buf[:], "$KV.%s.>", name)} }
 	if wire.num_replicas == nil { wire.num_replicas = 1 }
 	if wire.max_age > 0 { wire.duplicate_window = min(wire.max_age, 2 * time.Minute) }
 	wire.discard, wire.allow_rollup_hdrs, wire.deny_delete, wire.allow_direct = "new", true, true, true
@@ -181,20 +181,22 @@ on_bucket_management_info :: proc(c: ^nats.Connection, msg: nats.Message, err: n
 		fail_bucket_management(c, p, Client_Error.Invalid_Response)
 		return
 	}
-	if _, valid := bucket_from_info(info, p.target.name, p.target.name_len); !valid {
+	bucket, valid := bucket_from_info(info, p.target.name, p.target.name_len)
+	if !valid {
 		fail_bucket_management(c, p, KV_Error.Bad_Bucket)
 		return
 	}
 	if info.config.mirror != nil || len(info.config.sources) != 0 {
+		bucket.route = p.target.route
 		p.info = info
 		p.body = slice.clone(msg.data, allocator)
-		if start_err := check_kv_origins(c, info.config.mirror, info.config.sources, p.deadline,
-			proc(c: ^nats.Connection, err: Error, data: rawptr) {
+		if start_err := check_kv_origins(c, bucket, {info.config.mirror, info.config.sources}, p.deadline,
+			proc(c: ^nats.Connection, _: Bucket, _: KV_Topology, err: Error, data: rawptr) {
 				p := (^Bucket_Management)(data)
 				defer free_bucket_management(p)
 				if err != nil { fail_bucket_management(c, p, err); return }
 				finish_bucket_management_info(c, p, p.info, p.body)
-			}, p, p.target.route); start_err != .None { fail_bucket_management(c, p, start_err) }
+			}, p); start_err != nil { fail_bucket_management(c, p, start_err) }
 		else { handed_off = true }
 		return
 	}

@@ -4,15 +4,109 @@ import js "../../jetstream"
 import "../../nats"
 import "core:fmt"
 import "core:nbio"
+import "core:net"
 import "core:slice"
 import "core:strings"
 import "core:time"
+
+kv_topology_go :: proc(c: ^nats.Connection) {
+	r: KV_Result
+	assert(js.bucket_open(c, "GO_TOPO_MIRROR", kv_opened, &r) == .None)
+	kv_wait(&r)
+	kv_wait_visible(c, r.bucket, "one.first", {31})
+	kv_wait_visible(c, r.bucket, "two.next.deep", {32})
+	kv_check(c, r.bucket, "outside", err = js.KV_Error.Key_Not_Found)
+	kv_scan_put(c, r.bucket, "one.first", 34)
+	r = {}
+	assert(js.bucket_create(c, {name = "ODIN_GO_TRANSFORM", storage = .Memory,
+		mirror = js.KV_Origin{bucket = "GO_TOPO_ORIGIN", rewrite_subjects = true}}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	kv_wait_visible(c, r.bucket, "one.first", {34})
+	fmt.println("PASS: Odin opened and wrote through Go's multi-transform mirror")
+}
+
+kv_topology_external :: proc(endpoint: net.Endpoint, account: bool) {
+	c: nats.Connection
+	auth: nats.Auth
+	if account { auth = nats.User_Password{"target", "test"} }
+	connect(&c, endpoint, auth = auth)
+	defer close(&c)
+	r: KV_Result
+	for name in ([2]string{"REMOTE_SOURCE", "GO_EXTERNAL_MIRROR"}) {
+		r = {}
+		assert(js.bucket_open(&c, name, kv_opened, &r) == .None)
+		kv_wait(&r)
+		kv_wait_visible(&c, r.bucket, "seed", {21})
+	}
+	remote := js.KV_Origin{bucket = "REMOTE"}
+	if account { remote.external = js.Stream_External{api = "ORIGIN.API", deliver = "deliver.kv"} }
+	else { remote.domain = "HUB" }
+	r = {}
+	assert(js.bucket_create(&c, {name = "REMOTE", storage = .Memory, history = 4, mirror = remote}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	mirror := r.bucket
+	kv_wait_visible(&c, mirror, "seed", {21})
+	r = {}
+	assert(js.create(&c, mirror, "marker", {23}, kv_written, &r) == .None)
+	kv_wait(&r)
+	assert(r.revision == 4)
+	kv_wait_visible(&c, mirror, "marker", {23})
+	r = {}
+	assert(js.bucket_create(&c, {name = "ODIN_REMOTE_CHAIN", storage = .Memory,
+		mirror = js.KV_Origin{bucket = "REMOTE", rewrite_subjects = true}}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	chain := r.bucket
+	kv_wait_visible(&c, chain, "marker", {23})
+	kv_scan_put(&c, chain, "chained", 26)
+	kv_wait_visible(&c, mirror, "chained", {26})
+	kv_wait_visible(&c, chain, "chained", {26})
+	r = {}
+	assert(js.bucket_create(&c, {name = "ODIN_EXTERNAL_SOURCE", storage = .Memory,
+		sources = {remote}}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	kv_wait_visible(&c, r.bucket, "marker", {23})
+	kv_scan_put(&c, r.bucket, "local", 24)
+	kv_check(&c, r.bucket, "local", {24})
+	if account { kv_topology_permission(endpoint, &c, remote) }
+	fmt.println("PASS: Go external mirror/source, Odin same-name external mirror CAS, transformed chain and writable external source")
+}
+
+kv_topology_permission :: proc(endpoint: net.Endpoint, admin: ^nats.Connection, origin: js.KV_Origin) {
+	c: nats.Connection
+	connect(&c, endpoint, auth = nats.User_Password{"limited", "test"})
+	defer close(&c)
+	r: KV_Result
+	assert(js.bucket_open(&c, "REMOTE", kv_opened, &r, timeout = 150 * time.Millisecond) == .None)
+	kv_wait(&r, nats.Error.Timeout)
+	assert(nats.last_error(&c) == .Permission_Violation && c.state == .Ready)
+	r = {}
+	assert(js.bucket_create(&c, {name = "FORBIDDEN", storage = .Memory, mirror = origin}, kv_opened, &r,
+		timeout = 150 * time.Millisecond) == .None)
+	kv_wait(&r, nats.Error.Timeout)
+	r = {}
+	assert(js.bucket_open(admin, "FORBIDDEN", kv_opened, &r) == .None)
+	kv_wait(&r, js.KV_Error.Bucket_Not_Found)
+	reader: nats.Connection
+	connect(&reader, endpoint, auth = nats.User_Password{"reader", "test"})
+	defer close(&reader)
+	r = {}
+	assert(js.bucket_open(&reader, "REMOTE", kv_opened, &r) == .None)
+	kv_wait(&r)
+	mirror := r.bucket
+	kv_check(&reader, mirror, "seed", {21})
+	r = {}
+	assert(js.put(&reader, mirror, "local", {25}, kv_written, &r, timeout = 150 * time.Millisecond) == .None)
+	kv_wait(&r, nats.Error.Timeout)
+	assert(nats.last_error(&reader) == .Permission_Violation && reader.state == .Ready)
+	fmt.println("PASS: denied external STREAM.INFO leaves no destination; denied origin publish does not prevent mirror reads")
+}
 
 kv_topology_paths :: proc(c: ^nats.Connection) {
 	r: KV_Result
 	assert(js.bucket_create(c, {name = "TOPO_ORIGIN", storage = .Memory, history = 4}, kv_opened, &r) == .None)
 	kv_wait(&r)
 	origin := r.bucket
+	kv_topology_empty_api(c)
 	kv_scan_put(c, origin, "selected.old", 1)
 	kv_scan_put(c, origin, "unselected", 2)
 	kv_scan_put(c, origin, "selected.new", 3)
@@ -67,19 +161,92 @@ kv_topology_paths :: proc(c: ^nats.Connection) {
 	kv_wait_visible(c, r.bucket, "selected.later", {6})
 	kv_wait_visible(c, r.bucket, "extra.later.deep", {9})
 	fmt.println("PASS: local KV mirror reads, history and origin CAS; two filtered sources survive update")
+	kv_topology_chains(c, origin, mirror, dest)
 	kv_topology_rejections(c)
 
 	listed: KV_Bulk_Result
 	defer { for name in listed.names { delete(name) }; delete(listed.names) }
 	assert(js.bucket_list_names(c, kv_bulk_name, kv_bulk_done, &listed) == .None)
 	kv_bulk_wait(&listed)
-	for name in ([3]string{"TOPO_MIRROR", "TOPO_ORIGIN", "TOPO_SOURCE"}) {
+	for name in ([7]string{"TOPO_MIRROR", "TOPO_ORIGIN", "TOPO_SOURCE", "TOPO_MIRROR_CHAIN", "TOPO_SOURCE_CHAIN", "TOPO_MIRROR_SOURCE", "TOPO_SOURCE_MIRROR"}) {
 		assert(slice.contains(listed.names[:], name), name)
 	}
-	for name in ([4]string{"TOPO_RAW", "TOPO_RENAME", "TOPO_MIRROR_CHAIN", "TOPO_SOURCE_CHAIN"}) {
+	for name in ([4]string{"TOPO_RAW", "TOPO_RENAME", "TOPO_MIRROR_RENAME", "TOPO_WRONG_NAMESPACE"}) {
 		assert(!slice.contains(listed.names[:], name), name)
 	}
 	kv_topology_durable_rejections(c)
+}
+
+kv_topology_empty_api :: proc(c: ^nats.Connection) {
+	// An omitted external is local; an explicit external requires an API
+	// prefix even when the delivery prefix is set.
+	for deliver in ([2]string{"", "deliver.invalid"}) {
+		origin := js.KV_Origin{bucket = "TOPO_ORIGIN", external = js.Stream_External{deliver = deliver}}
+		for config in ([2]js.Bucket_Config{
+			{name = "EMPTY_API_MIRROR", storage = .Memory, mirror = origin},
+			{name = "EMPTY_API_SOURCE", storage = .Memory, sources = {origin}},
+		}) {
+			r: KV_Result
+			assert(js.bucket_create(c, config, kv_opened, &r) == .Invalid_Argument && !r.done)
+			// Use Stream Info, not bucket_open: an invalid stream would fail
+			// KV validation even if the broker had actually created it.
+			_, err := js.stream_info(c, fmt.tprintf("KV_%s", config.name), proc(_: ^nats.Connection, _: js.Stream_Info, err: js.Error, data: rawptr) {
+				api, ok := err.(js.API_Error)
+				assert(ok && api.err_code == 10059, fmt.tprintf("expected stream not found, got %v", err))
+				(^bool)(data)^ = true
+			}, &r.done)
+			assert(err == .None && nbio.run_until(&r.done) == nil && r.done)
+		}
+	}
+	fmt.println("PASS: explicit external origins without an API prefix are rejected before creating streams")
+}
+
+kv_topology_chains :: proc(c: ^nats.Connection, origin, mirror, source: js.Bucket) {
+	r: KV_Result
+	assert(js.bucket_create(c, {name = "TOPO_MIRROR_CHAIN", storage = .Memory, history = 4,
+		mirror = js.KV_Origin{bucket = "TOPO_MIRROR", filter = "selected.*", rewrite_subjects = true}}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	chain := r.bucket
+	kv_wait_visible(c, chain, "selected.new", {4})
+	kv_check(c, chain, "unselected", err = js.KV_Error.Key_Not_Found)
+	assert(kv_check(c, chain, "selected.new", {4}, revision = 5) == 5)
+	r = {}
+	assert(js.update(c, chain, "selected.new", {10}, 4, kv_written, &r) == .None)
+	kv_wait(&r, js.KV_Error.Revision_Mismatch)
+	r = {}
+	assert(js.delete_key(c, origin, "selected.new", kv_written, &r) == .None)
+	kv_wait(&r)
+	r = {}
+	assert(js.create(c, chain, "selected.new", {10}, kv_written, &r) == .None)
+	kv_wait(&r)
+	assert(kv_check(c, origin, "selected.new", {10}) == r.revision)
+	kv_wait_visible(c, mirror, "selected.new", {10})
+	kv_wait_visible(c, chain, "selected.new", {10})
+	scan: KV_Scan_Probe
+	defer kv_scan_reset(&scan)
+	_, err := js.kv_history(c, chain, "selected.new", kv_scan_entry, kv_scan_done, &scan)
+	assert(err == .None)
+	kv_scan_wait(&scan)
+	assert(slice.equal(scan.ops[:], []js.KV_Operation{.Delete, .Put, .Delete, .Put}))
+
+	// Each combination uses the origin's actual stored namespace, even when
+	// the stream name names an untransformed mirror.
+	for config in ([3]js.Bucket_Config{
+		{name = "TOPO_SOURCE_CHAIN", storage = .Memory, sources = {js.KV_Origin{bucket = "TOPO_SOURCE"}}},
+		{name = "TOPO_SOURCE_MIRROR", storage = .Memory, sources = {js.KV_Origin{bucket = "TOPO_MIRROR", filter = "selected.*"}}},
+		{name = "TOPO_MIRROR_SOURCE", storage = .Memory, mirror = js.KV_Origin{bucket = "TOPO_SOURCE", filter = "selected.*"}},
+	}) {
+		r = {}
+		assert(js.bucket_create(c, config, kv_opened, &r) == .None)
+		kv_wait(&r)
+		kv_wait_visible(c, r.bucket, "selected.new", {10})
+		if config.mirror != nil {
+			kv_scan_put(c, r.bucket, "selected.sourced", 11)
+			kv_check(c, source, "selected.sourced", {11})
+			kv_check(c, origin, "selected.sourced", err = js.KV_Error.Key_Not_Found)
+		}
+	}
+	fmt.println("PASS: four chain combinations, transformed mirror history and CAS to the first writable origin")
 }
 
 kv_topology_durable_rejections :: proc(c: ^nats.Connection) {
@@ -122,11 +289,10 @@ kv_topology_rejections :: proc(c: ^nats.Connection) {
 	// A transform must also preserve the key suffix, not just its namespace.
 	kv_topology_raw_create(c, "TOPO_RENAME", `"subjects":["$KV.TOPO_RENAME.>"],"sources":[{"name":"KV_TOPO_ORIGIN","subject_transforms":[{"src":"$KV.TOPO_ORIGIN.selected.*","dest":"$KV.TOPO_RENAME.renamed.$1"}]}]`)
 
-	// The broker allows these chains through its generic API. A mirror's
-	// origin name need not be the namespace written or retained by that origin.
-	kv_topology_raw_create(c, "TOPO_MIRROR_CHAIN", `"mirror":{"name":"KV_TOPO_MIRROR"}`)
-	kv_topology_raw_create(c, "TOPO_SOURCE_CHAIN", `"subjects":["$KV.TOPO_SOURCE_CHAIN.>"],"sources":[{"name":"KV_TOPO_SOURCE","subject_transforms":[{"src":"$KV.TOPO_SOURCE.>","dest":"$KV.TOPO_SOURCE_CHAIN.>"}]}]`)
-	for name in ([4]string{"TOPO_RAW", "TOPO_RENAME", "TOPO_MIRROR_CHAIN", "TOPO_SOURCE_CHAIN"}) {
+	kv_topology_raw_create(c, "TOPO_MIRROR_RENAME", `"mirror":{"name":"KV_TOPO_ORIGIN","subject_transforms":[{"src":"$KV.TOPO_ORIGIN.selected.*","dest":"$KV.TOPO_MIRROR_RENAME.renamed.$1"}]}`)
+	// The stream name of an untransformed mirror is not its stored namespace.
+	kv_topology_raw_create(c, "TOPO_WRONG_NAMESPACE", `"subjects":["$KV.TOPO_WRONG_NAMESPACE.>"],"sources":[{"name":"KV_TOPO_MIRROR","subject_transforms":[{"src":"$KV.TOPO_MIRROR.>","dest":"$KV.TOPO_WRONG_NAMESPACE.>"}]}]`)
+	for name in ([4]string{"TOPO_RAW", "TOPO_RENAME", "TOPO_MIRROR_RENAME", "TOPO_WRONG_NAMESPACE"}) {
 		r: KV_Result
 		assert(js.bucket_open(c, name, kv_opened, &r) == .None)
 		kv_wait(&r, js.KV_Error.Bad_Bucket)
@@ -136,22 +302,14 @@ kv_topology_rejections :: proc(c: ^nats.Connection) {
 		kv_wait(&r, js.KV_Error.Bad_Bucket)
 	}
 
-	// All four outer/inner combinations are rejected before STREAM.CREATE.
-	for origin in ([2]string{"TOPO_MIRROR", "TOPO_SOURCE"}) {
-		for mirror in ([2]bool{true, false}) {
-			name := fmt.tprintf("%s_BAD_%v", origin, mirror)
-			config := js.Bucket_Config{name = name, storage = .Memory}
-			sources := [2]js.KV_Origin{{bucket = "TOPO_ORIGIN"}, {bucket = origin}}
-			if mirror { config.mirror = sources[1] } else { config.sources = sources[:] }
-			r: KV_Result
-			assert(js.bucket_create(c, config, kv_opened, &r) == .None)
-			kv_wait(&r, js.KV_Error.Bad_Bucket)
-			r = {}
-			assert(js.bucket_open(c, name, kv_opened, &r) == .None)
-			kv_wait(&r, js.KV_Error.Bucket_Not_Found)
-		}
-	}
-	fmt.println("PASS: raw untransformed and key-renaming sources, raw topology chains, and chain create preflights")
+	r: KV_Result
+	assert(js.bucket_create(c, {name = "TOPO_BAD_CHILD", storage = .Memory,
+		mirror = js.KV_Origin{bucket = "TOPO_RAW"}}, kv_opened, &r) == .None)
+	kv_wait(&r, js.KV_Error.Bad_Bucket)
+	r = {}
+	assert(js.bucket_open(c, "TOPO_BAD_CHILD", kv_opened, &r) == .None)
+	kv_wait(&r, js.KV_Error.Bucket_Not_Found)
+	fmt.println("PASS: rejects unreadable sources, key renames, invalid chain namespaces and unsafe descendants")
 }
 
 kv_topology_raw_create :: proc(c: ^nats.Connection, bucket, topology: string) {

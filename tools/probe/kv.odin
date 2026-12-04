@@ -66,12 +66,14 @@ integration_kv :: proc(endpoint: net.Endpoint, mode: string) {
 	if mode == "config-replicas" { integration_kv_config(endpoint, "odin-replica-probe", "kv-eligible"); return }
 	if mode == "bulk" { integration_kv_bulk(endpoint); return }
 	if mode == "bulk-race" { integration_kv_bulk_race(endpoint); return }
+	if mode == "topology-account" || mode == "topology-domain" { kv_topology_external(endpoint, mode == "topology-account"); return }
 	c: nats.Connection
 	connect(&c, endpoint)
 	defer close(&c)
 	if mode == "parity" { kv_parity_paths(&c); return }
 	if mode == "ttl" { kv_ttl_paths(&c); return }
 	if mode == "topology" { kv_topology_paths(&c); return }
+	if mode == "topology-go" { kv_topology_go(&c); return }
 	if mode == "direct-mirror" { kv_direct_mirror_paths(&c); return }
 	if mode == "management" || mode == "management-replicas" {
 		kv_management_paths(&c, 3 if mode == "management-replicas" else 1)

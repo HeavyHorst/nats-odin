@@ -19,8 +19,8 @@ trap cleanup EXIT
 # normal builds. Preserve their relative imports in the disposable package.
 mkdir -p "$scratch/tools/probe"
 cp tools/probe/*.odin tools/hegel/kv_test.odin "$scratch/tools/probe/"
-for package in jetstream nats micro; do
-    if [[ -d $package ]]; then ln -s "$PWD/$package" "$scratch/$package"; fi
+for package in jetstream nats; do
+    ln -s "$PWD/$package" "$scratch/$package"
 done
 "$server" -js -a 127.0.0.1 -p "$port" -sd "$scratch/store" >"$scratch/server.log" 2>&1 &
 server_pid=$!

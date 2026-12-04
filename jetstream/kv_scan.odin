@@ -165,7 +165,7 @@ start_kv_scan :: proc(c: ^nats.Connection, bucket: Bucket, relative_filters: []s
 	p.timeout = timeout
 	p.deadline = time.tick_add(time.tick_now(), timeout)
 	p.stream = fmt.aprintf("KV_%s", name)
-	p.prefix = fmt.aprintf("$KV.%s.", string(b.mirror_name[:b.mirror_len]) if b.mirror_len != 0 else name)
+	p.prefix = fmt.aprintf("$KV.%s.", kv_read_namespace(&b))
 	p.config.ack_policy = "none"
 	p.config.deliver_policy = "new" if scan.options.updates_only else "all" if scan.options.include_history else "last_per_subject"
 	if scan.options.resume_from_revision != 0 {

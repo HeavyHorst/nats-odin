@@ -104,7 +104,7 @@ next_kv_marker_purge :: proc(c: ^nats.Connection, p: ^KV_Purge_Deletes) {
 	name := string(p.bucket.name_bytes[:p.bucket.name_len])
 	marker := p.markers[p.next]
 	filter_buf: [KV_MAX_BUCKET + KV_MAX_KEY + 5]byte
-	subject_name := string(p.bucket.mirror_name[:p.bucket.mirror_len]) if p.bucket.mirror_len != 0 else name
+	subject_name := kv_read_namespace(&p.bucket)
 	filter := fmt.bprintf(filter_buf[:], "$KV.%s.%s", subject_name, marker.key)
 	payload, err := json.marshal(struct { filter: string, seq: u64 }{filter, marker.before})
 	if err != nil { finish_kv_purge_deletes(c, p, Client_Error.Invalid_Response); return }

@@ -325,7 +325,8 @@ target account. Ordinary publishes still use the caller's subject; ACKs and
 inboxes are never prefixed. Across a streaming account import, the tested
 brokers treat a headerless empty message as the end of the response mapping:
 use a non-empty payload, a header, or single-message pulls if such messages are
-possible. Object Store and external KV origins do not use `Route`.
+possible. Object Store does not use `Route`. External KV origins specify an
+API prefix or domain in the origin configuration.
 
 Use `fetch` for one broker request for up to 1,024 messages, or `fetch_no_wait`
 for messages immediately available. `next` and `next_no_wait` use a batch of
@@ -478,14 +479,17 @@ marker is reported as a purge. TTL configuration requires broker support.
 removes markers older than its threshold (default 30 minutes; negative means
 all). A newer write on the same key is preserved; the cleanup is not atomic.
 
-Use `bucket_create` with `mirror` or `sources` for origins in the local account.
-A mirror reads and watches its copy and sends writes to its origin; replication
+Use `bucket_create` with `mirror` or `sources`. A mirror reads and watches its
+copy and sends writes to its writable origin; replication
 can lag the acknowledged write. A sourced bucket rewrites imported keys under
 its own prefix and accepts local writes. Topology setup is create-only: omit it
-on update to retain it. Origins must be ordinary KV buckets and require
-`STREAM.INFO` permission. Chained origins, external accounts, domains and
-transformed mirrors are not supported.
-Opening an existing bucket rejects input subject transforms and positive
+on update to retain it. Chained origins and key-preserving mirror transforms
+are supported. `KV_Origin.external` or `domain` selects an external origin;
+use the default destination route. Configure the broker routes and allow
+`STREAM.INFO` for every origin, plus a publish route for external mirror writes.
+Cycles, chains with multiple external API hops, named origin consumers, and
+arbitrary key renaming are rejected.
+Opening an existing bucket rejects stream-level input subject transforms and positive
 message limits below 320 bytes, the reserve for write headers.
 Odin-created buckets use bounded JSON reads. Opening buckets without a small
 message bound (including default Go buckets) requires `allow_direct` and uses
@@ -717,6 +721,7 @@ bash tools/ws-probe/verify-burst.sh
 bash tools/verify.sh jetstream
 bash tools/verify.sh jetstream-replicas
 bash tools/verify.sh kv
+bash tools/verify-kv-topology.sh
 bash tools/verify-route.sh
 bash tools/verify.sh object
 bash tools/verify.sh bench
