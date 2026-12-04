@@ -37,8 +37,8 @@ main :: proc() {
 	defer mem.tracking_allocator_destroy(&tracker)
 	defer assert(len(tracker.allocation_map) == 0, fmt.tprintf("leaked allocations: %v", tracker.allocation_map))
 	context.allocator = mem.tracking_allocator(&tracker)
-	connect := proc(c: ^nats.Connection, url: string) {
-		assert(nats.connect_urls(c, {url}) == .None)
+	connect := proc(c: ^nats.Connection, url: string, reconnect: Maybe(nats.Reconnect_Options) = nil) {
+		assert(nats.connect_urls(c, {url}, reconnect = reconnect) == .None)
 		for c.state != .Ready && c.state != .Closed { assert(nbio.tick(time.Millisecond) == nil) }
 		assert(c.state == .Ready)
 	}
@@ -57,6 +57,13 @@ main :: proc() {
 	connect(&c, os.args[1])
 	broker_ordered_messages(&c)
 	broker_ordered_relative(&c)
+	{
+		reset: nats.Connection
+		connect(&reset, os.args[1], nats.Reconnect_Options{max_attempts = 1, wait = time.Millisecond})
+		broker_ordered_per_subject(&c, &reset)
+		nats.close(&reset)
+		for reset.state != .Closed { assert(nbio.tick(time.Millisecond) == nil) }
+	}
 	r: Result
 	_, err := js.consumer_info(&c, "CP_GO", "GO_CONFIG", proc(_: ^nats.Connection, info: js.Consumer_Info, err: js.Error, data: rawptr) {
 		check(err)

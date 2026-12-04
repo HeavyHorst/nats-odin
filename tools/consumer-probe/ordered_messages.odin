@@ -60,6 +60,19 @@ broker_ordered_messages :: proc(c: ^nats.Connection) {
 	assert(js.messages_stop(&it) == .None)
 }
 
+ordered_publish :: proc(c: ^nats.Connection, subject, payload: string, revision: u64) {
+	Observation :: struct { r: Result, revision: u64 }
+	s := Observation{revision = revision}
+	_, err := js.publish(c, subject, transmute([]byte)payload,
+		proc(_: ^nats.Connection, ack: js.Pub_Ack, err: js.Error, data: rawptr) {
+			check(err)
+			s := (^Observation)(data)
+			assert(ack.sequence == s.revision)
+			s.r.done = true
+		}, &s)
+	assert(err == .None); wait(&s.r)
+}
+
 broker_ordered_relative :: proc(c: ^nats.Connection) {
 	Stream :: "CP_RELATIVE"
 	r: Result
@@ -69,22 +82,10 @@ broker_ordered_relative :: proc(c: ^nats.Connection) {
 			(^Result)(data).done = true
 		}, &r)
 	assert(err == .None); wait(&r)
-	publish := proc(c: ^nats.Connection, subject, payload: string, revision: u64) {
-		Observation :: struct { r: Result, revision: u64 }
-		s := Observation{revision = revision}
-		_, err := js.publish(c, subject, transmute([]byte)payload,
-			proc(_: ^nats.Connection, ack: js.Pub_Ack, err: js.Error, data: rawptr) {
-				check(err)
-				s := (^Observation)(data)
-				assert(ack.sequence == s.revision)
-				s.r.done = true
-			}, &s)
-		assert(err == .None); wait(&s.r)
-	}
-	publish(c, "cp.relative.a", "a1", 1)
-	publish(c, "cp.relative.b", "b2", 2)
-	publish(c, "cp.relative.a", "a3", 3)
-	publish(c, "cp.relative.c", "c4", 4)
+	ordered_publish(c, "cp.relative.a", "a1", 1)
+	ordered_publish(c, "cp.relative.b", "b2", 2)
+	ordered_publish(c, "cp.relative.a", "a3", 3)
+	ordered_publish(c, "cp.relative.c", "c4", 4)
 
 	it := js.Messages{connection = c, stream = Stream}
 	assert(js.ordered_messages_start(&it, {start = .New, filter_subjects = {"cp.relative.a", "cp.relative.b"}, stop_after = 1},
@@ -101,8 +102,8 @@ broker_ordered_relative :: proc(c: ^nats.Connection) {
 	assert(err == .None); wait(&r)
 	replacement := wait_for_relative_pull(c, Stream, "by_start_sequence", 5)
 	assert(name != replacement)
-	publish(c, "cp.relative.c", "c5", 5)
-	publish(c, "cp.relative.b", "b6", 6)
+	ordered_publish(c, "cp.relative.c", "c5", 5)
+	ordered_publish(c, "cp.relative.b", "b6", 6)
 	assert(ordered_item(&it, "b6", 6, 1) == replacement)
 	ordered_terminal(&it, nats.Error.Cancelled)
 
@@ -111,6 +112,60 @@ broker_ordered_relative :: proc(c: ^nats.Connection) {
 		{max_messages = 1}) == .None)
 	ordered_item(&it, "a3", 3, 1) // Last matching, not the oldest match or the stream tail.
 	ordered_terminal(&it, nats.Error.Cancelled)
+}
+
+broker_ordered_per_subject :: proc(c, reset: ^nats.Connection) {
+	Stream :: "CP_LPS"
+	r: Result
+	_, err := js.stream_create(c, {name = Stream, subjects = {"cp.lps.*"}, storage = .Memory},
+		proc(_: ^nats.Connection, _: js.Stream_Info, err: js.Error, data: rawptr) {
+			check(err)
+			(^Result)(data).done = true
+		}, &r)
+	assert(err == .None); wait(&r)
+	ordered_publish(c, "cp.lps.a", "a1", 1)
+	ordered_publish(c, "cp.lps.b", "b2", 2)
+	ordered_publish(c, "cp.lps.b", "b3", 3)
+	ordered_publish(c, "cp.lps.b", "b4", 4)
+	ordered_publish(c, "cp.lps.c", "c5", 5)
+
+	it := js.Messages{connection = c, stream = Stream}
+	assert(js.ordered_messages_start(&it, {start = .Last_Per_Subject}, {max_messages = 2}) == .None)
+	name := ordered_item(&it, "a1", 1, 1)
+	assert(ordered_item(&it, "b4", 4, 2) == name)
+	assert(ordered_item(&it, "c5", 5, 3) == name)
+
+	creates := 0
+	route := js.route_with_client_trace({}, {
+		request_sent = proc(subject: string, _: []byte, data: rawptr) {
+			if strings.has_prefix(subject, "$JS.API.CONSUMER.CREATE.CP_LPS.") { (^int)(data)^ += 1 }
+		}, data = &creates,
+	})
+	unread := js.Messages{connection = reset, stream = Stream, route = route}
+	assert(js.ordered_messages_start(&unread, {start = .Last_Per_Subject}, {max_messages = 2}) == .None)
+	// The separate connection has only the CREATE reply and two deliveries.
+	// The full queue leaves c5 unfetched and no Next has run on this handle.
+	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+	for nats.stats(reset).in_messages < 3 {
+		assert(time.tick_diff(time.tick_now(), deadline) > 0 && nbio.tick(time.Millisecond) == nil)
+	}
+	assert(nats.stats(reset).in_messages == 3 && creates == 1)
+	ordered_publish(c, "cp.lps.b", "b6", 6)
+	ordered_publish(c, "cp.lps.b", "b7", 7)
+	assert(ordered_item(&it, "b6", 6, 4) == name)
+	assert(ordered_item(&it, "b7", 7, 5) == name)
+	assert(js.messages_stop(&it) == .None)
+
+	assert(nats.force_reconnect(reset) == .None)
+	old := ordered_item(&unread, "a1", 1, 1, true)
+	assert(old != name && ordered_item(&unread, "b4", 4, 2, true) == old)
+	ordered_terminal(&unread, nats.Error.Disconnected)
+	deadline = time.tick_add(time.tick_now(), 2 * time.Second)
+	for nats.stats(reset).reconnects == 0 {
+		assert(time.tick_diff(time.tick_now(), deadline) > 0 && nbio.tick(time.Millisecond) == nil)
+	}
+	barrier(reset)
+	assert(creates == 1)
 }
 
 wait_for_relative_pull :: proc(c: ^nats.Connection, stream, policy: string, start: u64) -> [32]byte {
@@ -139,7 +194,6 @@ wait_for_relative_pull :: proc(c: ^nats.Connection, stream, policy: string, star
 wire_ordered_messages :: proc(c: ^nats.Connection) {
 	Size :: len("test$JS.ACK.OP_ORDERED.") + 32 + len(".1.2.1.1.0a")
 	it := js.Messages{connection = c, stream = "OP_ORDERED"}
-	assert(js.ordered_messages_start(&it, {start = .Last_Per_Subject}) == .Invalid_Argument && it.state == nil)
 	assert(js.ordered_messages_start(&it, {start_sequence = 2, stop_after = 9},
 		{max_messages = 3, threshold_messages = 1, max_bytes = 3 * Size, threshold_bytes = 1}) == .None)
 	assert(js.ordered_messages_start(&it) == .Invalid_State)
@@ -251,6 +305,36 @@ wire_ordered_relative :: proc(c: ^nats.Connection) {
 
 	it := js.Messages{connection = c, stream = "OP_CREATE_TIMEOUT"}
 	assert(js.ordered_messages_start(&it, {start = .Last}, expires = 100 * time.Millisecond, timeout = 250 * time.Millisecond) == .None)
+	ordered_terminal(&it, nats.Error.Timeout)
+}
+
+wire_ordered_per_subject :: proc(c: ^nats.Connection) {
+	it := js.Messages{connection = c, stream = "OP_LPS_EARLY"}
+	assert(js.ordered_messages_start(&it, {start = .Last_Per_Subject}, {max_messages = 3}) == .None)
+	ordered_terminal(&it, js.Status{code = 409, description = "Consumer Deleted"})
+
+	it = {connection = c, stream = "OP_LPS_GAP"}
+	assert(js.ordered_messages_start(&it, {start = .Last_Per_Subject, filter_subjects = {"test.a", "test.b"}},
+		{max_messages = 3}) == .None)
+	barrier(c) // CREATE confirms and sends a pull.
+	barrier(c) // Two valid items and a gap arrive before the first Next.
+	assert(nats.publish(c, "ordered.lps.unread", nil) == .None)
+	barrier(c) // The peer checks cleanup before the application reads either item.
+	old := ordered_item(&it, "a", 1, 1, true)
+	assert(ordered_item(&it, "b", 4, 2, true) == old)
+	ordered_terminal(&it, js.Client_Error.Invalid_Response)
+	assert(js.messages_next(&it, proc(_: ^nats.Connection, _: nats.Message, _: js.Error, _: rawptr) {
+		panic("Next on a finished iterator invoked its callback")
+	}) == .Invalid_State)
+
+	it = {connection = c, stream = "OP_LPS_UNAVAILABLE"}
+	assert(js.ordered_messages_start(&it, {start = .Last_Per_Subject, filter_subject = "test.*"}) == .None)
+	barrier(c) // The API error must be owned after the CREATE callback returns.
+	ordered_terminal(&it, js.API_Error{code = 503, err_code = 10008, description = "temporarily unavailable"})
+
+	it = {connection = c, stream = "OP_LPS_TIMEOUT"}
+	assert(js.ordered_messages_start(&it, {start = .Last_Per_Subject}, expires = 100 * time.Millisecond,
+		timeout = 250 * time.Millisecond) == .None)
 	ordered_terminal(&it, nats.Error.Timeout)
 }
 

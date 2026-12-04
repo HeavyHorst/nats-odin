@@ -109,12 +109,12 @@ ordered_fetch_no_wait :: proc(c: ^nats.Connection, stream: string, batch: int,
 // usual messages_next, messages_stop and messages_drain after a successful start.
 // Last and New keep the stream boundary from the initial CREATE reply. If
 // that outcome is unknown, Next reports the CREATE error without recreating
-// at a later boundary. Last_Per_Subject is not supported.
+// at a later boundary. Last_Per_Subject never recreates: Next returns buffered
+// messages, then the failure. Start a new handle to select a fresh set.
 ordered_messages_start :: proc(it: ^Messages, ordered: Ordered_Options = {}, options: Messages_Options = {},
 	expires := time.Second, timeout := DEFAULT_TIMEOUT) -> nats.Error {
 	if it == nil || it.connection == nil || !valid_name(it.stream) || it.consumer != "" ||
-	   !ordered_options_valid(ordered, expires, false) || timeout <= expires || options.priority != {} ||
-	   ordered.start == .Last_Per_Subject { return .Invalid_Argument }
+	   !ordered_options_valid(ordered, expires, false) || timeout <= expires || options.priority != {} { return .Invalid_Argument }
 	if it.state != nil || it.closed || it.connection.state != .Ready { return .Invalid_State }
 	p := ordered_new(it.connection, it.stream, ordered, expires, timeout, it.route)
 	if p == nil { return .Invalid_Argument }
@@ -444,7 +444,8 @@ ordered_recoverable_pull :: proc(err: Error) -> bool {
 ordered_recover :: proc(p: ^Ordered_State, err: Error) {
 	if p.draining { ordered_finish(p, err); return }
 	// Only the original consumer knows which older per-subject values to skip.
-	if p.start == .Last_Per_Subject && p.sequence != 0 { ordered_finish(p, err); return }
+	// Standalone calls can still pick a fresh selection before their first delivery.
+	if p.start == .Last_Per_Subject && (p.iterator != nil || p.sequence != 0) { ordered_finish(p, err); return }
 	if p.c.state == .Closed || p.revision == max(u64) { ordered_finish(p, err); return }
 	if p.max_reset_attempts > 0 && p.reset_attempts >= p.max_reset_attempts { ordered_finish(p, err); return }
 	first := !p.recovering

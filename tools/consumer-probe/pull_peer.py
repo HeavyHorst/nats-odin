@@ -62,6 +62,11 @@ def serve(conn, session, seen):
                 assert seen["OP_ORDERED"] == 1 and seen["OP_ORDERED_PULL"] == 2
                 seen["OP_UNREAD"] += 1
                 continue
+            if args == ["ordered.lps.unread", "0"]:
+                assert stream.read(2) == b"\r\n"
+                assert seen["OP_LPS_GAP"] == seen["OP_LPS_GAP_PULL"] == seen["OP_LPS_GAP_DELETE"] == 1
+                seen["OP_LPS_UNREAD"] += 1
+                continue
             subject, inbox, length = args
             request = json.loads(stream.read(int(length))) if int(length) else None
             assert stream.read(2) == b"\r\n"
@@ -100,7 +105,21 @@ def serve(conn, session, seen):
                         elif name.startswith("OP_"):
                             assert config["ack_policy"] == "none"
                             assert config["mem_storage"] and config["num_replicas"] == 1 and "durable_name" not in config
-                            if name == "OP_GAP" and attempt == 1:
+                            if name.startswith("OP_LPS_"):
+                                assert session == attempt == 1 and config["deliver_policy"] == "last_per_subject"
+                                assert config.get("opt_start_seq", 0) == 0 and not config.get("opt_start_time"), config
+                                if name == "OP_LPS_GAP":
+                                    assert not config.get("filter_subject") and config["filter_subjects"] == ["test.a", "test.b"]
+                                    response["config"] = config
+                                else:
+                                    assert config["filter_subject"] == ("test.*" if name == "OP_LPS_UNAVAILABLE" else ">")
+                                    assert not config.get("filter_subjects")
+                                if name in ("OP_LPS_TIMEOUT", "OP_LPS_LOST"):
+                                    ordered_consumers[name] = consumer
+                                    continue
+                                if name == "OP_LPS_UNAVAILABLE":
+                                    response = {"error": {"code": 503, "err_code": 10008, "description": "temporarily unavailable"}}
+                            elif name == "OP_GAP" and attempt == 1:
                                 assert config["deliver_policy"] == "all" and config.get("opt_start_seq", 0) == 0
                             elif name == "OP_GAP":
                                 assert config["deliver_policy"] == "by_start_sequence" and config["opt_start_seq"] == 13
@@ -190,6 +209,12 @@ def serve(conn, session, seen):
                     assert session == 1 and attempt <= 2 and attempt == seen[name]
                     assert request["batch"] == 3 - attempt
                     conn.sendall(prefetch(12, 1, "a") + prefetch(14, 3, "x") if attempt == 1 else prefetch(13, 1, "b"))
+                elif name in ("OP_LPS_EARLY", "OP_LPS_GAP"):
+                    assert session == attempt == seen[name] == 1 and request["batch"] == 3
+                    if name == "OP_LPS_EARLY":
+                        conn.sendall(status_frame(inbox, sid, 409, "Consumer Deleted"))
+                    else:
+                        conn.sendall(prefetch(1, 1, "a") + prefetch(4, 2, "b") + prefetch(7, 4, "x"))
                 elif name in relative_floors:
                     assert session == 1 and attempt <= 2 and attempt == seen[name] and request["batch"] == 1
                     if attempt == 1:
@@ -463,6 +488,10 @@ if __name__ == "__main__":
                     "O_BYTES": 4, "O_BYTES_PULL": 4,
                     "OP_ORDERED": 2, "OP_ORDERED_PULL": 3, "OP_ORDERED_DELETE": 2, "OP_UNREAD": 1,
                     "OP_GAP": 2, "OP_GAP_PULL": 2, "OP_GAP_DELETE": 2,
+                    "OP_LPS_EARLY": 1, "OP_LPS_EARLY_PULL": 1, "OP_LPS_EARLY_DELETE": 1,
+                    "OP_LPS_GAP": 1, "OP_LPS_GAP_PULL": 1, "OP_LPS_GAP_DELETE": 1, "OP_LPS_UNREAD": 1,
+                    "OP_LPS_UNAVAILABLE": 1, "OP_LPS_UNAVAILABLE_DELETE": 1,
+                    "OP_LPS_TIMEOUT": 1, "OP_LPS_TIMEOUT_DELETE": 1, "OP_LPS_LOST": 1,
                     "OP_LAST": 2, "OP_LAST_PULL": 2, "OP_LAST_DELETE": 2,
                     "OP_NEW": 2, "OP_NEW_PULL": 2, "OP_NEW_DELETE": 2,
                     "OP_ZERO": 2, "OP_ZERO_PULL": 2, "OP_ZERO_DELETE": 2,
@@ -475,4 +504,4 @@ if __name__ == "__main__":
                     "OP_NEXT_WAIT": 1, "OP_NEXT_WAIT_PULL": 1, "OP_NEXT_WAIT_RELEASE": 2, "OP_NEXT_WAIT_DELETE": 1,
                     "RESTART": 4, "WAIT_STOP": 1, "WAIT_DRAIN": 1,
                     "PIN": 2, "STOP": 1, "STOP_AFTER": 2, "TERMINAL": 1, "RECONNECT": 2, "CLOSE": 1, "CLOSED": 1}, seen
-    print("PASS: refill credits, MaxWaiting backoff/cancellation, pin and heartbeat recovery, leadership status frames, ordered CREATE boundaries, persistent Ordered prefetch/recovery, byte budgets and last-per-subject, per-Next wait, callback teardown, reconnect, reset cap and shutdown")
+    print("PASS: refill credits, MaxWaiting backoff/cancellation, pin and heartbeat recovery, leadership status frames, ordered CREATE boundaries, persistent Ordered prefetch/recovery and last-per-subject termination, byte budgets, per-Next wait, callback teardown, reconnect, reset cap and shutdown")

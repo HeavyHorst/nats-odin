@@ -141,12 +141,13 @@ an asynchronous CREATE failure is reported by Next. The same AckNone
 ephemeral is reused across pulls and Next calls until it needs recovery.
 
 As in [nats.go v1.47.0 Ordered Messages](https://github.com/nats-io/nats.go/blob/01f1814fb350e62ed67a8125bcaaa63c391cc932/jetstream/ordered.go#L235-L355),
-the consumer sequence must be consecutive, and recovery resumes at the stream
-revision after the last message handed to the caller. Go issues its first
+the consumer sequence must be consecutive. When Odin recreates a consumer
+after delivery, it resumes at the stream revision after the last message
+handed to the caller. Go issues its first
 pull [in `Next`](https://github.com/nats-io/nats.go/blob/01f1814fb350e62ed67a8125bcaaa63c391cc932/jetstream/pull.go#L596-L647);
 Odin starts pulling as soon as CREATE is confirmed. Odin keeps already validated
 messages queued on deletion, a sequence gap, heartbeat loss, or a connection
-change. It waits for Next to read those messages before creating the replacement.
+change. If it can replace the consumer, it waits for Next to read those messages first.
 The old copies remain readable even if the broker can no longer replay them.
 A stream revision the iterator never received still depends on the broker's
 retention and filters.
@@ -170,7 +171,17 @@ retention and filters.
   reports `Invalid_Response`. Unlike a per-Next `max_wait` timeout,
   a CREATE timeout closes the iterator. To pick a fresh boundary, start
   again with a new handle. `By_Start_Sequence`, `All`, and `By_Start_Time`
-  remain supported. Start rejects `Last_Per_Subject` and priority options.
+  remain supported. Start rejects priority options.
+- `Last_Per_Subject` starts with the latest retained message per matching
+  subject, then delivers matching live messages. With no filter it uses `>`.
+  It never replaces the consumer, even before the first delivery or after a
+  lost CREATE reply. When a failure would require replacement, Next returns
+  any validated, unread messages before reporting the original error and
+  closing the iterator. Start a new handle to select a fresh set. Unlike
+  Odin, Go reapplies `Last_Per_Subject` before its first successful Next and
+  resumes by sequence thereafter. Neither Go reset preserves the original
+  selection: a fresh CREATE can choose newer values, and a sequence restart
+  can include older values that the original consumer skipped.
 - `stop_after` caps total deliveries, including buffered messages, and limits
   pull credit to that count. Next reports `Cancelled` after the limit is read.
   Set it in either `Ordered_Options` or `Messages_Options`, not both.
@@ -209,7 +220,9 @@ with exact fills and one-byte-short budgets before and after reconnect. The
 broker probe also checks filtered Ordered Messages `Last` and `New`, deletes
 the `New` consumer with its first pull still waiting, and checks the replacement
 starts at the confirmed boundary. It checks that queued revisions survive a
-real reconnect and consumer deletion.
+real reconnect and consumer deletion. The `Last_Per_Subject` probe checks the
+initial selection and live updates, then verifies that a reconnect with unread
+prefetch reports `Disconnected` after the buffer without creating a replacement.
 `bash tools/consumer-probe/verify-wire.sh` additionally checks pull sizes and
 thresholds, one-shot vs. continuous heartbeat behavior, late replies, iterator
 cancellation, MaxWaiting backoff after reentrant restart, reconnect, final
@@ -217,6 +230,8 @@ close, and ordered recreation limits and remaining budgets against a scripted
 peer. The ordered iterator cases check CREATE reuse, count/byte credit,
 recovery with unread revisions, confirmed `Last`/`New` recovery before the
 first delivery (including a zero boundary), overflow and lost CREATE replies,
-and stop/drain/close callback lifetime, including late DELETE replies.
+and stop/drain/close callback lifetime, including late DELETE replies. The
+`Last_Per_Subject` wire cases check that a pull failure, a gap with unread
+prefetch, and an unconfirmed or failed CREATE never trigger another CREATE.
 The existing JetStream suite also covers push binding, flow control, ACK variants
 and ordered restart recovery.

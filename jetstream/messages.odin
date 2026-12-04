@@ -254,7 +254,7 @@ on_messages_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr
 		// Recovery is deferred until the queue is handed to Next, so this
 		// high-water mark never advances the restart past an unread message.
 		ordered.sequence, ordered.revision = meta.sequence, meta.revision
-		ordered.start = .By_Start_Sequence
+		if ordered.start != .Last_Per_Subject { ordered.start = .By_Start_Sequence }
 		ordered.recovering, ordered.reset_attempts = false, 0
 	}
 	nats.set_reply_stream_idle(c, nats.Subscription_ID(p.pull), true)
@@ -453,7 +453,9 @@ messages_drive :: proc(p: ^Messages_State) {
 				if p.err != nil {
 					if p.waiting_retry != nil { nbio.remove(p.waiting_retry); p.waiting_retry = nil }
 					p.waiting_delay = 0
-					if p.count == 0 {
+					// Last_Per_Subject can clean up now: it won't replace the
+					// consumer, and the terminal path keeps the queue readable.
+					if p.count == 0 || ordered.start == .Last_Per_Subject {
 						err := p.err
 						p.err = nil
 						ordered_recover(ordered, err)

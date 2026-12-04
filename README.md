@@ -346,7 +346,10 @@ single replica on replicated Interest streams.
 For bounded prefetch across `Next` calls, use `ordered_messages_start` with a
 `Messages` handle whose `consumer` field is empty. The iterator reuses one
 ephemeral until recovery is needed. It delivers validated, unread messages
-from its buffer before recreating the consumer. See the
+from its buffer before recreating the consumer. With `.Last_Per_Subject`, it
+does not recreate the consumer: after delivering any buffered messages, the
+iterator reports the error and closes. Start a new iterator if you want a
+fresh selection. See the
 [consumer guide](jetstream/consumers.md#persistent-ordered-messages) for
 supported start policies and cleanup rules.
 
