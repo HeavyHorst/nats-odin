@@ -324,26 +324,27 @@ stream_create_or_update :: proc(c: ^nats.Connection, config: Stream_Config, hand
 		handler: Stream_Handler,
 		data: rawptr,
 		payload: []byte,
-		create_subject, name: string,
+		name: string,
+		route: Route,
 		deadline: time.Tick,
 		sealed, confirm_config: bool,
 	}
 	confirm_config := config.subject_transform != nil || len(config.sources) != 0
-	p := new_clone(Pending{handler, data, payload,
-		strings.clone(api_subject(&Routed_Subject_Buffer{}, route, "STREAM.CREATE.%s", config.name)), strings.clone(config.name),
+	p := new_clone(Pending{handler, data, payload, strings.clone(config.name), route,
 		deadline, config.sealed, confirm_config})
 	_, err := rpc_until(Stream_Info, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.UPDATE.%s", config.name), payload,
 		proc(c: ^nats.Connection, info: Stream_Info, err: Error, data: rawptr) {
 			context.allocator = runtime.heap_allocator()
 			p := (^Pending)(data)
-			defer { delete(p.create_subject); delete(p.name); delete(p.payload); free(p) }
+			defer { delete(p.name); delete(p.payload); free(p) }
 			if api, ok := err.(API_Error); ok && api.code == 404 && api.err_code == 10059 && !p.sealed {
-				_, start_err := rpc_until(Stream_Info, c, p.create_subject, p.payload, p.handler, p.data, p.deadline,
+				_, start_err := rpc_until(Stream_Info, c, api_subject(&Routed_Subject_Buffer{}, p.route, "STREAM.CREATE.%s", p.name),
+					p.payload, p.handler, p.data, p.deadline,
 					expected_stream = p.name, confirm_config = p.confirm_config)
 				if start_err != .None { p.handler(c, {}, start_err, p.data) }
 			} else { p.handler(c, info, err, p.data) }
 		}, p, deadline, expected_stream = config.name, confirm_config = confirm_config, upsert_update = true)
-	if err != .None { delete(p.create_subject); delete(p.name); delete(p.payload); free(p) }
+	if err != .None { delete(p.name); delete(p.payload); free(p) }
 	return err
 }
 
@@ -573,7 +574,7 @@ stream_get_message :: proc(c: ^nats.Connection, stream: string, handler: Stored_
 	if direct {
 		p.route, p.deadline = route, deadline
 		p.payload = slice.clone(payload, heap)
-		id, err = nats.request_until(c, api_subject(&Routed_Subject_Buffer{}, route, "DIRECT.GET.%s", stream), payload, deadline,
+		id, err = api_request_until(c, api_subject(&Routed_Subject_Buffer{}, route, "DIRECT.GET.%s", stream), payload, deadline,
 			proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
 				p := (^Stored_Message_Request)(data)
 				forwarded := false
@@ -703,7 +704,7 @@ consumer_configure :: proc(c: ^nats.Connection, stream: string, config: Consumer
 		config: Consumer_Config,
 	} = {stream, action, config}
 	buf: Routed_Subject_Buffer
-	subject: string
+	subject: RPC_Target
 	if literal_filter && (config.filter_endpoint || action == "") {
 		subject = api_subject(&buf, route, "CONSUMER.CREATE.%s.%s.%s", stream, config.name, config.filter_subject)
 	} else {
@@ -798,7 +799,7 @@ publish_until :: proc(c: ^nats.Connection, subject: string, payload: []byte, han
 	for header in headers {
 		for option in fields[start:n] { if strings.equal_fold(header.name, option.name) { return 0, .Invalid_Argument } }
 	}
-	return rpc_until(Pub_Ack, c, subject, payload, handler, data, deadline, fields[:n], expected_stream, publish_retry = retry)
+	return rpc_until(Pub_Ack, c, {subject = subject}, payload, handler, data, deadline, fields[:n], expected_stream, publish_retry = retry)
 }
 
 @(private)
@@ -812,7 +813,7 @@ RPC :: struct($T: typeid) {
 }
 
 @(private)
-control :: proc($T: typeid, c: ^nats.Connection, subject: string, value: any,
+control :: proc($T: typeid, c: ^nats.Connection, subject: RPC_Target, value: any,
 	handler: proc(^nats.Connection, T, Error, rawptr), data: rawptr, timeout: time.Duration,
 	expected_stream := "", confirm_config := false) -> (nats.Request_ID, nats.Error) {
 	if timeout <= 0 { return 0, .Invalid_Argument }
@@ -824,7 +825,7 @@ control :: proc($T: typeid, c: ^nats.Connection, subject: string, value: any,
 }
 
 @(private)
-rpc :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []byte,
+rpc :: proc($T: typeid, c: ^nats.Connection, subject: RPC_Target, payload: []byte,
 	handler: proc(^nats.Connection, T, Error, rawptr), data: rawptr, timeout: time.Duration,
 	headers: []nats.Header = nil, expected_stream := "") -> (nats.Request_ID, nats.Error) {
 	if timeout <= 0 { return 0, .Invalid_Argument }
@@ -832,7 +833,7 @@ rpc :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []byte,
 }
 
 @(private)
-rpc_until :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []byte,
+rpc_until :: proc($T: typeid, c: ^nats.Connection, target: RPC_Target, payload: []byte,
 	handler: proc(^nats.Connection, T, Error, rawptr), data: rawptr, deadline: time.Tick,
 	headers: []nats.Header = nil, expected_stream := "", confirm_config := false, upsert_update := false,
 	publish_retry: Maybe(Publish_Retry) = nil) -> (nats.Request_ID, nats.Error) {
@@ -904,11 +905,11 @@ rpc_until :: proc($T: typeid, c: ^nats.Connection, subject: string, payload: []b
 	}
 	id: nats.Request_ID
 	err: nats.Error
-	when T == Stream_Subjects_Page {
-		id, err = nats.request_until_large_reply(c, subject, payload, deadline, on_reply, p, headers)
-	} else {
+	when T == Pub_Ack {
 		retry := publish_retry.? or_else Publish_Retry{}
-		id, err = nats.request_until_with_retry(c, subject, payload, deadline, {retry.attempts, retry.wait}, on_reply, p, headers)
+		id, err = nats.request_until_with_retry(c, target.subject, payload, deadline, {retry.attempts, retry.wait}, on_reply, p, headers)
+	} else {
+		id, err = api_request_until(c, target, payload, deadline, on_reply, p, headers, large_reply = T == Stream_Subjects_Page)
 	}
 	if err != .None { delete(p.expected_stream); delete(p.config_payload); free(p) }
 	return id, err

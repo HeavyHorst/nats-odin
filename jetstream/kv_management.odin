@@ -186,7 +186,7 @@ start_bucket_management :: proc(c: ^nats.Connection, config: Bucket_Config, hand
 	mem.dynamic_arena_init(&p.arena, block_size = 4096)
 	p.topology = kv_topology_config(config, mem.dynamic_arena_allocator(&p.arena))
 	p.replace_sources = len(config.sources) != 0 || config.clear_sources
-	_, err := nats.request_until(c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.INFO.KV_%s", config.name), nil,
+	_, err := api_request_until(c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.INFO.KV_%s", config.name), nil,
 		p.deadline, on_bucket_management_info, p)
 	if err != .None { free_bucket_management(p) }
 	return err

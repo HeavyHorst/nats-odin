@@ -353,6 +353,17 @@ Pass `route = hub` to `account_info`, `stream_info`, `fetch`, or `bucket_open`
 to select the endpoint for that call. A `Bucket` retains the route for reads,
 writes, watches and cleanup. A missing route never falls back to `$JS.API`.
 
+For opt-in API tracing, pass a route from `route_with_client_trace` with
+`Client_Trace` hooks. Use `{}` as the input route for `$JS.API`. The hooks see
+the routed request subject, raw request and reply payloads, and the raw reply
+header block, including broker API error replies. A request event means Core
+accepted it for sending, not that the broker received it. Best-effort cleanup
+that can outlive an operation traces only the request, not its late reply.
+Core traffic, publishes, pulls, and acknowledgments are not traced. Hooks run
+inline: treat their arguments as read-only borrows, do not call back into the
+client, and keep the hook data alive while operations or bucket handles can
+still use it.
+
 An API import needs a streaming service response for pull batches and a
 separate service route for any broker ACK subjects the consumer uses. KV writes
 through `fromA` additionally need `fromA.$KV.>` routed to `$KV.>` in the

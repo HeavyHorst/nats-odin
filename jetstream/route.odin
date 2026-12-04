@@ -8,10 +8,16 @@ import "core:strings"
 // The zero value uses the standard JetStream endpoint.
 Route :: distinct Route_State
 @(private) ROUTE_MAX_PREFIX :: 128
-@(private) Route_State :: struct { bytes: [ROUTE_MAX_PREFIX]byte, length: int, domain: bool }
+@(private) Route_State :: struct {
+	bytes: [ROUTE_MAX_PREFIX]byte,
+	length: int,
+	domain: bool,
+	trace: Client_Trace,
+}
 @(private) DEFAULT_API_PREFIX :: "$JS.API"
 // Allow a filtered consumer endpoint with two names and a full filter.
 @(private) Routed_Subject_Buffer :: [ROUTE_MAX_PREFIX + len(".CONSUMER.CREATE...") + 2 * 128 + 512]byte
+@(private) RPC_Target :: struct { subject: string, trace: Client_Trace }
 
 route_prefix :: proc(prefix: string) -> (Route, nats.Error) {
 	text := strings.trim_suffix(prefix, ".")
@@ -41,7 +47,12 @@ valid_domain_token :: proc(token: string) -> bool {
 }
 
 @(private)
-api_subject :: proc(buf: ^Routed_Subject_Buffer, route: Route, suffix: string, args: ..any) -> string {
+api_subject :: proc(buf: ^Routed_Subject_Buffer, route: Route, suffix: string, args: ..any) -> RPC_Target {
+	return {routed_subject(buf, route, suffix, ..args), route.trace}
+}
+
+@(private)
+routed_subject :: proc(buf: ^Routed_Subject_Buffer, route: Route, suffix: string, args: ..any) -> string {
 	r := route
 	prefix := string(r.bytes[:r.length]) if r.length != 0 else DEFAULT_API_PREFIX
 	n := copy(buf[:], prefix)

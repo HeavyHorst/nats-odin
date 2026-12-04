@@ -585,6 +585,21 @@ start_object_get :: proc(p: ^Object_Operation) {
 	defer delete(payload)
 	if json_err != nil { finish_object(p, Object_Error.Bad_Object); return }
 	subject := api_subject(&Routed_Subject_Buffer{}, p.route, "CONSUMER.CREATE.%s.%s", p.stream, p.consumer)
+	// Cancel may notify the user before CREATE settles, so consult the
+	// operation's live trace state rather than retaining its user data here.
+	if subject.trace.response_received != nil {
+		subject.trace.data = p
+		if subject.trace.request_sent != nil {
+			subject.trace.request_sent = proc(subject: string, payload: []byte, data: rawptr) {
+				trace := (^Object_Operation)(data).route.trace
+				if trace.request_sent != nil { trace.request_sent(subject, payload, trace.data) }
+			}
+		}
+		subject.trace.response_received = proc(subject: string, payload: []byte, headers: string, data: rawptr) {
+			trace := (^Object_Operation)(data).route.trace
+			if trace.response_received != nil { trace.response_received(subject, payload, headers, trace.data) }
+		}
+	}
 	_, err := rpc_until(KV_Scan_Info, p.c, subject, payload, proc(_: ^nats.Connection, info: KV_Scan_Info, err: Error, data: rawptr) {
 		p := (^Object_Operation)(data)
 		p.await_side_effect = false
@@ -710,12 +725,13 @@ finish_object :: proc(p: ^Object_Operation, failure: Object_Store_Error) {
 cleanup_object :: proc(p: ^Object_Operation, failed: bool) {
 	if p.c.state != .Ready { return }
 	context.allocator = runtime.heap_allocator()
+	route := route_without_response_trace(p.route)
 	if p.consumer != "" {
-		_, _ = consumer_delete(p.c, p.stream, p.consumer, proc(_: ^nats.Connection, _: Delete_Result, _: Error, _: rawptr) {}, timeout = time.Second, route = p.route)
+		_, _ = consumer_delete(p.c, p.stream, p.consumer, proc(_: ^nats.Connection, _: Delete_Result, _: Error, _: rawptr) {}, timeout = time.Second, route = route)
 	}
 	if p.mode == .Put && failed && p.chunk_sent && !p.meta_sent && !p.chunk_unconfirmed {
 		_, _ = stream_purge(p.c, p.stream, proc(_: ^nats.Connection, _: Purge_Result, _: Error, _: rawptr) {},
-			timeout = time.Second, filter = p.chunk_subject, route = p.route)
+			timeout = time.Second, filter = p.chunk_subject, route = route)
 	}
 }
 
@@ -736,6 +752,7 @@ unregister_object :: proc(p: ^Object_Operation) {
 @(private)
 notify_object :: proc(p: ^Object_Operation, err: Object_Store_Error) {
 	unregister_object(p)
+	p.route.trace = {} // A cancelled operation can still owe broker cleanup.
 	if p.mode == .Update_Meta { p.meta_update.handler(p.c, p.meta_update.result, err, p.data) }
 	else if p.mode == .Delete { p.delete_handler(p.c, err, p.data) }
 	else if p.handler != nil {

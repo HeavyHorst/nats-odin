@@ -195,6 +195,8 @@ EOF
         proxy_pid=
         exit
     fi
+    timeout 20 odin test jetstream -out:"$scratch/trace-tests" \
+        -define:TRACE_TEST_PORT="$port" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
     timeout 15 "$scratch/odin" jetstream "$endpoint" core
     timeout 15 "$scratch/odin" jetstream-stream-options "$endpoint"
     (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" ./jetstream)

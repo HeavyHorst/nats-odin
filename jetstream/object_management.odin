@@ -175,7 +175,7 @@ request_object_bucket_update :: proc(c: ^nats.Connection, name: string, update: 
 	p := new_clone(update)
 	p.bucket.length = copy(p.bucket.name[:], name)
 	action := "UPDATE" if update.confirming_seal else "INFO"
-	_, err := nats.request_until(c, api_subject(&Routed_Subject_Buffer{}, p.bucket.route, "STREAM.%s.OBJ_%s", action, name), payload,
+	_, err := api_request_until(c, api_subject(&Routed_Subject_Buffer{}, p.bucket.route, "STREAM.%s.OBJ_%s", action, name), payload,
 		update.deadline, on_object_bucket_update_reply, p)
 	if err != .None { free(p, runtime.heap_allocator()) }
 	return err

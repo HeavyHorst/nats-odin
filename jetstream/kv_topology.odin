@@ -240,7 +240,7 @@ kv_edge_route :: proc(f: ^KV_Origin_Frame) -> (route: Route, remote: bool, valid
 		// prefix is not a route from this connection to the next account.
 		if f.remote { return {}, false, false }
 		r, err := route_prefix(ext.api)
-		return r, true, err == .None
+		return route_with_client_trace(r, f.bucket.route.trace), true, err == .None
 	}
 	return f.bucket.route, f.remote, true
 }

@@ -241,7 +241,7 @@ start_kv_read :: proc(c: ^nats.Connection, p: ^KV_Read, direct: bool) -> nats.Er
 	defer delete(payload)
 	if json_err != nil { return .Invalid_Argument }
 	err: nats.Error
-	if direct { _, err = nats.request_until(c, target, payload, p.deadline, on_kv_direct, p) }
+	if direct { _, err = api_request_until(c, target, payload, p.deadline, on_kv_direct, p) }
 	else { _, err = rpc_until(Stored_KV_Response, c, target, payload, on_kv_stored, p, p.deadline) }
 	return err
 }
@@ -450,7 +450,7 @@ kv_publish :: proc(c: ^nats.Connection, bucket: Bucket, key: string, value: []by
 	if b.write_len != 0 { name, route = string(b.write_name[:b.write_len]), b.write_route }
 	stream_buf: [128]byte
 	subject_buf: Routed_Subject_Buffer
-	subject := api_subject(&subject_buf, route, "$KV.%s.%s", name, key) if route.length != 0 else
+	subject := routed_subject(&subject_buf, route, "$KV.%s.%s", name, key) if route.length != 0 else
 		fmt.bprintf(subject_buf[:], "$KV.%s.%s", name, key)
 	_, err := publish_until(c, subject, value, handler, data, deadline,
 		headers[:n], "", fmt.bprintf(stream_buf[:], "KV_%s", name))

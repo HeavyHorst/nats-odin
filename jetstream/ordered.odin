@@ -498,9 +498,11 @@ ordered_iterator_disconnected :: proc(p: ^Ordered_State) -> bool {
 @(private)
 ordered_delete :: proc(p: ^Ordered_State) {
 	if ordered_delivery_active(p) {
-		// This RPC can complete after on_done releases the caller's allocator.
+		// The DELETE can complete after terminal callbacks release the allocator
+		// and trace data. Only the inline request hook is safe here.
 		context.allocator = runtime.heap_allocator()
-		_, _ = consumer_delete(p.c, p.stream, string(p.name[:]), proc(_: ^nats.Connection, _: Delete_Result, _: Error, _: rawptr) {}, timeout = time.Second, route = p.route)
+		_, _ = consumer_delete(p.c, p.stream, string(p.name[:]), proc(_: ^nats.Connection, _: Delete_Result, _: Error, _: rawptr) {},
+			timeout = time.Second, route = route_without_response_trace(p.route))
 	}
 }
 

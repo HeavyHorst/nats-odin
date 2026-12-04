@@ -91,7 +91,7 @@ fetch_batch :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, d
 		if c.state != .Ready { return 0, .Invalid_State }
 		if !supports_pull_bytes(nats.server_info(c).version) { return 0, .Unsupported_Server }
 	}
-	subject := api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.MSG.NEXT.%s.%s", stream, consumer)
+	subject := routed_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.MSG.NEXT.%s.%s", stream, consumer)
 	request := struct {
 		batch: int,
 		max_bytes: Maybe(i64) `json:",omitempty"`,

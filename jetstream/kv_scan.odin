@@ -402,7 +402,8 @@ catch_up_kv_scan :: proc(p: ^KV_Scan) {
 delete_kv_consumer :: proc(p: ^KV_Scan) {
 	if p.c.state == .Ready {
 		context.allocator = p.allocator if p.on_raw != nil else context.allocator
-		_, _ = consumer_delete(p.c, p.stream, p.config.name, proc(_: ^nats.Connection, _: Delete_Result, _: Error, _: rawptr) {}, timeout = time.Second, route = p.route)
+		_, _ = consumer_delete(p.c, p.stream, p.config.name, proc(_: ^nats.Connection, _: Delete_Result, _: Error, _: rawptr) {},
+			timeout = time.Second, route = route_without_response_trace(p.route))
 	}
 }
 
