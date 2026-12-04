@@ -8,6 +8,13 @@ import "core:time"
 Consume_ID :: distinct u64
 Consume_Done :: #type proc(c: ^nats.Connection, err: Error, data: rawptr)
 
+Consume_Options :: struct {
+	max_bytes: i64, // Per pull round; zero is unlimited.
+	stop_after: int, // Total deliveries; zero is unlimited. Completion is success.
+	stop_on_disconnect: bool, // Default follows Core reconnect.
+	priority: Pull_Priority,
+}
+
 // Repeatedly pull at most batch messages from an existing pull consumer. On the
 // connection's nbio thread, on_message borrows each delivery; the caller owns
 // acknowledgement. Only one pull per handle is outstanding at a time.
@@ -24,14 +31,18 @@ Consume_Done :: #type proc(c: ^nats.Connection, err: Error, data: rawptr)
 // Any description in the callback's error is borrowed for that call.
 consume :: proc(c: ^nats.Connection, stream, consumer: string, batch: int,
 	on_message: Fetch_Handler, on_done: Consume_Done, data: rawptr = nil,
-	expires := time.Second, timeout := DEFAULT_TIMEOUT, route: Route = {}, idle_heartbeat: time.Duration = 0) -> (Consume_ID, nats.Error) {
+	expires := time.Second, timeout := DEFAULT_TIMEOUT, route: Route = {}, idle_heartbeat: time.Duration = 0,
+	options: Consume_Options = {}) -> (Consume_ID, nats.Error) {
 	if c == nil || !valid_name(stream) || !valid_name(consumer) || batch <= 0 || batch > MAX_BATCH ||
-		on_message == nil || on_done == nil || expires <= 0 || timeout <= expires { return 0, .Invalid_Argument }
+		on_message == nil || on_done == nil || expires <= 0 || timeout <= expires ||
+		options.stop_after < 0 || options.max_bytes < 0 { return 0, .Invalid_Argument }
 	if c.state != .Ready { return 0, .Invalid_State }
 	if consume_serial == max(Consume_ID) { return 0, .Backpressure }
 	p := new_clone(Consume_State{c = c, stream = strings.clone(stream), consumer = strings.clone(consumer),
 		batch = batch, expires = expires, timeout = timeout, idle_heartbeat = idle_heartbeat, on_message = on_message, on_done = on_done,
-		data = data, allocator = context.allocator, route = route})
+		data = data, allocator = context.allocator, route = route, options = options})
+	p.options.priority.group = strings.clone(options.priority.group)
+	p.options.priority.id = strings.clone(options.priority.id)
 	if err := start_consume_round(p); err != .None { free_consume(p); return 0, err }
 	consume_serial += 1
 	p.id = consume_serial
@@ -57,6 +68,20 @@ consume_stop :: proc(c: ^nats.Connection, id: Consume_ID) -> nats.Error {
 	return .None
 }
 
+// Finish the current broker pull, delivering its remaining messages, then stop
+// without issuing a replacement. This can wait until expires; there is no
+// client prefetch queue to drain. A disconnect during drain is terminal.
+consume_drain :: proc(c: ^nats.Connection, id: Consume_ID) -> nats.Error {
+	p, found := consumes[id]
+	if !found || p.c != c { return .Invalid_Argument }
+	p.draining = true
+	if p.phase == .Waiting {
+		nats.remove_connection_waiter(c, &p.waiter)
+		finish_consume(p, nil)
+	}
+	return .None
+}
+
 @(private) Consume_Phase :: enum { Starting, Pulling, Waiting }
 @(private) Consume_State :: struct {
 	c: ^nats.Connection,
@@ -72,7 +97,9 @@ consume_stop :: proc(c: ^nats.Connection, id: Consume_ID) -> nats.Error {
 	pull: Fetch_ID,
 	phase: Consume_Phase,
 	waiter: nats.Connection_Waiter,
-	invalid_response, stopped: bool,
+	invalid_response, stopped, draining: bool,
+	options: Consume_Options,
+	delivered: int,
 }
 
 @(private, thread_local) consumes: map[Consume_ID]^Consume_State
@@ -82,8 +109,11 @@ consume_stop :: proc(c: ^nats.Connection, id: Consume_ID) -> nats.Error {
 start_consume_round :: proc(p: ^Consume_State) -> nats.Error {
 	p.phase = .Starting
 	deadline := time.tick_add(time.tick_now(), p.timeout)
-	pull, err := fetch_batch(p.c, p.stream, p.consumer, p.batch, deadline, on_consume_message, on_consume_round_done,
-		p, no_wait = false, broker_expiry = p.expires, confirmed_end = true, route = p.route, idle_heartbeat = p.idle_heartbeat)
+	batch := p.batch
+	if p.options.stop_after > 0 { batch = min(batch, p.options.stop_after - p.delivered) }
+	pull, err := fetch_batch(p.c, p.stream, p.consumer, batch, deadline, on_consume_message, on_consume_round_done,
+		p, no_wait = false, broker_expiry = p.expires, confirmed_end = true, route = p.route, idle_heartbeat = p.idle_heartbeat,
+		max_bytes = p.options.max_bytes, priority = p.options.priority)
 	p.pull = pull
 	if err == .None { p.phase = .Pulling }
 	return err
@@ -101,6 +131,14 @@ on_consume_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr)
 		return
 	}
 	if p.idle_heartbeat > 0 { nats.set_reply_stream_idle(c, nats.Subscription_ID(p.pull), true) }
+	if p.options.priority.pinned {
+		pin, _ := pull_pin_header(msg)
+		if pin != "" {
+			delete(p.options.priority.id, p.allocator)
+			p.options.priority.id = strings.clone(pin, p.allocator)
+		}
+	}
+	if p.options.stop_after > 0 { p.delivered += 1 }
 	p.on_message(c, msg, p.data)
 }
 
@@ -109,7 +147,18 @@ on_consume_round_done :: proc(c: ^nats.Connection, result: Fetch_Result, data: r
 	p := (^Consume_State)(data)
 	p.pull = 0
 	err := result.error
+	if p.stopped { finish_consume(p, nats.Error.Cancelled); return }
 	if p.invalid_response { err = Client_Error.Invalid_Response }
+	if p.options.stop_after > 0 && p.delivered == p.options.stop_after && (err == nil || err == Error(nats.Error.Disconnected)) ||
+	   p.draining && err == nil {
+		finish_consume(p, nil)
+		return
+	}
+	if status, is_status := err.(Status); is_status && status.code == 423 && !p.draining && p.options.priority.pinned && p.options.priority.id != "" {
+		delete(p.options.priority.id, p.allocator)
+		p.options.priority.id = ""
+		err = nil
+	}
 	if err == nil {
 		// The completed round was removed before starting its replacement.
 		// For a waiting pull with no byte limit, Exhausted means broker expiry.
@@ -124,7 +173,7 @@ on_consume_round_done :: proc(c: ^nats.Connection, result: Fetch_Result, data: r
 		} else { err = nats.Error.Disconnected }
 	}
 	_, active := nats.delivery_session(c)
-	if err == nats.Error.Disconnected && !active && c.state != .Closed {
+	if err == nats.Error.Disconnected && !active && c.state != .Closed && !p.draining && !p.options.stop_on_disconnect {
 		p.phase = .Waiting
 		p.waiter = {data = p, handler = proc(c: ^nats.Connection, ready: bool, data: rawptr) {
 			p := (^Consume_State)(data)
@@ -154,5 +203,7 @@ finish_consume :: proc(p: ^Consume_State, err: Error) {
 free_consume :: proc(p: ^Consume_State) {
 	delete(p.stream, p.allocator)
 	delete(p.consumer, p.allocator)
+	delete(p.options.priority.group, p.allocator)
+	delete(p.options.priority.id, p.allocator)
 	free(p, p.allocator)
 }

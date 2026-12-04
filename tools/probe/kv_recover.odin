@@ -75,6 +75,7 @@ integration_kv_recover :: proc(endpoint: net.Endpoint) {
 
 	// Use its own bucket so the consumer name is unambiguous. Deletion happens
 	// on a live socket and invalidates the current pull; Core must stay Ready.
+	stream :: "KV_WATCH_CONSUMER_LOSS"
 	bucket = {}
 	assert(js.bucket_create(&writer, {name = "WATCH_CONSUMER_LOSS", storage = .Memory, history = 8}, kv_opened, &bucket) == .None)
 	kv_wait(&bucket)
@@ -82,27 +83,47 @@ integration_kv_recover :: proc(endpoint: net.Endpoint) {
 	kv_scan_put(&writer, b, "key", 1)
 	kv_scan_reset(&recovered)
 	recovered.id, err = js.kv_watch(&watcher, b, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &recovered,
-		options = {auto_recover = true})
+		options = {auto_recover = true, resume_from_revision = 4})
 	assert(err == .None && nbio.run_until(&recovered.snapshot) == nil && recovered.snapshot)
-	consumer := kv_recover_consumer_name(&writer)
+	assert(recovered.snapshot_count == 0 && len(recovered.revisions) == 0 && !recovered.done)
+	consumer := kv_recover_consumer_name(&writer, stream)
 	defer delete(consumer)
+	kv_recover_delete_consumer(&writer, stream, consumer)
+	// Losing the consumer before the first entry must keep the original floor.
+	kv_scan_put(&writer, b, "key", 2)
+	kv_scan_put(&writer, b, "key", 3)
+	kv_scan_put(&writer, b, "key", 4)
+	kv_scan_put(&writer, b, "key", 5)
+	kv_recover_wait_entries(&recovered, 2)
+	replacement := kv_recover_consumer_name(&writer, stream)
+	defer delete(replacement)
+	assert(consumer != replacement && slice.equal(recovered.revisions[:], []u64{4, 5}))
+
+	// After callbacks have advanced the cursor, another deletion must resume
+	// after revision 5, not replay the still-retained entries at 4 and 5.
+	kv_recover_delete_consumer(&writer, stream, replacement)
+	kv_scan_put(&writer, b, "key", 6)
+	kv_scan_put(&writer, b, "key", 7)
+	kv_recover_wait_entries(&recovered, 4)
+	latest := kv_recover_consumer_name(&writer, stream)
+	defer delete(latest)
+	assert(latest != consumer && latest != replacement)
+	assert(slice.equal(recovered.revisions[:], []u64{4, 5, 6, 7}) && !recovered.done && recovered.snapshot_count == 0)
+	assert(watcher.state == .Ready && lifecycle[.Disconnected] == 1 && lifecycle[.Reconnected] == 1)
+	close(&watcher)
+	kv_scan_wait(&recovered, nats.Error.Disconnected)
+	assert(lifecycle[.Closed] == 1 && js.kv_stop(&watcher, recovered.id) == .Invalid_Argument)
+	fmt.println("PASS: KV resume floor survived consumer loss before delivery; second loss resumed after the last revision without duplicates or a Core reconnect")
+}
+
+kv_recover_delete_consumer :: proc(c: ^nats.Connection, stream, consumer: string) {
 	removed := false
-	_, err = js.consumer_delete(&writer, "KV_WATCH_CONSUMER_LOSS", consumer,
+	_, err := js.consumer_delete(c, stream, consumer,
 		proc(_: ^nats.Connection, result: js.Delete_Result, err: js.Error, data: rawptr) {
 			assert(err == nil && result.success)
 			(^bool)(data)^ = true
 		}, &removed)
 	assert(err == .None && nbio.run_until(&removed) == nil && removed)
-	kv_scan_put(&writer, b, "key", 2)
-	kv_recover_wait_entries(&recovered, 2)
-	replacement := kv_recover_consumer_name(&writer)
-	defer delete(replacement)
-	assert(consumer != replacement && slice.equal(recovered.revisions[:], []u64{1, 2}) && recovered.snapshot_count == 1)
-	assert(watcher.state == .Ready && lifecycle[.Disconnected] == 1 && lifecycle[.Reconnected] == 1)
-	close(&watcher)
-	kv_scan_wait(&recovered, nats.Error.Disconnected)
-	assert(lifecycle[.Closed] == 1 && js.kv_stop(&watcher, recovered.id) == .Invalid_Argument)
-	fmt.println("PASS: KV recovery recreated a broker-deleted consumer without a Core reconnect; explicit close still terminated")
 }
 
 kv_recover_wait_entries :: proc(r: ^KV_Scan_Probe, count: int) {
@@ -113,7 +134,7 @@ kv_recover_wait_entries :: proc(r: ^KV_Scan_Probe, count: int) {
 	assert(!r.done && len(r.revisions) == count, fmt.tprintf("watch: revisions %v, terminal error %v", r.revisions, r.err))
 }
 
-kv_recover_consumer_name :: proc(c: ^nats.Connection, stream := "KV_WATCH_CONSUMER_LOSS") -> string {
+kv_recover_consumer_name :: proc(c: ^nats.Connection, stream: string) -> string {
 	name: string
 	_, err := js.consumer_names(c, stream, 0,
 		proc(_: ^nats.Connection, page: js.Names_Page, err: js.Error, data: rawptr) {

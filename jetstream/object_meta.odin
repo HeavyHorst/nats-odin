@@ -32,16 +32,21 @@ Object_Meta_Handler :: #type proc(^nats.Connection, Object_Meta_Result, Object_S
 // commits are not atomic; after partial completion read both names before retrying.
 object_update_meta :: proc(c: ^nats.Connection, bucket: Object_Bucket, name: string, meta: Object_Meta,
 	handler: Object_Meta_Handler, data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
-	if handler == nil || len(meta.name) == 0 || len(meta.name) > OBJECT_MAX_NAME ||
-	   !utf8.valid_string(meta.name) || !utf8.valid_string(meta.description) { return .Invalid_Argument }
+	if handler == nil || len(meta.name) == 0 || !valid_object_meta(meta) { return .Invalid_Argument }
+	return start_object(c, bucket, name, {mode = .Update_Meta, data = data, meta_update = {handler = handler, meta = meta}}, timeout)
+}
+
+@(private)
+valid_object_meta :: proc(meta: Object_Meta) -> bool {
+	if len(meta.name) > OBJECT_MAX_NAME || !utf8.valid_string(meta.name) || !utf8.valid_string(meta.description) { return false }
 	for key, values in meta.headers {
-		if !valid_object_meta_key(key) { return .Invalid_Argument }
-		for value in values { if !utf8.valid_string(value) { return .Invalid_Argument } }
+		if !valid_object_meta_key(key) { return false }
+		for value in values { if !utf8.valid_string(value) { return false } }
 	}
 	for key, value in meta.metadata {
-		if !valid_object_meta_key(key) || !utf8.valid_string(value) { return .Invalid_Argument }
+		if !valid_object_meta_key(key) || !utf8.valid_string(value) { return false }
 	}
-	return start_object(c, bucket, name, {mode = .Update_Meta, data = data, meta_update = {handler = handler, meta = meta}}, timeout)
+	return true
 }
 
 @(private)
@@ -81,7 +86,6 @@ prepare_object_meta_update :: proc(p: ^Object_Operation, a: mem.Allocator) {
 
 @(private)
 start_object_meta_update :: proc(p: ^Object_Operation) {
-	if opts, ok := p.info.options.?; ok && opts.link != nil { finish_object(p, Object_Error.Unsupported_Link); return }
 	m := p.meta_update.meta
 	p.info.name, p.info.description, p.info.headers, p.info.metadata = m.name, m.description, m.headers, m.metadata
 	if m.name == p.name { publish_object_meta_update(p, p.info, p.meta_subject, p.revision, false); return }
@@ -153,7 +157,9 @@ on_object_meta_target_ack :: proc(_: ^nats.Connection, ack: Pub_Ack, err: Error,
 	random: [16]byte
 	crypto.rand_bytes(random[:])
 	nuid := string(hex.encode(random[:], allocator = mem.dynamic_arena_allocator(&p.arena)))
-	publish_object_meta_update(p, {name = p.name, bucket = p.bucket, nuid = nuid, deleted = true}, p.meta_subject, p.revision, true)
+	options: Maybe(Object_Options)
+	if current, present := p.info.options.?; present && current.link != nil { options = current }
+	publish_object_meta_update(p, {name = p.name, bucket = p.bucket, nuid = nuid, deleted = true, options = options}, p.meta_subject, p.revision, true)
 }
 
 @(private)

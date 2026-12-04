@@ -24,6 +24,88 @@ func main() {
 	defer c.Close()
 	js := must(jetstream.New(c))
 	switch os.Args[2] {
+	case "parity-setup":
+		// Go's defaults leave both broker limits uncapped; Odin's default
+		// max value size is bounded, so use a Go-created bucket for this case.
+		must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "PARITY_UNCAPPED"}))
+		kv := must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{
+			Bucket: "PARITY_GO", Storage: jetstream.MemoryStorage, History: 4,
+			MaxBytes: 65536, MaxValueSize: 1024, TTL: time.Minute,
+			LimitMarkerTTL: 2 * time.Second, Metadata: map[string]string{"owner": "Go"},
+		}))
+		must(kv.Put(ctx, "old", []byte{1}))
+		must(kv.Put(ctx, "dead", []byte{2}))
+		must(kv.Put(ctx, "old", []byte{3}))
+		if err := kv.Delete(ctx, "dead"); err != nil {
+			log.Fatal(err)
+		}
+		must(kv.Create(ctx, "new", []byte{5}, jetstream.KeyTTL(60500*time.Millisecond)))
+		// Verify the pinned Go implementation, not just an inferred policy.
+		for _, opt := range []jetstream.WatchOpt{jetstream.IncludeHistory(), jetstream.UpdatesOnly()} {
+			w := must(kv.WatchAll(ctx, opt, jetstream.ResumeFromRevision(3)))
+			for _, revision := range []uint64{3, 4, 5} {
+				select {
+				case e := <-w.Updates():
+					if e == nil || e.Revision() != revision {
+						log.Fatalf("Go combined resume: got %v, want revision %d", e, revision)
+					}
+				case <-ctx.Done():
+					log.Fatal(ctx.Err())
+				}
+			}
+			if err := w.Stop(); err != nil {
+				log.Fatal(err)
+			}
+		}
+		for _, floor := range []uint64{0, 3, 4, 6} {
+			list := must(kv.ListKeys(ctx, jetstream.IncludeHistory(), jetstream.ResumeFromRevision(floor)))
+			got := make(map[string]bool)
+			for key := range list.Keys() {
+				got[key] = true
+			}
+			want := 3
+			if floor == 3 {
+				want = 2
+			}
+			if floor == 4 {
+				want = 1
+			}
+			if floor == 6 {
+				want = 0
+			}
+			if len(got) != want || floor == 0 && !got["dead"] || floor == 3 && !got["old"] || floor <= 4 && !got["new"] {
+				log.Fatalf("Go historical keys from %d: %v", floor, got)
+			}
+		}
+		fmt.Println("PASS: nats.go combined watch policies, historical/resumed key listing and fractional TTL fixture")
+	case "parity-verify":
+		kv := must(js.KeyValue(ctx, "PARITY_ODIN"))
+		s := must(kv.Status(ctx))
+		cfg := s.(*jetstream.KeyValueBucketStatus).StreamInfo().Config
+		if cfg.Storage != jetstream.FileStorage || cfg.MaxBytes != 131072 || cfg.MaxMsgSize != 2048 ||
+			s.History() != 4 || s.TTL() != time.Minute || s.LimitMarkerTTL() != 2*time.Second ||
+			!s.IsCompressed() || s.Metadata()["owner"] != "Odin" || s.Values() != 3 || s.Bytes() == 0 {
+			log.Fatalf("Odin config/status: %+v", cfg)
+		}
+		stream := must(js.Stream(ctx, "KV_PARITY_ODIN"))
+		timed := must(stream.GetMsg(ctx, 3))
+		if ttl := must(time.ParseDuration(timed.Header.Get("Nats-TTL"))); ttl != 60500*time.Millisecond {
+			log.Fatalf("Odin TTL header changed duration: %s", ttl)
+		}
+		if e := must(kv.Get(ctx, "timed")); !bytes.Equal(e.Value(), []byte{9}) {
+			log.Fatalf("Odin fractional-TTL value: %v", e.Value())
+		}
+		if _, err := kv.Update(ctx, "cas-zero", []byte{10}, 0); !errors.Is(err, jetstream.ErrKeyExists) {
+			log.Fatalf("Go Update(0) accepted an existing tombstone: %v", err)
+		}
+		g := must(js.KeyValue(ctx, "PARITY_GO"))
+		gs := must(g.Status(ctx))
+		gc := gs.(*jetstream.KeyValueBucketStatus).StreamInfo().Config
+		if gc.Storage != jetstream.MemoryStorage || gc.MaxBytes != 32768 || gc.MaxMsgSize != 1536 ||
+			gs.History() != 3 || gs.TTL() != time.Minute || gs.LimitMarkerTTL() != 2*time.Second || gs.Metadata()["owner"] != "Go" {
+			log.Fatalf("Odin update of Go config: %+v", gc)
+		}
+		fmt.Println("PASS: nats.go verified Odin config/status, TTL wire duration, CAS-zero and Go bucket update")
 	case "setup":
 		must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "TINY_GO", MaxValueSize: 1}))
 		must(js.CreateStream(ctx, jetstream.StreamConfig{

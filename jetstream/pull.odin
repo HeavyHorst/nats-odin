@@ -1,9 +1,9 @@
 package jetstream
 
 import "../nats"
+import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
-import "core:strconv"
 import "core:strings"
 import "core:time"
 
@@ -14,6 +14,16 @@ Fetch_Result :: struct { received: int, end: Fetch_End, error: Error }
 Fetch_Handler :: #type proc(c: ^nats.Connection, msg: nats.Message, data: rawptr)
 Fetch_Done :: #type proc(c: ^nats.Connection, result: Fetch_Result, data: rawptr)
 
+// Priority group parameters are checked by the broker against its configuration.
+// Reuse Nats-Pin-Id from deliveries as id for subsequent pinned pulls.
+Pull_Priority :: struct {
+	group: string `json:",omitempty"`,
+	id: string `json:",omitempty"`,
+	min_pending, min_ack_pending: i64 `json:",omitempty"`,
+	priority: u8 `json:",omitempty"`,
+	pinned: bool `json:"-"`, // The named group uses the pinned_client policy.
+}
+
 @(private) Pull :: struct {
 	sid: nats.Subscription_ID,
 	stream, consumer: string, // Owned only for heartbeat-enabled one-shot pulls.
@@ -21,6 +31,7 @@ Fetch_Done :: #type proc(c: ^nats.Connection, result: Fetch_Result, data: rawptr
 	bytes_left: i64,
 	terminal_count: Maybe(int),
 	no_wait, confirmed_end: bool,
+	pinned: bool,
 	on_message: Fetch_Handler,
 	on_done: Fetch_Done,
 	data: rawptr,
@@ -40,32 +51,34 @@ Fetch_Done :: #type proc(c: ^nats.Connection, result: Fetch_Result, data: rawptr
 // silent intervals fail the pull with .No_Heartbeat; zero disables monitoring.
 fetch :: proc(c: ^nats.Connection, stream, consumer: string, batch: int,
 	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {},
-	idle_heartbeat: time.Duration = 0, max_bytes: i64 = 0) -> (Fetch_ID, nats.Error) {
+	idle_heartbeat: time.Duration = 0, max_bytes: i64 = 0, priority: Pull_Priority = {}) -> (Fetch_ID, nats.Error) {
 	if timeout <= 0 { return 0, .Invalid_Argument }
 	return fetch_until(c, stream, consumer, batch, time.tick_add(time.tick_now(), timeout), on_message, on_done, data,
-		max_bytes = max_bytes, route = route, idle_heartbeat = idle_heartbeat)
+		max_bytes = max_bytes, route = route, idle_heartbeat = idle_heartbeat, priority = priority)
 }
 
 fetch_no_wait :: proc(c: ^nats.Connection, stream, consumer: string, batch: int,
 	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {},
-	max_bytes: i64 = 0) -> (Fetch_ID, nats.Error) {
+	max_bytes: i64 = 0, priority: Pull_Priority = {}) -> (Fetch_ID, nats.Error) {
 	if timeout <= 0 { return 0, .Invalid_Argument }
 	return fetch_until(c, stream, consumer, batch, time.tick_add(time.tick_now(), timeout), on_message, on_done, data,
-		no_wait = true, max_bytes = max_bytes, route = route)
+		no_wait = true, max_bytes = max_bytes, route = route, priority = priority)
 }
 
 fetch_until :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, deadline: time.Tick,
 	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr = nil, no_wait := false, route: Route = {},
-	idle_heartbeat: time.Duration = 0, max_bytes: i64 = 0) -> (Fetch_ID, nats.Error) {
+	idle_heartbeat: time.Duration = 0, max_bytes: i64 = 0, priority: Pull_Priority = {}) -> (Fetch_ID, nats.Error) {
 	return fetch_batch(c, stream, consumer, batch, deadline, on_message, on_done, data, no_wait,
-		max_bytes = max_bytes, route = route, idle_heartbeat = idle_heartbeat)
+		max_bytes = max_bytes, route = route, idle_heartbeat = idle_heartbeat, priority = priority)
 }
 
 @(private)
 fetch_batch :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, deadline: time.Tick,
 	on_message: Fetch_Handler, on_done: Fetch_Done, data: rawptr, no_wait: bool, broker_expiry: time.Duration = 0,
-	confirmed_end := false, max_bytes: i64 = 0, route: Route = {}, idle_heartbeat: time.Duration = 0) -> (Fetch_ID, nats.Error) {
-	if !valid_name(stream) || !valid_name(consumer) || batch <= 0 || batch > MAX_BATCH || max_bytes < 0 ||
+	confirmed_end := false, max_bytes: i64 = 0, route: Route = {}, idle_heartbeat: time.Duration = 0,
+	priority: Pull_Priority = {}) -> (Fetch_ID, nats.Error) {
+	if c == nil || !valid_name(stream) || !valid_name(consumer) || batch <= 0 || batch > MAX_BATCH || max_bytes < 0 ||
+		priority.min_pending < 0 || priority.min_ack_pending < 0 || priority.pinned && priority.group == "" ||
 		on_message == nil || on_done == nil { return 0, .Invalid_Argument }
 	remaining := time.tick_diff(time.tick_now(), deadline)
 	if remaining <= 0 { return 0, .Timeout }
@@ -78,19 +91,30 @@ fetch_batch :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, d
 		if !supports_pull_bytes(nats.server_info(c).version) { return 0, .Unsupported_Server }
 	}
 	subject := api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.MSG.NEXT.%s.%s", stream, consumer)
-	payload_buf: [128]byte
-	limits_buf: [32]byte
-	limits := fmt.bprintf(limits_buf[:], `,"max_bytes":%d`, max_bytes) if max_bytes > 0 else ""
-	heartbeat_buf: [40]byte
-	heartbeat := fmt.bprintf(heartbeat_buf[:], `,"idle_heartbeat":%d`, i64(idle_heartbeat)) if idle_heartbeat > 0 else ""
-	payload := fmt.bprintf(payload_buf[:], `%s%d%s,"no_wait":true}`, `{"batch":`, batch, limits) if no_wait else
-		fmt.bprintf(payload_buf[:], `%s%d%s,"expires":%d%s}`, `{"batch":`, batch, limits, i64(expiry), heartbeat)
-	p := new_clone(Pull{batch = batch, bytes_left = max_bytes, no_wait = no_wait, confirmed_end = confirmed_end,
+	request := struct {
+		batch: int,
+		max_bytes: Maybe(i64) `json:",omitempty"`,
+		expires, idle_heartbeat: Maybe(time.Duration) `json:",omitempty"`,
+		no_wait: Maybe(bool) `json:",omitempty"`,
+		group, id: string `json:",omitempty"`,
+		min_pending, min_ack_pending: Maybe(i64) `json:",omitempty"`,
+		priority: Maybe(u8) `json:",omitempty"`,
+	}{batch = batch, group = priority.group, id = priority.id}
+	if priority.min_pending > 0 { request.min_pending = priority.min_pending }
+	if priority.min_ack_pending > 0 { request.min_ack_pending = priority.min_ack_pending }
+	if priority.priority > 0 { request.priority = priority.priority }
+	if max_bytes > 0 { request.max_bytes = max_bytes }
+	if no_wait { request.no_wait = true } else { request.expires = expiry }
+	if idle_heartbeat > 0 { request.idle_heartbeat = idle_heartbeat }
+	payload, encode_err := json.marshal(request)
+	if encode_err != nil { return 0, .Invalid_Argument }
+	defer delete(payload)
+	p := new_clone(Pull{batch = batch, bytes_left = max_bytes, no_wait = no_wait, confirmed_end = confirmed_end, pinned = priority.pinned,
 		on_message = on_message, on_done = on_done, data = data, allocator = context.allocator})
 	if idle_heartbeat > 0 && !confirmed_end {
 		p.stream, p.consumer = strings.clone(stream), strings.clone(consumer)
 	}
-	sid, err := nats.request_replies_until(c, subject, transmute([]byte)payload, deadline, on_pull_message, on_pull_done, p,
+	sid, err := nats.request_replies_until(c, subject, payload, deadline, on_pull_message, on_pull_done, p,
 		idle_timeout = 2 * idle_heartbeat)
 	if err != .None { free_pull(p); return 0, err }
 	p.sid = sid
@@ -98,13 +122,14 @@ fetch_batch :: proc(c: ^nats.Connection, stream, consumer: string, batch: int, d
 }
 
 next :: proc(c: ^nats.Connection, stream, consumer: string, on_message: Fetch_Handler, on_done: Fetch_Done,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}, idle_heartbeat: time.Duration = 0) -> (Fetch_ID, nats.Error) {
-	return fetch(c, stream, consumer, 1, on_message, on_done, data, timeout, route = route, idle_heartbeat = idle_heartbeat)
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}, idle_heartbeat: time.Duration = 0,
+	priority: Pull_Priority = {}) -> (Fetch_ID, nats.Error) {
+	return fetch(c, stream, consumer, 1, on_message, on_done, data, timeout, route = route, idle_heartbeat = idle_heartbeat, priority = priority)
 }
 
 next_no_wait :: proc(c: ^nats.Connection, stream, consumer: string, on_message: Fetch_Handler, on_done: Fetch_Done,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}) -> (Fetch_ID, nats.Error) {
-	return fetch_no_wait(c, stream, consumer, 1, on_message, on_done, data, timeout, route = route)
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}, priority: Pull_Priority = {}) -> (Fetch_ID, nats.Error) {
+	return fetch_no_wait(c, stream, consumer, 1, on_message, on_done, data, timeout, route = route, priority = priority)
 }
 
 cancel_fetch :: proc(c: ^nats.Connection, id: Fetch_ID) -> nats.Error {
@@ -212,7 +237,12 @@ on_pull_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
 	}
 	filled := p.result.received + 1 == p.batch
 	if p.bytes_left > 0 {
-		size := i64(len(msg.subject)) + i64(len(msg.reply)) + i64(len(msg.headers)) + i64(len(msg.data))
+		header_size := len(msg.headers)
+		if p.pinned {
+			_, added := pull_pin_header(msg)
+			header_size -= added
+		}
+		size := i64(len(msg.subject)) + i64(len(msg.reply)) + i64(header_size) + i64(len(msg.data))
 		if size > p.bytes_left {
 			p.result.error = Client_Error.Invalid_Response
 			_ = nats.end_reply_stream(c, p.sid, .None)
@@ -233,6 +263,22 @@ on_pull_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
 	if !p.confirmed_end { nats.set_reply_stream_idle(c, p.sid, true) }
 	p.on_message(c, msg, p.data)
 	if filled || have_count && p.result.received == terminal_count { _ = nats.end_reply_stream(c, p.sid, .None) }
+}
+
+// The broker appends its pin after the stored headers, after charging the pull.
+@(private)
+pull_pin_header :: proc(msg: nats.Message) -> (pin: string, added: int) {
+	fields := nats.header_fields(msg)
+	initial := len(fields)
+	for len(fields) > 2 {
+		before := len(fields)
+		field, ok := nats.next_header(&fields)
+		if !ok { break }
+		if fields == "\r\n" && strings.equal_fold(field.name, "Nats-Pin-Id") {
+			return field.value, len(msg.headers) if before == initial else before - len(fields)
+		}
+	}
+	return "", 0
 }
 
 @(private)
@@ -277,9 +323,17 @@ valid_ack :: proc(subject: string) -> bool {
 	return ok
 }
 
-@(private) Pull_Metadata :: struct {
+// Strings borrow the message's ACK subject. timestamp is Unix nanoseconds;
+// revision is the stream sequence, sequence the consumer sequence.
+Message_Metadata :: struct {
 	stream, consumer: string,
 	deliveries, revision, sequence, timestamp, pending: u64,
+	domain: string,
+}
+@(private) Pull_Metadata :: Message_Metadata
+
+message_metadata :: proc(msg: nats.Message) -> (Message_Metadata, bool) {
+	return pull_metadata(msg.reply)
 }
 
 @(private)
@@ -301,12 +355,12 @@ pull_metadata :: proc(subject: string) -> (meta: Pull_Metadata, ok: bool) {
 	}
 	values: [5]u64
 	for token, i in tokens[start:start+5] {
-		for b in transmute([]byte)token { if b < '0' || b > '9' { return } }
-		value, parsed := strconv.parse_u64(token, 10)
+		value, parsed := pull_decimal(token)
 		if !parsed { return }
 		values[i] = value
 	}
-	return {tokens[start-2], tokens[start-1], values[0], values[1], values[2], values[3], values[4]}, true
+	domain := tokens[0] if start == 4 && tokens[0] != "_" else ""
+	return {tokens[start-2], tokens[start-1], values[0], values[1], values[2], values[3], values[4], domain}, true
 }
 
 ack :: proc(c: ^nats.Connection, ack_subject: string) -> nats.Error {
@@ -332,6 +386,13 @@ in_progress :: proc(c: ^nats.Connection, ack_subject: string) -> nats.Error {
 // Tells this consumer to stop redelivering the message.
 term :: proc(c: ^nats.Connection, ack_subject: string) -> nats.Error {
 	return publish_ack(c, ack_subject, "+TERM")
+}
+
+// Server 2.10.4+ includes this reason in the termination advisory.
+term_with_reason :: proc(c: ^nats.Connection, ack_subject, reason: string) -> nats.Error {
+	payload := strings.concatenate({"+TERM ", reason})
+	defer delete(payload)
+	return publish_ack(c, ack_subject, payload)
 }
 
 @(private)

@@ -99,6 +99,8 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 		return
 	}
 	if mode == "race" {
+		object_probe_stream_interrupt(endpoint)
+		object_probe_link_wire(endpoint)
 		object_probe_read_race(endpoint)
 		object_probe_bucket_pages(endpoint)
 		object_probe_bucket_upsert_wire(endpoint)
@@ -109,6 +111,7 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 	if mode == "lost-ack" { object_probe_lost_ack(endpoint); return }
 	if mode == "watch" { object_probe_watch(endpoint); return }
 	if mode == "scan-script" { object_probe_scan_script(endpoint); return }
+	if mode == "parity" { object_probe_parity(endpoint); return }
 	c: nats.Connection
 	connect(&c, endpoint)
 	defer close(&c)
@@ -127,10 +130,13 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 		assert(js.object_get(&c, go_bucket, "path/é.世界 >", object_probe_value, &r) == .None)
 		object_probe_wait(&r)
 		assert(r.size == u64(len(value)) && r.chunks == 4)
-		for name, i in ([4]string{"missing-chunk", "bad-digest", "over-chunk", "link"}) {
+		r = {want = value, check_value = true, check_metadata = true}
+		assert(js.object_get(&c, go_bucket, "link", object_probe_value, &r) == .None)
+		object_probe_wait(&r)
+		for name in ([3]string{"missing-chunk", "bad-digest", "over-chunk"}) {
 			r = {}
 			assert(js.object_get(&c, go_bucket, name, object_probe_value, &r) == .None)
-			object_probe_wait(&r, js.Object_Error.Bad_Object if i < 3 else js.Object_Error.Unsupported_Link)
+			object_probe_wait(&r, js.Object_Error.Bad_Object)
 		}
 		r = {check_value = true}
 		assert(js.object_get(&c, go_bucket, "empty", object_probe_value, &r) == .None)
@@ -214,7 +220,7 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 	assert(js.object_get(&c, bucket, "replace", object_probe_value, &r) == .None)
 	object_probe_wait(&r)
 
-	// A Go-style bucket with TTL can expire a chunk before Put commits.
+	// TTL is record expiry, including chunks, matching Go's stream setting.
 	done := false
 	_, ttl_err := js.stream_create(&c, {name = "OBJ_TTL_OBJ", subjects = {"$O.TTL_OBJ.C.>", "$O.TTL_OBJ.M.>"},
 		max_age = time.Hour, discard_new = true, allow_rollup = true, allow_direct = true},
@@ -225,7 +231,7 @@ integration_object :: proc(endpoint: net.Endpoint, mode: string) {
 	assert(ttl_err == .None && nbio.run_until(&done) == nil && done)
 	r = {}
 	assert(js.object_bucket_open(&c, "TTL_OBJ", object_probe_bucket, &r) == .None)
-	object_probe_wait(&r, js.Object_Error.Bad_Bucket)
+	object_probe_wait(&r)
 	r = {}
 	assert(js.object_bucket_delete(&c, "TTL_OBJ", object_probe_deleted, &r) == .None)
 	object_probe_wait(&r)
@@ -1158,10 +1164,23 @@ object_probe_lost_ack :: proc(endpoint: net.Endpoint) {
 	object_probe_put_delete(&c)
 	object_probe_rename_races(&c)
 	r: Object_Probe_Result
+	assert(js.object_bucket_create(&c, {name = "ACK_STREAM", storage = .Memory}, object_probe_bucket, &r) == .None)
+	object_probe_wait(&r)
+	value := []byte{9, 46, 83}
+	p := Object_Stream_Probe{total = len(value)}
+	assert(js.object_put_stream(&c, r.bucket, {name = "item"}, object_stream_source, object_stream_done, &p, timeout = time.Second) == .None)
+	object_probe_wait(&p.result, nats.Error.Timeout)
+	flush(&c)
+	stream_read := Object_Probe_Result{want = value, check_value = true}
+	assert(js.object_get(&c, r.bucket, "item", object_probe_value, &stream_read) == .None)
+	object_probe_wait(&stream_read)
+	assert(stream_read.revision == 2 && stream_read.chunks == 1)
+
+	r = {}
 	assert(js.object_bucket_create(&c, {name = "ACK_OBJ", storage = .Memory}, object_probe_bucket, &r) == .None)
 	object_probe_wait(&r)
 	bucket := r.bucket
-	value := []byte{3, 1, 4}
+	value = {3, 1, 4}
 	r = {}
 	assert(js.object_put(&c, bucket, "item", value, object_probe_value, &r, timeout = time.Second) == .None)
 	object_probe_wait(&r, nats.Error.Timeout)
@@ -1176,8 +1195,8 @@ object_probe_lost_ack :: proc(endpoint: net.Endpoint) {
 	read = {}
 	assert(js.object_get(&c, bucket, "item", object_probe_value, &read) == .None)
 	object_probe_wait(&read, nats.Error.Disconnected)
-	assert(nbio.run() == nil && c.state == .Closed && r.done && read.done)
-	fmt.println("PASS: stored metadata survives lost PubAck; disconnect during Get completes once without data")
+	assert(nbio.run() == nil && c.state == .Closed && p.completions == 1 && p.calls == 1 && r.done && read.done)
+	fmt.println("PASS: committed buffered and streaming Puts remain readable after lost metadata PubAcks; disconnect during Get completes once without data")
 }
 
 // Start requests with a tracking allocator, then deliver callbacks under the

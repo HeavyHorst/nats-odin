@@ -19,6 +19,7 @@ Stream_Subject_Transform :: struct { src, dest: string }
 Stream_Origin :: struct {
 	name: string,
 	opt_start_seq: u64 `json:",omitempty"`,
+	opt_start_time: string `json:",omitempty"`, // RFC3339, mutually exclusive with an explicit start sequence.
 	filter_subject: string `json:",omitempty"`,
 	subject_transforms: []Stream_Subject_Transform `json:",omitempty"`,
 	external: Maybe(struct { api, deliver: string }) `json:",omitempty"`,

@@ -125,3 +125,83 @@ integration_kv_config :: proc(endpoint: net.Endpoint, cluster := "", tag := "") 
 	}
 	fmt.println("PASS: advanced KV create/update/readback, republish, metadata, resets and TTL opt-in")
 }
+
+kv_parity_paths :: proc(c: ^nats.Connection) {
+	r: KV_Result
+	assert(js.bucket_open(c, "PARITY_GO", kv_opened, &r) == .None)
+	kv_wait(&r)
+	b := r.bucket
+	done := false
+	assert(js.bucket_status(c, "PARITY_GO", proc(_: ^nats.Connection, s: js.Bucket_Status, err: js.Error, data: rawptr) {
+		assert(err == nil && s.storage == "memory" && s.max_bytes == 65536 && s.max_value_size == 1024)
+		assert(s.history == 4 && s.ttl == time.Minute && s.limit_marker_ttl == 2 * time.Second && s.allow_msg_ttl)
+		assert(s.values == 5 && s.bytes > 0 && s.metadata["owner"] == "Go" && s.backing_store == "JetStream")
+		(^bool)(data)^ = true
+	}, &done) == .None)
+	assert(nbio.run_until(&done) == nil && done)
+	done = false
+	assert(js.bucket_status(c, "PARITY_UNCAPPED", proc(_: ^nats.Connection, s: js.Bucket_Status, err: js.Error, data: rawptr) {
+		assert(err == nil && s.max_bytes == -1 && s.max_value_size == -1,
+			fmt.tprintf("uncapped bucket status: %v, error: %v", s, err))
+		assert(s.values == 0 && s.bytes == 0)
+		(^bool)(data)^ = true
+	}, &done) == .None)
+	assert(nbio.run_until(&done) == nil && done)
+	kv_check(c, b, "new", {5})
+	scan: KV_Scan_Probe
+	defer kv_scan_reset(&scan)
+	for updates_only in ([]bool{false, true}) {
+		scan.stop_snapshot = true
+		err: nats.Error
+		scan.id, err = js.kv_watch(c, b, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &scan,
+			options = {include_history = !updates_only, updates_only = updates_only, resume_from_revision = 3})
+		assert(err == .None)
+		kv_scan_wait(&scan, nats.Error.Cancelled)
+		assert(scan.snapshot_count == 3 && scan.revisions[0] == 3 && scan.revisions[1] == 4 && scan.revisions[2] == 5)
+		assert(scan.keys[0] == "old" && scan.keys[1] == "dead" && scan.keys[2] == "new" && scan.ops[1] == .Delete)
+		kv_scan_reset(&scan)
+	}
+	for floor in ([]u64{0, 3, 4, 6}) {
+		_, err := js.kv_list_keys(c, b, kv_scan_key, kv_scan_done, &scan,
+			options = {include_history = true, resume_from_revision = floor})
+		assert(err == .None)
+		kv_scan_wait(&scan)
+		want := 3 if floor == 0 else 2 if floor == 3 else 1 if floor == 4 else 0
+		assert(len(scan.keys) == want)
+		if floor == 0 { assert(scan.keys[0] == "old" && scan.keys[1] == "dead" && scan.keys[2] == "new") }
+		if floor == 3 { assert(scan.keys[0] == "old" && scan.keys[1] == "new") }
+		if floor == 4 { assert(scan.keys[0] == "new") }
+		kv_scan_reset(&scan)
+	}
+	r = {}
+	assert(js.bucket_update(c, {name = "PARITY_GO", storage = .Memory, history = 3, ttl = time.Minute,
+		max_bytes = 32768, max_value_size = 1536}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	metadata := make(map[string]string)
+	defer delete(metadata)
+	metadata["owner"] = "Odin"
+	r = {}
+	assert(js.bucket_create(c, {name = "PARITY_ODIN", history = 4, ttl = time.Minute,
+		max_bytes = 131072, max_value_size = 2048, compression = true,
+		limit_marker_ttl = 2 * time.Second, metadata = metadata}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	b = r.bucket
+	r = {}
+	assert(js.update(c, b, "cas-zero", {7}, 0, kv_written, &r) == .None)
+	kv_wait(&r)
+	assert(r.revision == 1)
+	r = {}
+	assert(js.update(c, b, "cas-zero", {8}, 0, kv_written, &r) == .None)
+	kv_wait(&r, js.KV_Error.Revision_Mismatch)
+	r = {}
+	assert(js.delete_key(c, b, "cas-zero", kv_written, &r) == .None)
+	kv_wait(&r)
+	r = {}
+	assert(js.update(c, b, "cas-zero", {8}, 0, kv_written, &r) == .None)
+	kv_wait(&r, js.KV_Error.Revision_Mismatch)
+	r = {}
+	assert(js.create(c, b, "timed", {9}, kv_written, &r, ttl = 60500 * time.Millisecond) == .None)
+	kv_wait(&r)
+	assert(r.revision == 3)
+	fmt.println("PASS: Odin config/status (bounded and uncapped), combined watch resume, historical keys and CAS-zero against Go fixtures")
+}

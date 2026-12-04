@@ -21,12 +21,16 @@ KV_Scan_Entry :: struct {
 }
 KV_Watch_Options :: struct {
 	updates_only, include_history, ignore_deletes, headers_only: bool,
-	resume_from_revision: u64, // Inclusive; zero uses the default delivery policy.
+	resume_from_revision: u64, // Inclusive; nonzero overrides history/updates-only delivery, zero uses their policy.
 	auto_recover: bool, // Recreate the consumer after disconnect or consumer loss.
 }
 KV_History_Options :: struct {
 	ignore_deletes, headers_only: bool,
 	resume_from_revision: u64, // Inclusive; zero starts at the earliest retained revision.
+}
+KV_Key_Options :: struct {
+	include_history: bool, // Include retained live revisions, even behind a delete marker.
+	resume_from_revision: u64, // Inclusive; takes precedence over include_history.
 }
 KV_Scan_Handler :: #type proc(^nats.Connection, KV_Scan_Entry, rawptr)
 KV_Key_Handler :: #type proc(^nats.Connection, string, rawptr)
@@ -34,7 +38,7 @@ KV_Snapshot_Handler :: #type proc(^nats.Connection, rawptr)
 KV_Scan_Done :: #type proc(^nats.Connection, Error, rawptr)
 
 // Callbacks run on the connection's event-loop thread and borrow entries.
-// on_snapshot runs once on catch-up (or at setup for updates_only), unless stopped first.
+// on_snapshot runs once on catch-up (or at setup for updates_only without resume), unless stopped first.
 // With auto_recover, timeout also bounds each recovery episode. Keep c alive
 // and do not reuse it until the terminal callback, even if Core closes first.
 // Recovery delivers only retained revisions. After delivery, a replacement starts
@@ -43,8 +47,7 @@ KV_Scan_Done :: #type proc(^nats.Connection, Error, rawptr)
 kv_watch :: proc(c: ^nats.Connection, bucket: Bucket, on_entry: KV_Scan_Handler,
 	on_snapshot: KV_Snapshot_Handler, on_done: KV_Scan_Done, data: rawptr = nil,
 	filters: []string = nil, options: KV_Watch_Options = {}, timeout := DEFAULT_TIMEOUT) -> (KV_Scan_ID, nats.Error) {
-	if on_entry == nil || on_snapshot == nil || options.updates_only && options.include_history ||
-	   options.resume_from_revision != 0 && (options.updates_only || options.include_history) { return 0, .Invalid_Argument }
+	if on_entry == nil || on_snapshot == nil || options.updates_only && options.include_history { return 0, .Invalid_Argument }
 	return start_kv_scan(c, bucket, filters, {mode = .Watch, options = options, on_entry = on_entry,
 		on_snapshot = on_snapshot, on_done = on_done, data = data}, timeout)
 }
@@ -52,9 +55,11 @@ kv_watch :: proc(c: ^nats.Connection, bucket: Bucket, on_entry: KV_Scan_Handler,
 // Calls on_key at most once per key per listing. This is not a snapshot:
 // concurrent writes or expiration can change which keys appear.
 kv_list_keys :: proc(c: ^nats.Connection, bucket: Bucket, on_key: KV_Key_Handler,
-	on_done: KV_Scan_Done, data: rawptr = nil, filters: []string = nil, timeout := DEFAULT_TIMEOUT) -> (KV_Scan_ID, nats.Error) {
+	on_done: KV_Scan_Done, data: rawptr = nil, filters: []string = nil, timeout := DEFAULT_TIMEOUT,
+	options: KV_Key_Options = {}) -> (KV_Scan_ID, nats.Error) {
 	if on_key == nil { return 0, .Invalid_Argument }
-	return start_kv_scan(c, bucket, filters, {mode = .Keys, options = {ignore_deletes = true, headers_only = true},
+	return start_kv_scan(c, bucket, filters, {mode = .Keys, options = {ignore_deletes = true, headers_only = true,
+		include_history = options.include_history, resume_from_revision = options.resume_from_revision},
 		on_key = on_key, on_done = on_done, data = data}, timeout)
 }
 
@@ -242,7 +247,7 @@ on_kv_scan_create :: proc(c: ^nats.Connection, info: KV_Scan_Info, err: Error, d
 	}
 	// Before the first delivery, an empty/updates-only watch needs the broker's
 	// creation cursor. Running DeliverNew again would miss writes during the gap.
-	if p.options.auto_recover && !p.caught_up && (pending == 0 || p.options.updates_only) {
+	if p.options.auto_recover && !p.caught_up && (pending == 0 || p.config.deliver_policy == "new") {
 		floor, present := info.delivered.stream_seq.?
 		if !present { finish_kv_scan(p, Client_Error.Invalid_Response); return }
 		p.start_floor = max(p.start_floor, floor)
@@ -253,7 +258,7 @@ on_kv_scan_create :: proc(c: ^nats.Connection, info: KV_Scan_Info, err: Error, d
 	// A streaming service import can close its reply mapping on an empty
 	// headerless value. Metadata-only deliveries always have headers.
 	if p.route.length != 0 && !p.route.domain && !p.options.headers_only { p.batch = 1 }
-	if !p.caught_up && (pending == 0 || p.options.updates_only) { catch_up_kv_scan(p) }
+	if !p.caught_up && (pending == 0 || p.config.deliver_policy == "new") { catch_up_kv_scan(p) }
 	if p.stopped || p.mode != .Watch && p.caught_up { finish_kv_scan(p, nil); return }
 	start_kv_pull(p)
 }

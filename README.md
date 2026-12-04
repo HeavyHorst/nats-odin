@@ -196,17 +196,17 @@ server must process queued commands before closing.
 ## JetStream
 
 Import `jetstream` alongside `nats` and use the same connection and event loop.
-The package supports stream and durable pull consumer creation, info and
-deletion; confirmed publish with optional message ID and expected stream; and
-explicit ACK, NAK, and confirmed ACK. It uses the default `$JS.API` prefix.
+The package supports creation, update, info, deletion and paged listings for
+streams and durable pull consumers, plus account info. Use `stream_get_message`
+to read by sequence or last matching subject, `stream_delete_message` to
+delete by sequence, and `stream_purge` to remove all messages or only matching
+ones. Stream and consumer updates send replacement configurations, not
+patches. Use them only for settings the respective config type can represent.
 
-Use `stream_list` and `consumer_list` for detailed pages instead of names
-alone. Supply an offset for each page; `stream_list` also accepts a subject
-filter. Page contents are borrowed for the duration of the callback.
-Check `missing` and `offline` before treating a short or empty page as the
-end. A name can appear both in the results and in the diagnostics, so don't
-add their counts to compute the next offset. Retry an incomplete page or
-look up the affected entries individually.
+For `stream_list` and `consumer_list`, check `missing` and `offline` before
+treating a short or empty page as the end. A name can appear both in the
+results and in the diagnostics, so don't add their counts to compute the
+next offset. Retry an incomplete page or look up affected entries individually.
 
 The broker sets the page size. A detailed reply larger than the Core receive
 limit (1 MiB) closes the connection with `.Protocol`; changing the offset
@@ -219,10 +219,6 @@ fetching their configurations. No matches returns an empty page.
 to decide when delivery resumes. `consumer_resume` clears the pause. Neither
 operation replaces the rest of the consumer configuration.
 
-Use `stream_delete_message` to delete a message by sequence. Pass `erase = true`
-to request erasure instead of ordinary deletion. `stream_purge` removes
-messages in bulk and can restrict the purge to matching subjects.
-
 `consumer_create_or_update` applies the same replacement configuration to a
 durable pull consumer whether or not it exists. With a literal filter such as
 `orders.eu`, it uses `CONSUMER.CREATE.<stream>.<consumer>.orders.eu` under the
@@ -232,6 +228,20 @@ Long API subjects and reply inboxes can produce a `PUB` line over 1,024 bytes.
 This fits the broker default of 4,096 bytes. If you lower `max_control_line`,
 allow enough room for the whole line or the broker can reject it and close
 the connection.
+`stream_update` and `stream_create_or_update` require an explicit
+`num_replicas`; read it from `stream_info` to retain the replication factor.
+Upsert attempts CREATE only after the broker reports that UPDATE could not
+find the stream. Both requests share one deadline. The default API prefix is
+`$JS.API`.
+
+`stream_info` can return deleted sequences and paged counts for a subject
+filter. Advance by the number of subjects returned and stop at `total` or an
+empty page. Pages are not a snapshot if writers are active. Use
+`stream_get_message` with `next_by_subject` to find the first match at or after
+`sequence`. Set `direct = true` to use Direct Get on an enabled stream; a
+replica may serve stale results, and its response includes broker metadata
+headers. `stream_purge` with `sequence` removes matches strictly before that
+sequence and cannot be combined with `keep`.
 
 Use `publish` for one asynchronous, confirmed publish. To limit how many ACKs
 are outstanding, open a group with `publish_group_open`, then use
@@ -240,6 +250,10 @@ are outstanding, open a group with `publish_group_open`, then use
 `publish_group_finish` after the last submission to seal the group and get one
 completion callback after all per-message callbacks, including failures. Keep
 the group at a stable address on the connection's event loop until completion.
+Both publish calls accept `conditions` for an expected last stream sequence,
+subject sequence or message ID, and a per-message TTL of at least one second. Set a
+sequence explicitly to zero to assert no previous message. The stream must
+enable message TTL for the TTL to take effect.
 
 Use `ordered_consume` for a continuous, ACK-free pull with a temporary broker
 consumer. Use `ordered_fetch` for one batch (`batch = 1` for one message), or
@@ -385,11 +399,15 @@ requires an absent or deleted key; `update` requires the expected revision.
 `create` returns `.Key_Exists` only if its lookup sees a live value. If a
 conflicting revision disappears or changes before the retry, it returns
 `.Revision_Mismatch` instead.
+`update` with revision zero performs CAS against an absent key, like Go's
+`Update(..., 0)`. Unlike `create`, it does not retry against a delete marker.
 `delete_key` and `purge` can also take an expected revision. Both leave a marker,
 but only `purge` removes the key's prior revisions. `get` returns `.Key_Deleted`
 with the marker's revision, distinct from `.Key_Not_Found` and an empty value.
 `bucket_delete` permanently deletes the `KV_<name>` stream and its values.
 Use `bucket_status` to read the current settings and stored message counts.
+Its `storage`, `max_bytes`, and `max_value_size` fields report the broker's
+actual limits, including headers in the message-size limit.
 `bucket_list_names` and `bucket_list` stream names and statuses across broker
 pages under one deadline. Entries are borrowed, and the list is not a snapshot.
 `bucket_update` and `bucket_create_or_update` replace the exposed bucket
@@ -412,12 +430,28 @@ violations are reported through `nats.set_server_error_handler`; a request
 with no correlated reply still expires at its deadline.
 
 Buckets can use file or memory storage, 1–64 retained revisions per key, and a
-bucket TTL. Values are limited to 512 KiB by this client. An explicit
-`max_value_size` sets the broker's message limit (320 bytes to 512 KiB), which
-includes stored headers.
+bucket TTL.
+
+Odin KV accepts keys up to 512 bytes and writes values up to 512 KiB. With
+`max_value_size` unset, Odin configures the bucket's message limit to 512 KiB
+plus 320 bytes for headers. An explicit `max_value_size` (320 bytes to 512 KiB)
+counts the value and stored headers together, so a conditional write can carry
+less value data than that setting. The broker's `max_payload` also applies.
+
+The Go client has no separate KV key length cap; the key is part of a NATS
+subject and must fit in the broker's protocol line. Go's `MaxValueSize`
+defaults to no bucket-level limit, though the broker still limits each publish
+(`max_payload` defaults to 1 MiB, including headers). In a shared bucket, keep
+Go-written keys within 512 bytes and values within 512 KiB for Odin compatibility.
+A bucket message limit can constrain writes from both clients, but it does not
+limit key length. Larger values may fit a Go publish but exceed Odin's 1 MiB
+receive limit when returned as base64 inside a `STREAM.MSG.GET` JSON response.
+
 Set `allow_msg_ttl` or a positive `limit_marker_ttl` to opt in to `ttl` on
 `create` and `purge`. The latter expires the purge marker, not the purged value.
-Write TTLs are specified in whole seconds. The broker may extend a shorter
+Write TTLs must be at least one second; fractional seconds are accepted and
+sent without rounding, as in nats.go v1.47.0. Servers 2.11.9 and 2.15.3 truncate
+them to whole seconds for expiration. The broker may extend a shorter
 write TTL to `limit_marker_ttl` when history is greater than one. An expiry
 marker is reported as a purge. TTL configuration requires broker support.
 `kv_purge_deletes` trims history behind observed delete/purge markers and
@@ -450,7 +484,10 @@ Watch and `kv_list_keys` accept bucket-relative wildcard filters; omit filters
 for all keys. Duplicate and overlapping filters are rejected.
 
 `kv_list_keys` streams names without reading values. It excludes delete markers
-and emits each key at most once per listing.
+and emits each key at most once per listing. Pass `KV_Key_Options` to include
+historical live revisions or resume from an inclusive revision. With history,
+a key can appear even if its latest revision is a delete marker. Resume takes
+precedence over the default latest-per-key policy and `include_history`.
 `kv_history` streams retained revisions for one literal key. Set `headers_only`
 to omit values, `ignore_deletes` to skip delete and purge markers, or
 `resume_from_revision` to start at an inclusive revision. If no entry matches,
@@ -476,17 +513,76 @@ timeouts still end the watch. Keep the connection alive until its terminal callb
 The client attempts to delete its temporary broker consumer on completion,
 with broker inactivity expiry as a fallback.
 Set `resume_from_revision` to watch from an inclusive revision instead of
-receiving the latest revision per key.
+receiving the latest revision per key. It also takes precedence over
+`include_history` or `updates_only`; combining history and updates-only remains
+invalid. Odin sends `on_snapshot` after catch-up, including for updates-only
+setup; Go omits its nil sentinel for updates-only watches.
+
+The KV interop suite checks these policies against pinned nats.go v1.47.0 in
+both directions. An optional Hegel test generates Put/Delete/Purge programs,
+history caps, filters and resume boundaries, then compares key listing and
+watch results with an independent retained-revision model. It needs the NRC
+Odin bindings and libhegel 0.47.1, and starts a disposable loopback broker
+on `NATS_PORT` (default 5210):
+
+```sh
+NRC_ROOT=/path/to/nrc bash tools/hegel/run-kv.sh
+```
 
 ### Object Store
 
 Use `object_bucket_create` or `object_bucket_open` to obtain a copyable handle.
 `object_put`, `object_get`, `object_info`, and `object_delete` operate on the
 same chunk and metadata subjects as the Go client. Reads verify SHA-256 before
-returning data. Non-empty reads require NATS Server 2.11.9 or newer. Object
-data is held in memory, with limits of 8 MiB per operation, 512 KiB per chunk,
-and 1,024 chunks. Callback results are borrowed. Odin rejects Go buckets with
-TTL or eviction settings that can remove chunks before a write commits.
+returning data. Non-empty reads require NATS Server 2.11.9 or newer. Buffered
+Put/Get have limits of 8 MiB per operation and 1,024 chunks. Chunks are limited
+to 512 KiB in both buffered and streaming APIs. Callback results are borrowed.
+Pass `meta = Object_Meta{...}` to `object_put` to set description, headers and
+user metadata at commit; the optional metadata name must match the object name.
+Inputs are copied before the operation starts. `object_get` and
+`object_get_stream` accept `show_deleted` to return an ordinary tombstone's
+empty value. A deleted link can still resolve its live target with this option;
+the option is not propagated to deleted targets, matching Go.
+
+`object_put_stream` takes `Object_Meta` and a source callback. It lends the
+source a chunk buffer and expects `(byte_count, eof, success)`. Short reads and
+EOF with or without final bytes are supported; zero bytes without EOF fails
+with `Source_Error`. Each chunk is acknowledged before requesting more bytes.
+`object_get_stream` delivers each chunk to a sink callback; returning false
+stops the read with `Sink_Error`. Source, sink and completion share one user
+data pointer and run on the connection loop: do not block or tick it inside
+them. Streams use bounded chunk memory, with total size limited by platform
+`int` and the wire's u32 chunk count rather than the buffered API's limits.
+One timeout covers metadata lookup, link resolution and all chunks.
+
+Streaming sinks receive bytes before the final digest check. Only successful
+completion confirms the count, size and SHA-256; a failed read may already have
+delivered bytes. Write to a temporary destination and commit it after success
+when partial output must not be visible. The completion result has metadata
+but no byte slice. Go-style file/string convenience wrappers are not provided;
+adapt a source or sink instead.
+
+`object_add_link` takes a target `Object_Info` snapshot, and
+`object_add_bucket_link` takes a bucket handle. Both publish only metadata under
+`options.link`, with no chunks. The target name is bucket-relative and follows
+later replacements, not a pinned revision. Deleted targets and targets that
+are links are rejected before starting. As in Go, an existing link (including
+a deleted link) can be replaced, but a normal object or its tombstone causes
+`Name_Exists`. The destination metadata write uses CAS.
+
+Get resolves object links within or across compatible buckets, returning the
+target's metadata. It follows at most 16 links under the original deadline;
+cycles and longer chains return `Link_Limit`. Get on a bucket link returns
+`Bucket_Link`; open that bucket explicitly. Info, List and Watch return the
+link itself. Delete tombstones only the named link, never its target. Metadata
+updates and renames preserve link options. Link creation uses the supplied
+snapshot without checking that its target still exists, matching Go.
+
+Buckets support file or memory storage and optional `ttl`. TTL applies to each
+stream record, not atomically to an entire object: a slow upload can outlive
+its earliest chunks, and reads can fail during expiration, as in Go. Leave TTL
+unset on updates to retain it; explicit zero disables it. Status reports the
+current TTL. Other eviction settings that can discard chunks remain unsupported.
 
 `object_bucket_status` reads the broker's settings and storage usage (including
 chunks and metadata). `object_bucket_list_names` and `object_bucket_list` page
@@ -549,8 +645,7 @@ or a replacing `Put` on either name, even after the Odin callback returns.
 Replacing or deleting an object retains its previous chunks: a second name
 may still refer to them after a Go rename.
 Repeated changes can fill the bucket's `max_bytes` limit; deleting the entire
-bucket reclaims its storage. Streaming readers and writers and link creation
-or resolution are not supported.
+bucket reclaims its storage.
 
 `object_list` emits metadata at most once per object name and omits deleted
 objects by default. Concurrent writes can change what the listing sees. An empty
@@ -572,6 +667,16 @@ unknown, the broker can retain the consumer until its inactivity timeout.
 Watch's `timeout` bounds creation and recovery setup; each pull has a separate
 deadline.
 
+`bash tools/verify.sh object` exercises wire replies, both Go interoperability
+directions, streaming beyond 8 MiB, source/sink failures, checksum rejection,
+link collisions and cycles, safe deletion, and memory/TTL settings. It runs
+against the broker selected with `NATS_SERVER` (tested with 2.11.9 and 2.15.3).
+For generated binary payloads, chunk sizes, short reads and EOF conventions:
+
+```sh
+NRC_ROOT=/path/to/nrc bash tools/hegel/object/run.sh
+```
+
 ## Test and benchmark
 
 Tested on Linux x86-64 with Odin `dev-2026-10-nightly:84bc3fc`. The scripts start
@@ -589,6 +694,7 @@ bash tools/verify.sh core
 bash tools/verify.sh ws
 bash tools/verify.sh wss
 bash tools/verify.sh jetstream
+bash tools/verify.sh jetstream-replicas
 bash tools/verify.sh kv
 bash tools/verify-route.sh
 bash tools/verify.sh object
@@ -598,9 +704,10 @@ bash tools/verify.sh bench
 The auth suite needs Go. It generates temporary credentials using the upstream
 NATS libraries and tests acceptance and rejection against a real broker.
 
-The JetStream suite also needs Go. It exercises batch completion, timeouts,
+The JetStream suite needs Go and Python 3. It exercises batch completion, timeouts,
 redelivery, Odin/Go interoperability, and durable progress across a restart of
-the local broker with a temporary file store.
+the local broker with a temporary file store. The replica suite uses six
+consecutive ports starting at `NATS_PORT`.
 
 The KV suite needs Go and tests both directions of interoperability, revision
 races, tombstones, limits, deadlines, and persistence across broker restart.

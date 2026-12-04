@@ -9,9 +9,9 @@ import "core:strings"
 import "core:time"
 
 Bucket_Status :: struct {
-	name, backing_store, description: string,
+	name, backing_store, description, storage: string,
 	values, bytes: u64, // Values counts history and tombstones, not distinct live keys.
-	history: i64,
+	history, max_bytes, max_value_size: i64, // Limits as reported by the broker, including headers for max_value_size.
 	ttl, limit_marker_ttl: time.Duration,
 	compressed, allow_msg_ttl: bool,
 	placement: Maybe(Stream_Placement),
@@ -207,14 +207,15 @@ finish_bucket_management_info :: proc(c: ^nats.Connection, p: ^Bucket_Management
 	name := string(p.target.name[:p.target.name_len])
 	w := info.config
 	if p.status != nil {
-		settings: struct { state: Maybe(struct { messages, bytes: u64 }) }
-		if json.unmarshal(body, &settings, .JSON, allocator) != nil || settings.state == nil ||
+		response: struct { state: Maybe(struct { messages, bytes: u64 }) }
+		if json.unmarshal(body, &response, .JSON, allocator) != nil || response.state == nil ||
 		   w.max_age < 0 || w.subject_delete_marker_ttl < 0 {
 			fail_bucket_management(c, p, Client_Error.Invalid_Response)
 			return
 		}
 		p.status(c, {name = name, backing_store = "JetStream", values = info.state.messages, bytes = info.state.bytes,
 			history = w.max_msgs_per_subject, ttl = w.max_age, limit_marker_ttl = w.subject_delete_marker_ttl,
+			storage = w.storage, max_bytes = w.max_bytes, max_value_size = w.max_msg_size,
 			compressed = w.compression != "none" && w.compression != "", allow_msg_ttl = w.allow_msg_ttl,
 			description = w.description, placement = w.placement, republish = w.republish, metadata = w.metadata,
 			num_replicas = w.num_replicas}, nil, p.target.data)

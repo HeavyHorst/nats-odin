@@ -3,13 +3,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mode=${1:-test}
-case "$mode" in test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|kv|object) ;; *) echo "usage: bash tools/verify.sh [test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|kv|object]" >&2; exit 2 ;; esac
+case "$mode" in test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|jetstream-replicas|kv|object) ;; *) echo "usage: bash tools/verify.sh [test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|jetstream-replicas|kv|object]" >&2; exit 2 ;; esac
 port=${NATS_PORT:-4422}
 server=${NATS_SERVER:-nats-server}
 mkdir -p .amp/in
 scratch=$(mktemp -d .amp/in/verify.XXXXXX)
 server_pid=
 secondary_pid=
+cluster_pids=()
 probe_pid=
 proxy_pid=
 cleanup() {
@@ -17,6 +18,10 @@ cleanup() {
     if [[ -n $proxy_pid ]]; then kill "$proxy_pid" 2>/dev/null || true; wait "$proxy_pid" 2>/dev/null || true; fi
     if [[ -n $server_pid ]]; then kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; fi
     if [[ -n $secondary_pid ]]; then kill "$secondary_pid" 2>/dev/null || true; wait "$secondary_pid" 2>/dev/null || true; fi
+    if ((${#cluster_pids[@]})); then
+        kill "${cluster_pids[@]}" 2>/dev/null || true
+        wait "${cluster_pids[@]}" 2>/dev/null || true
+    fi
     rm -rf "$scratch"
 }
 trap cleanup EXIT
@@ -37,8 +42,53 @@ server_prefix=()
 client_prefix=()
 if [[ -n ${SERVER_CPUS:-} ]]; then server_prefix=(taskset -c "$SERVER_CPUS"); fi
 if [[ -n ${CLIENT_CPUS:-} ]]; then client_prefix=(taskset -c "$CLIENT_CPUS"); fi
-odin build tools/probe -o:speed -out:"$scratch/odin"
+probe_flags=()
+object_peak_env=()
+if [[ $mode == object && ${OBJECT_PROBE_PEAK:-0} == 1 ]]; then
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -shared -fPIC tools/object_heap_probe.c -o "$scratch/object-heap.so"
+    probe_flags+=(-define:OBJECT_PROBE_PEAK=true)
+    object_peak_env=(env "LD_PRELOAD=$PWD/$scratch/object-heap.so")
+fi
+odin build tools/probe -o:speed -out:"$scratch/odin" "${probe_flags[@]}"
 endpoint="127.0.0.1:$port"
+if [[ $mode == jetstream-replicas ]]; then
+    for i in 0 1 2; do
+        first_peer=$((port + 3 + (i + 1) % 3))
+        second_peer=$((port + 3 + (i + 2) % 3))
+        cat >"$scratch/r$i.conf" <<EOF
+server_name: replica-$i
+server_tags: [kv-eligible]
+jetstream { store_dir: "$scratch/store-$i" }
+cluster {
+    name: odin-replica-probe
+    listen: 127.0.0.1:$((port + 3 + i))
+    routes: [nats://127.0.0.1:$first_peer, nats://127.0.0.1:$second_peer]
+}
+EOF
+        "$server" -a 127.0.0.1 -p "$((port + i))" -c "$scratch/r$i.conf" >"$scratch/r$i.log" 2>&1 &
+        cluster_pids+=("$!")
+    done
+    for i in 0 1 2; do
+        wait_for_log 'Server is ready' "$scratch/r$i.log" "${cluster_pids[i]}" || { cat "$scratch"/r*.log >&2; exit 1; }
+    done
+    # Wait for the leader itself, not a follower's view of the election.
+    for ((attempt = 0; ; attempt++)); do
+        if grep -qF 'Self is new JetStream cluster metadata leader' "$scratch"/r*.log; then break; fi
+        if ((attempt >= 400)); then
+            echo 'JetStream metadata leader did not start' >&2
+            cat "$scratch"/r*.log >&2
+            exit 1
+        fi
+        sleep .025
+    done
+    # The R3 create in the probe checks placement readiness after election.
+    {
+        timeout 15 "$scratch/odin" jetstream-replicas "$endpoint" &&
+        timeout 15 "$scratch/odin" kv "$endpoint" management-replicas &&
+        timeout 20 "$scratch/odin" kv "$endpoint" config-replicas
+    } || { result=$?; cat "$scratch"/r*.log >&2; exit "$result"; }
+    exit
+fi
 if [[ $mode == jetstream || $mode == kv || $mode == object ]]; then
     jetstream_config=()
     if [[ $mode == kv ]]; then
@@ -60,6 +110,9 @@ if [[ $mode == jetstream || $mode == kv || $mode == object ]]; then
         timeout 30 "$scratch/odin" object "$endpoint" go
         timeout 15 "$scratch/go" "$endpoint" verify
         timeout 15 "$scratch/odin" object "$endpoint" go-rename
+        timeout 15 "$scratch/go" "$endpoint" parity-setup
+        timeout 30 "${object_peak_env[@]}" "$scratch/odin" object "$endpoint" parity
+        timeout 15 "$scratch/go" "$endpoint" parity-verify
         python3 tools/object_peer.py "$((port + 1))" "$port" >"$scratch/object-peer.log" 2>&1 &
         proxy_pid=$!
         wait_for_log LISTENING "$scratch/object-peer.log" "$proxy_pid"
@@ -88,6 +141,9 @@ if [[ $mode == jetstream || $mode == kv || $mode == object ]]; then
         timeout 15 "$scratch/odin" kv "$endpoint" config
         timeout 15 "$scratch/odin" kv "$endpoint" ttl
         (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" ./kv)
+        timeout 10 "$scratch/go" "$endpoint" parity-setup
+        timeout 15 "$scratch/odin" kv "$endpoint" parity
+        timeout 10 "$scratch/go" "$endpoint" parity-verify
         timeout 10 "$scratch/go" "$endpoint" setup
         timeout 15 "$scratch/odin" kv "$endpoint" core
         timeout 10 "$scratch/go" "$endpoint" exchange
@@ -135,7 +191,9 @@ EOF
     fi
     timeout 15 "$scratch/odin" jetstream "$endpoint" core
     (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" ./jetstream)
+    timeout 15 "$scratch/odin" jetstream-stream-options "$endpoint"
     timeout 10 "$scratch/go" "$endpoint"
+    timeout 10 "$scratch/go" "$endpoint" stream-options
     timeout 10 "$scratch/odin" jetstream "$endpoint" go-reply
     timeout 15 "$scratch/odin" jetstream "$endpoint" reconnect >"$scratch/probe.log" 2>&1 &
     probe_pid=$!
@@ -176,6 +234,7 @@ EOF
     wait_for_log 'Server is ready' "$scratch/ordered.log" "$server_pid"
     timeout 10 "$scratch/odin" jetstream-ordered-script "$endpoint"
     timeout 10 "$scratch/odin" jetstream-stored-wire "$endpoint"
+    timeout 10 "$scratch/odin" jetstream-stream-options-wire "$endpoint"
     python3 tools/jetstream_pull_peer.py "$((port + 1))" ordered-shutdown >"$scratch/ordered-shutdown.log" 2>&1 &
     proxy_pid=$!
     wait_for_log LISTENING "$scratch/ordered-shutdown.log" "$proxy_pid"

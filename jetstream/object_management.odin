@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 
@@ -18,6 +19,7 @@ Object_Bucket_Status :: struct {
 	compressed: bool, // Configured S2 compression, not necessarily active in the open file store.
 	metadata: map[string]string,
 	sealed: bool,
+	ttl: time.Duration,
 }
 Object_Bucket_Status_Handler :: #type proc(^nats.Connection, Object_Bucket_Status, Object_Store_Error, rawptr)
 Object_Bucket_List_Handler :: #type proc(^nats.Connection, Object_Bucket_Status, rawptr)
@@ -44,11 +46,11 @@ compatible_object_bucket :: proc(info: Object_Bucket_Info, name: string) -> bool
 	chunk := fmt.bprintf(chunk_buf[:], "$O.%s.C.>", name)
 	meta := fmt.bprintf(meta_buf[:], "$O.%s.M.>", name)
 	w := info.config
-	// Discard-new with a byte limit is safe; expiry or eviction can remove
-	// an acknowledged chunk before the corresponding metadata commits.
+	// TTL is stream-record expiry, as in Go; an upload can outlive its chunks.
+	// Other eviction settings remain unsupported.
 	return w.name == fmt.bprintf(name_buf[:], "OBJ_%s", name) && len(w.subjects) == 2 &&
 		((w.subjects[0] == chunk && w.subjects[1] == meta) || (w.subjects[1] == chunk && w.subjects[0] == meta)) &&
-		w.retention == "limits" && w.discard == "new" && w.max_age == 0 && w.max_msgs == -1 && w.max_msgs_per_subject == -1 &&
+		w.retention == "limits" && w.discard == "new" && w.max_age >= 0 && w.max_msgs == -1 && w.max_msgs_per_subject == -1 &&
 		(!w.allow_rollup_hdrs && w.deny_delete && w.deny_purge if w.sealed else w.allow_rollup_hdrs && !w.deny_purge) &&
 		!w.no_ack && !w.allow_msg_ttl && !w.allow_msg_counter &&
 		w.mirror == nil && len(w.sources) == 0 && w.subject_transform == nil
@@ -64,7 +66,7 @@ object_status_from_info :: proc(info: Object_Bucket_Info, name: string) -> (Obje
 		return {}, Client_Error.Invalid_Response
 	}
 	return {name, w.description, .Memory if w.storage == "memory" else .File, bytes, w.max_bytes, w.num_replicas,
-		w.placement, w.compression == "s2", w.metadata, w.sealed}, nil
+		w.placement, w.compression == "s2", w.metadata, w.sealed, time.Duration(w.max_age)}, nil
 }
 
 // Status is fresh broker readback for a compatible bucket. Variable-length
@@ -120,6 +122,7 @@ object_bucket_seal :: proc(c: ^nats.Connection, name: string, handler: Object_Bu
 	deadline: time.Tick,
 	storage: Storage,
 	max_bytes: i64,
+	ttl: time.Duration,
 	changes, create_payload: []byte,
 	seal, confirming_seal: bool,
 }
@@ -140,7 +143,8 @@ start_object_bucket_update :: proc(c: ^nats.Connection, config: Object_Bucket_Co
 		if patch_err != nil { return .Invalid_Argument }
 	}
 	err := request_object_bucket_update(c, config.name, {handler = handler, data = data, deadline = deadline,
-		storage = config.storage, max_bytes = config.max_bytes, changes = changes, create_payload = create_payload})
+		storage = config.storage, max_bytes = config.max_bytes, ttl = config.ttl.? or_else 0,
+		changes = changes, create_payload = create_payload})
 	if err == .None { changes, create_payload = nil, nil }
 	return err
 }
@@ -272,7 +276,15 @@ on_object_bucket_update_reply :: proc(c: ^nats.Connection, msg: nats.Message, er
 	if status.storage != p.storage || p.max_bytes > 0 && u64(p.max_bytes) < status.bytes {
 		p.handler(c, {}, nats.Error.Invalid_Argument, p.data); return
 	}
-	payload, valid := merge_stream_config(string(msg.data), string(p.changes), allocator)
+	window: Maybe(time.Duration)
+	if field, present := config["duplicate_window"]; p.ttl > 0 && present {
+		if !valid_object_wire_uint(field.value, u64(max(i64))) {
+			p.handler(c, {}, Client_Error.Invalid_Response, p.data); return
+		}
+		current, _ := strconv.parse_i64(field.value, 10)
+		if time.Duration(current) > p.ttl { window = p.ttl }
+	}
+	payload, valid := merge_stream_config(string(msg.data), string(p.changes), allocator, window)
 	if !valid { p.handler(c, {}, Client_Error.Invalid_Response, p.data); return }
 	if start_err := object_bucket_request_until(c, name, "UPDATE", payload, p.handler, p.data, p.deadline); start_err != .None {
 		p.handler(c, {}, start_err, p.data)

@@ -25,7 +25,8 @@ publish_group_pending :: proc(group: ^Publish_Group) -> int { return group.pendi
 // sending; a slot is released before its result callback. Use cancel_request
 // with the returned ID to stop waiting for one ACK, not to undo the publish.
 publish_group_send :: proc(group: ^Publish_Group, subject: string, payload: []byte, handler: Publish_Handler,
-	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, headers: []nats.Header = nil, msg_id := "", expected_stream := "") -> (nats.Request_ID, nats.Error) {
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, headers: []nats.Header = nil, msg_id := "", expected_stream := "",
+	conditions: Publish_Conditions = {}) -> (nats.Request_ID, nats.Error) {
 	if group.connection == nil || group.on_done != nil { return 0, .Invalid_State }
 	if handler == nil { return 0, .Invalid_Argument }
 	if group.pending == group.limit { return 0, .Backpressure }
@@ -42,7 +43,7 @@ publish_group_send :: proc(group: ^Publish_Group, subject: string, payload: []by
 		p.handler(c, ack, err, p.data)
 		g.notifying -= 1
 		publish_group_maybe_done(g)
-	}, p, timeout, headers, msg_id, expected_stream)
+	}, p, timeout, headers, msg_id, expected_stream, conditions)
 	if err != .None {
 		free(p)
 		group.pending -= 1

@@ -17,6 +17,10 @@ Ordered_Options :: struct {
 	headers_only: bool,
 	start: Ordered_Start,
 	start_time: Maybe(time.Time), // Inclusive; required with .By_Start_Time.
+	filter_subjects: []string, // Exclusive with filter_subject.
+	replay_original: bool,
+	inactive_threshold: time.Duration, // Zero uses five minutes.
+	stop_after: int, // Continuous consumption only; zero is unlimited.
 }
 
 // Deliver an ordered, continuous pull using a client-owned ephemeral consumer.
@@ -55,7 +59,11 @@ ordered_start :: proc(c: ^nats.Connection, stream: string, batch: int, on_messag
 	   (on_done == nil && on_fetched == nil) || (!no_wait && expires <= 0) || timeout <= expires ||
 	   options.start > .By_Start_Time || has_time != (options.start == .By_Start_Time) ||
 	   (options.start != .By_Start_Sequence && options.start_sequence != 0) ||
+	   options.inactive_threshold < 0 || options.stop_after < 0 ||
+	   (options.stop_after != 0 && on_fetched != nil) ||
+	   (options.filter_subject != "" && len(options.filter_subjects) > 0) ||
 	   (options.filter_subject != "" && !valid_filter(options.filter_subject)) { return 0, .Invalid_Argument }
+	for filter in options.filter_subjects { if !valid_filter(filter) { return 0, .Invalid_Argument } }
 	if c.state != .Ready { return 0, .Invalid_State }
 	if ordered_serial == max(Ordered_ID) { return 0, .Backpressure }
 	stamp: string
@@ -64,13 +72,17 @@ ordered_start :: proc(c: ^nats.Connection, stream: string, batch: int, on_messag
 		stamp, ok = time.time_to_rfc3339(start_time)
 		if !ok { return 0, .Invalid_Argument }
 	}
-	filter := ">" if options.start == .Last_Per_Subject && options.filter_subject == "" else options.filter_subject
+	filter := ">" if options.start == .Last_Per_Subject && options.filter_subject == "" && len(options.filter_subjects) == 0 else options.filter_subject
 	ordered_serial += 1
 	p := new_clone(Ordered_State{c = c, id = ordered_serial, stream = strings.clone(stream),
 		filter = strings.clone(filter), headers_only = options.headers_only, start = options.start, stamp = stamp,
 		revision = max(1, options.start_sequence) - 1, batch = batch, no_wait = no_wait,
 		expires = expires, timeout = timeout, deadline = time.tick_add(time.tick_now(), timeout), route = route,
-		on_message = on_message, on_done = on_done, on_fetched = on_fetched, data = data, allocator = context.allocator})
+		on_message = on_message, on_done = on_done, on_fetched = on_fetched, data = data, allocator = context.allocator,
+		replay_original = options.replay_original, stop_after = options.stop_after,
+		inactive_threshold = options.inactive_threshold if options.inactive_threshold > 0 else 5 * time.Minute})
+	p.filters = make([]string, len(options.filter_subjects))
+	for filter, i in options.filter_subjects { p.filters[i] = strings.clone(filter) }
 	if err := ordered_create(p); err != .None { ordered_free(p); return 0, err }
 	if ordered_active == nil { ordered_active = make(map[Ordered_ID]^Ordered_State, runtime.heap_allocator()) }
 	ordered_active[p.id] = p
@@ -96,6 +108,15 @@ ordered_stop :: proc(c: ^nats.Connection, id: Ordered_ID) -> nats.Error {
 	unreachable()
 }
 
+// Complete the active round without another pull or recovery attempt.
+ordered_drain :: proc(c: ^nats.Connection, id: Ordered_ID) -> nats.Error {
+	p, ok := ordered_active[id]
+	if !ok || p.c != c { return .Invalid_Argument }
+	p.draining = true
+	if p.phase == .Waiting { ordered_finish(p, nil) }
+	return .None
+}
+
 @(private) Ordered_Phase :: enum { Starting, Creating, Pulling, Waiting }
 @(private) Ordered_State :: struct {
 	c: ^nats.Connection,
@@ -119,11 +140,16 @@ ordered_stop :: proc(c: ^nats.Connection, id: Ordered_ID) -> nats.Error {
 	data: rawptr,
 	allocator: runtime.Allocator,
 	phase: Ordered_Phase,
-	headers_only, stopped, recovering, gap, invalid, no_wait: bool,
+	headers_only, stopped, recovering, gap, invalid, no_wait, draining: bool,
+	filters: []string,
+	replay_original: bool,
+	inactive_threshold: time.Duration,
+	stop_after: int,
 }
 
 @(private) Ordered_Create_Info :: struct {
 	stream_name, name: string,
+	config: struct { filter_subjects: []string },
 	delivered: struct { stream_seq: Maybe(u64) },
 }
 
@@ -151,11 +177,14 @@ ordered_create :: proc(p: ^Ordered_State) -> nats.Error {
 		opt_start_seq: u64 `json:",omitempty"`,
 		opt_start_time: string `json:",omitempty"`,
 		filter_subject: string `json:",omitempty"`,
+		filter_subjects: []string `json:",omitempty"`,
+		replay_policy: string,
 		mem_storage, headers_only: bool,
 		num_replicas: int,
 		inactive_threshold: time.Duration,
 	}{name, policies[p.start], "none", p.revision + 1 if p.start == .By_Start_Sequence else 0,
-	  p.stamp if p.start == .By_Start_Time else "", p.filter, true, p.headers_only, 1, 5 * time.Minute}
+	  p.stamp if p.start == .By_Start_Time else "", p.filter, p.filters, "original" if p.replay_original else "instant",
+	  true, p.headers_only, 1, p.inactive_threshold}
 	payload, json_err := json.marshal(struct { stream_name, action: string, config: type_of(config) }{p.stream, "create", config})
 	if json_err != nil { return .Invalid_Argument }
 	defer delete(payload)
@@ -179,7 +208,11 @@ on_ordered_create :: proc(_: ^nats.Connection, info: Ordered_Create_Info, err: E
 	}
 	if err == Error(nats.Error.Disconnected) || p.recovering && err == Error(nats.Error.No_Responders) { ordered_recover(p, err); return }
 	if err != nil { ordered_finish(p, err); return }
-	if info.stream_name != p.stream || info.name != string(p.name[:]) { ordered_finish(p, Client_Error.Invalid_Response); return }
+	if info.stream_name != p.stream || info.name != string(p.name[:]) ||
+	   (len(p.filters) != 0 && len(info.config.filter_subjects) == 0) {
+		ordered_finish(p, Client_Error.Invalid_Response); return
+	}
+	if p.draining { ordered_finish(p, nil); return }
 	if p.start == .New || p.start == .Last {
 		// Do not move a confirmed initial boundary if recovery precedes the first delivery.
 		floor, ok := info.delivered.stream_seq.?
@@ -201,6 +234,10 @@ ordered_pull :: proc(p: ^Ordered_State) {
 	p.phase = .Starting
 	expires := min(p.expires, remaining / 2) if p.recovering && p.on_fetched == nil else p.expires
 	batch := p.batch - p.received
+	if p.on_fetched == nil {
+		batch = p.batch
+		if p.stop_after > 0 { batch = min(batch, p.stop_after - p.received) }
+	}
 	// A streaming service import can close the reply mapping on an empty payload.
 	if p.route.length != 0 && !p.route.domain { batch = 1 }
 	context.allocator = runtime.heap_allocator()
@@ -227,7 +264,7 @@ on_ordered_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr)
 	if p.invalid || p.gap { _ = cancel_fetch(c, p.pull); return }
 	p.sequence, p.revision = meta.sequence, meta.revision
 	p.start = .By_Start_Sequence
-	if p.on_fetched != nil { p.received += 1 }
+	if p.on_fetched != nil || p.stop_after > 0 { p.received += 1 }
 	p.recovering = false
 	p.on_message(c, msg, p.data)
 }
@@ -241,6 +278,10 @@ on_ordered_pull_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: ra
 	if p.invalid { ordered_finish(p, Client_Error.Invalid_Response); return }
 	// The final delivery callback can disconnect after the batch was filled.
 	if p.on_fetched != nil && p.received == p.batch { ordered_finish(p, nil); return }
+	if p.stop_after > 0 && p.received == p.stop_after && (result.error == nil || result.error == Error(nats.Error.Disconnected)) {
+		ordered_finish(p, nil); return
+	}
+	if p.draining { ordered_finish(p, result.error); return }
 	status, has_status := result.error.(Status)
 	if p.gap || result.error == Error(nats.Error.Disconnected) || result.error == Error(nats.Error.No_Responders) ||
 	   has_status && (status.code == 409 && (status.description == "Consumer Deleted" || status.description == "Server Shutdown") ||
@@ -256,6 +297,7 @@ on_ordered_pull_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: ra
 
 @(private)
 ordered_recover :: proc(p: ^Ordered_State, err: Error) {
+	if p.draining { ordered_finish(p, err); return }
 	if p.c.state == .Closed || p.revision == max(u64) { ordered_finish(p, err); return }
 	first := !p.recovering
 	if !p.recovering {
@@ -330,5 +372,7 @@ ordered_free :: proc(p: ^Ordered_State) {
 	delete(p.stream, p.allocator)
 	delete(p.filter, p.allocator)
 	delete(p.stamp, p.allocator)
+	for filter in p.filters { delete(filter, p.allocator) }
+	delete(p.filters, p.allocator)
 	free(p, p.allocator)
 }

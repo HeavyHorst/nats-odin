@@ -304,9 +304,21 @@ on_kv_direct :: proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, da
 		else { p.handler(c, {}, status, p.data) }
 		return
 	}
+	stream, subject, revision, created, valid := direct_message_metadata(msg)
+	if !valid { p.handler(c, {}, Client_Error.Invalid_Response, p.data); return }
+	if stream != p.stream {
+		start_err := start_kv_read(c, p, false)
+		if start_err == .None { owned = false } else { p.handler(c, {}, start_err, p.data) }
+		return
+	}
+	finish_kv_read(c, p, subject, revision, created, msg)
+}
+
+@(private)
+direct_message_metadata :: proc(msg: nats.Message) -> (stream, subject: string, revision: u64, created: string, valid: bool) {
 	// Stored headers and broker metadata share the same block. Never accept
 	// metadata from a partial block or an ambiguous sequence or subject.
-	stream, subject, sequence, created: string
+	sequence: string
 	fields := nats.header_fields(msg)
 	invalid := !strings.has_prefix(msg.headers, "NATS/1.0\r\n")
 	for !invalid && fields != "\r\n" {
@@ -326,18 +338,11 @@ on_kv_direct :: proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, da
 		if field_value^ != "" || field.value == "" { invalid = true; break }
 		field_value^ = field.value
 	}
-	revision, ok := strconv.parse_u64(sequence, 10)
+	var_ok: bool
+	revision, var_ok = strconv.parse_u64(sequence, 10)
 	buf: [20]byte
-	if invalid || stream == "" || !ok || sequence != fmt.bprintf(buf[:], "%d", revision) {
-		p.handler(c, {}, Client_Error.Invalid_Response, p.data)
-		return
-	}
-	if stream != p.stream {
-		start_err := start_kv_read(c, p, false)
-		if start_err == .None { owned = false } else { p.handler(c, {}, start_err, p.data) }
-		return
-	}
-	finish_kv_read(c, p, subject, revision, created, msg)
+	valid = !invalid && stream != "" && var_ok && sequence == fmt.bprintf(buf[:], "%d", revision) && valid_rfc3339_nano(created)
+	return
 }
 
 @(private)
@@ -383,7 +388,6 @@ put :: proc(c: ^nats.Connection, bucket: Bucket, key: string, value: []byte, han
 
 update :: proc(c: ^nats.Connection, bucket: Bucket, key: string, value: []byte, revision: u64, handler: KV_Write_Handler,
 	data: rawptr = nil, timeout := DEFAULT_TIMEOUT) -> nats.Error {
-	if revision == 0 { return .Invalid_Argument }
 	return kv_mutate(c, bucket, key, value, .Put, revision, handler, data, timeout)
 }
 
@@ -415,7 +419,7 @@ kv_mutate :: proc(c: ^nats.Connection, bucket: Bucket, key: string, value: []byt
 kv_publish :: proc(c: ^nats.Connection, bucket: Bucket, key: string, value: []byte, operation: KV_Operation,
 	revision: Maybe(u64), handler: Publish_Handler, data: rawptr, deadline: time.Tick, ttl: time.Duration = 0) -> nats.Error {
 	if bucket.name_len == 0 || !valid_kv_name(key, false) { return .Invalid_Argument }
-	if ttl != 0 && (ttl < time.Second || ttl % time.Second != 0 || (!bucket.allow_ttl && bucket.mirror_len == 0)) { return .Invalid_Argument }
+	if ttl != 0 && (ttl < time.Second || (!bucket.allow_ttl && bucket.mirror_len == 0)) { return .Invalid_Argument }
 	if len(value) > bucket.max_value { return .Payload_Too_Large }
 	headers: [4]nats.Header
 	n := 0
@@ -428,7 +432,11 @@ kv_publish :: proc(c: ^nats.Connection, bucket: Bucket, key: string, value: []by
 	}
 	ttl_buf: [24]byte
 	if ttl != 0 {
-		headers[n] = {"Nats-TTL", fmt.bprintf(ttl_buf[:], "%d", i64(ttl / time.Second))}
+		// Keep the compact legacy encoding for whole seconds: headers count
+		// toward the broker's message size limit.
+		ttl_text := fmt.bprintf(ttl_buf[:], "%d", i64(ttl / time.Second)) if ttl % time.Second == 0 else
+			fmt.bprintf(ttl_buf[:], "%dns", i64(ttl))
+		headers[n] = {"Nats-TTL", ttl_text}
 		n += 1
 	}
 	b := bucket

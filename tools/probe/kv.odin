@@ -69,6 +69,7 @@ integration_kv :: proc(endpoint: net.Endpoint, mode: string) {
 	c: nats.Connection
 	connect(&c, endpoint)
 	defer close(&c)
+	if mode == "parity" { kv_parity_paths(&c); return }
 	if mode == "ttl" { kv_ttl_paths(&c); return }
 	if mode == "topology" { kv_topology_paths(&c); return }
 	if mode == "direct-mirror" { kv_direct_mirror_paths(&c); return }
@@ -484,9 +485,17 @@ kv_scan_paths :: proc(c, writer: ^nats.Connection, go_bucket: js.Bucket, endpoin
 	kv_wait(&mutation)
 	for i in 0..<35 { kv_scan_put(writer, b, fmt.tprintf("key.%02d", i), byte(i)) }
 
-	_, err = js.kv_watch(c, b, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r,
-		options = {resume_from_revision = mutation.revision - 1, include_history = true})
-	assert(err == .Invalid_Argument && !r.done)
+	// Resume takes precedence over history/new, just as Go's StartSequence.
+	for updates_only in ([]bool{false, true}) {
+		r.stop_snapshot = true
+		r.id, err = js.kv_watch(c, b, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r, filters = {"versions"},
+			options = {resume_from_revision = mutation.revision - 1, include_history = !updates_only, updates_only = updates_only,
+				auto_recover = true})
+		assert(err == .None)
+		kv_scan_wait(&r, nats.Error.Cancelled)
+		assert(r.snapshot_count == 2 && slice.equal(r.revisions[:], []u64{mutation.revision - 1, mutation.revision}))
+		kv_scan_reset(&r)
+	}
 	r.stop_snapshot = true
 	r.id, err = js.kv_watch(c, b, kv_scan_entry, kv_scan_snapshot, kv_scan_done, &r,
 		filters = {"versions"}, options = {resume_from_revision = mutation.revision - 1})
@@ -537,6 +546,17 @@ kv_scan_paths :: proc(c, writer: ^nats.Connection, go_bucket: js.Bucket, endpoin
 	kv_scan_wait(&r)
 	assert(len(r.keys) == 0)
 	kv_scan_reset(&r)
+	// Historical live values remain discoverable behind the current tombstone.
+	// Two retained puts still emit one key, and a resume at the tombstone emits none.
+	for floor in ([]u64{0, mutation.revision - 1, mutation.revision}) {
+		_, err = js.kv_list_keys(c, b, kv_scan_key, kv_scan_done, &r, filters = {"versions"},
+			options = {include_history = true, resume_from_revision = floor})
+		assert(err == .None)
+		kv_scan_wait(&r)
+		if floor == mutation.revision { assert(len(r.keys) == 0) }
+		else { assert(slice.equal(r.keys[:], []string{"versions"})) }
+		kv_scan_reset(&r)
+	}
 
 	_, err = js.kv_history(c, b, "versions", kv_scan_entry, kv_scan_done, &r)
 	assert(err == .None)

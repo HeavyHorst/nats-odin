@@ -14,6 +14,15 @@ kv_ttl_paths :: proc(c: ^nats.Connection) {
 	r = {}
 	assert(js.create(c, disabled, "timed", {1}, kv_written, &r, ttl = time.Second) == .Invalid_Argument && !r.done)
 	assert(js.purge(c, disabled, "timed", kv_written, &r, ttl = time.Second) == .Invalid_Argument && !r.done)
+	assert(js.bucket_create(c, {name = "SMALL", storage = .Memory, allow_msg_ttl = true, max_value_size = 320}, kv_opened, &r) == .None)
+	kv_wait(&r)
+	small := r.bucket
+	r = {}
+	value: [223]byte
+	assert(js.create(c, small, "limit", value[:], kv_written, &r, ttl = 5 * time.Second) == .None)
+	kv_wait(&r)
+	assert(kv_check(c, small, "limit", value[:]) == r.revision)
+	r = {}
 	assert(js.bucket_create(c, {name = "TTL_ENABLED", storage = .Memory, history = 2, limit_marker_ttl = 2 * time.Second}, kv_opened, &r) == .None)
 	kv_wait(&r)
 	b := r.bucket
@@ -22,7 +31,7 @@ kv_ttl_paths :: proc(c: ^nats.Connection) {
 	kv_wait(&r)
 	b = r.bucket
 	r = {}
-	invalid_durations := [?]time.Duration{-time.Second, time.Millisecond, 1500 * time.Millisecond}
+	invalid_durations := [?]time.Duration{-time.Second, time.Millisecond, time.Second - time.Nanosecond}
 	for invalid in invalid_durations {
 		assert(js.create(c, b, "timed", {1}, kv_written, &r, ttl = invalid) == .Invalid_Argument && !r.done)
 	}
@@ -30,12 +39,12 @@ kv_ttl_paths :: proc(c: ^nats.Connection) {
 	kv_wait(&r)
 	tombstone := r.revision
 	r = {}
-	assert(js.create(c, b, "recreated", {2}, kv_written, &r, ttl = time.Second) == .None)
+	assert(js.create(c, b, "recreated", {2}, kv_written, &r, ttl = 1500 * time.Millisecond) == .None)
 	kv_wait(&r)
 	assert(r.revision > tombstone && kv_check(c, b, "recreated", {2}) == r.revision)
 	recreated := r.revision
 	r = {}
-	assert(js.create(c, b, "timed", {3}, kv_written, &r, ttl = time.Second) == .None)
+	assert(js.create(c, b, "timed", {3}, kv_written, &r, ttl = 1500 * time.Millisecond) == .None)
 	kv_wait(&r)
 	timed := kv_check(c, b, "timed", {3})
 	watch: KV_Scan_Probe
@@ -53,7 +62,7 @@ kv_ttl_paths :: proc(c: ^nats.Connection) {
 	kv_wait(&r)
 	prior := r.revision
 	r = {}
-	assert(js.purge(c, purge_bucket, "untimed", kv_written, &r, revision = prior, ttl = time.Second) == .None)
+	assert(js.purge(c, purge_bucket, "untimed", kv_written, &r, revision = prior, ttl = 1500 * time.Millisecond) == .None)
 	kv_wait(&r)
 	assert(kv_check(c, purge_bucket, "untimed", err = js.KV_Error.Key_Deleted, operation = .Purge) == r.revision)
 	kv_check(c, purge_bucket, "untimed", err = js.KV_Error.Key_Not_Found, revision = prior)

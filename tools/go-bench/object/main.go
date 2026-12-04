@@ -48,6 +48,57 @@ func main() {
 	c := must(nats.Connect("nats://" + os.Args[1]))
 	defer c.Close()
 	js := must(jetstream.New(c))
+	if os.Args[2] == "parity-setup" {
+		bucket := must(js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "GO_PARITY", Storage: jetstream.MemoryStorage, TTL: time.Hour}))
+		info := must(bucket.PutBytes(ctx, "go-target", []byte{9}))
+		must(bucket.AddLink(ctx, "go-link", info))
+		// AddLink intentionally accepts a snapshot of an object in a bucket
+		// not yet created; links are bucket-relative names, not pinned NUIDs.
+		must(bucket.AddLink(ctx, "go-cross", &jetstream.ObjectInfo{ObjectMeta: jetstream.ObjectMeta{Name: "target/世界 >"}, Bucket: "ODIN_PARITY"}))
+		must(bucket.AddBucketLink(ctx, "go-bucket", bucket))
+		large := make([]byte, 8*1024*1024+137)
+		for i := range large {
+			large[i] = byte((i*37 + 9) % 251)
+		}
+		must(bucket.PutBytes(ctx, "go-large", large))
+		fmt.Println("PASS: Go link, memory/TTL and large streaming fixtures")
+		return
+	}
+	if os.Args[2] == "parity-verify" {
+		bucket := must(js.ObjectStore(ctx, "ODIN_PARITY"))
+		for i, size := range []int{0, 1, 128*1024 + 17, 8*1024*1024 + 137, 1025} {
+			name := fmt.Sprintf("stream-%d", i)
+			value := must(bucket.GetBytes(ctx, name))
+			require(len(value) == size, "streamed Odin object size")
+			for j, b := range value {
+				require(b == byte((j*37+9)%251), "streamed Odin object bytes")
+			}
+			info := must(bucket.GetInfo(ctx, name))
+			require(info.Description == "stream metadata" && info.Metadata["side"] == "Odin" && len(info.Headers["X-From"]) == 2, "metadata on streamed Put")
+		}
+		info := must(bucket.GetInfo(ctx, "target/世界 >"))
+		require(info.Description == "put metadata" && info.Metadata["side"] == "Odin" && info.Headers["X-From"][1] == "second", "metadata on buffered Put")
+		for _, name := range []string{"renamed-link", "deleted-link", "cross-link"} {
+			require(bytes.Equal(must(bucket.GetBytes(ctx, name)), []byte{9}), "Go resolves Odin link "+name)
+			info := must(bucket.GetInfo(ctx, name))
+			require(info.Size == 0 && info.Chunks == 0 && info.Digest == "" && info.Opts.Link != nil, "link metadata only")
+			stream := must(js.Stream(ctx, "OBJ_ODIN_PARITY"))
+			_, err := stream.GetLastMsgForSubject(ctx, "$O.ODIN_PARITY.C."+info.NUID)
+			require(errors.Is(err, jetstream.ErrMsgNotFound), "link must not write chunks")
+		}
+		_, err := bucket.Get(ctx, "bucket-link")
+		require(errors.Is(err, jetstream.ErrCantGetBucket), "Go recognizes Odin bucket link")
+		gb := must(js.ObjectStore(ctx, "GO_PARITY"))
+		require(bytes.Equal(must(gb.GetBytes(ctx, "go-target")), []byte{9}), "Delete alias preserved cross-bucket target")
+		// Go's own tombstone collision behavior is deliberately retained.
+		_, err = bucket.AddLink(ctx, "tombstone", info)
+		require(errors.Is(err, jetstream.ErrObjectAlreadyExists), "Go rejects non-link tombstone collision")
+		ttl := must(js.ObjectStore(ctx, "ODIN_TTL"))
+		status := must(ttl.Status(ctx))
+		require(status.TTL() == time.Second && status.Storage() == jetstream.MemoryStorage, "Go reads Odin TTL/memory config")
+		fmt.Println("PASS: Go reads Odin streaming data, Put metadata, relative links, bucket links, no link chunks, safe Delete and TTL")
+		return
+	}
 	value := make([]byte, 3*128*1024+17)
 	for i := range value {
 		value[i] = byte((i*37 + 9) % 251)

@@ -21,7 +21,7 @@ async def main(port, upstream):
     lookups = {}
     stale_delete = b''
     released_delete = False
-    dropped_ack = False
+    dropped_put_acks = set()
     rename_lookups = {}
     rename_lookup = b''
     released_rename = False
@@ -79,9 +79,9 @@ async def main(port, upstream):
                     stale_delete = b''
                     released_delete = True
                     continue
-                if reply.get('stream') == 'OBJ_ACK_OBJ' and reply.get('seq') == 2:
-                    assert not dropped_ack
-                    dropped_ack = True
+                if reply.get('stream') in ('OBJ_ACK_OBJ', 'OBJ_ACK_STREAM') and reply.get('seq') == 2:
+                    assert reply['stream'] not in dropped_put_acks
+                    dropped_put_acks.add(reply['stream'])
                     continue
             if fields[0] in (b'MSG', b'HMSG') and fields[1].startswith(b'$O.ACK_OBJ.C.'):
                 deliveries += 1
@@ -89,7 +89,8 @@ async def main(port, upstream):
                     break  # Broker sent the chunk; Get still has a pending pull.
             downstream.write(line + body)
             await downstream.drain()
-        assert released_delete and dropped_ack and released_rename and dropped_rename_ack and dropped_source_ack and deliveries == 2
+        assert dropped_put_acks == {'OBJ_ACK_OBJ', 'OBJ_ACK_STREAM'}
+        assert released_delete and released_rename and dropped_rename_ack and dropped_source_ack and deliveries == 2
     finally:
         sender.cancel()
         downstream.close()
