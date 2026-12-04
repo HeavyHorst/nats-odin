@@ -55,6 +55,11 @@ its pull options are used only on that first call.
   the callback gets `nats.Error.Timeout` and can call Next again. The default
   `max_wait = 0` waits until delivery or iterator termination. The pull timeout
   still applies per round, and an Ordered recovery timeout can end the iterator.
+- For ordinary `Messages`, set `report_missing_heartbeat` at `messages_start`
+  with a positive `idle_heartbeat` to report `Client_Error.No_Heartbeat` to a
+  waiting Next. The iterator keeps prefetching, and the callback can queue
+  another Next. No error is saved for a later call. The default retries silently;
+  Ordered Messages always handles missing heartbeats through its recovery path.
 - `messages_stop` detaches the pulls, discards the queue, and cancels a pending
   Next. `messages_drain` detaches pulls but preserves buffered messages; read
   through the final error to finish draining. The terminal callback runs

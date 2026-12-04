@@ -162,6 +162,24 @@ wire :: proc(c: ^nats.Connection) {
 	assert(js.messages_stop(&it) == .None && r.count == 1)
 	assert(js.messages_stop(&it) == .None && r.count == 1)
 
+	it = {connection = c, stream = "WIRE", consumer = "REPORT_HB"}
+	assert(js.messages_start(&it, {max_messages = 1, stop_after = 1, report_missing_heartbeat = true},
+		expires = Expiry, timeout = Budget, idle_heartbeat = HB) == .None)
+	Observation :: struct { iterator: ^js.Messages, errors: int, done: bool }
+	report := Observation{iterator = &it}
+	assert(js.messages_next(&it, proc(_: ^nats.Connection, msg: nats.Message, err: js.Error, data: rawptr) {
+		s := (^Observation)(data)
+		assert(err == js.Error(js.Client_Error.No_Heartbeat) && msg.subject == "" && s.errors == 0)
+		s.errors += 1
+		assert(js.messages_next(s.iterator, proc(_: ^nats.Connection, msg: nats.Message, err: js.Error, data: rawptr) {
+			s := (^Observation)(data)
+			assert(err == nil && string(msg.data) == "a" && !s.done)
+			s.done = true
+		}, s, max_wait = time.Second) == .None)
+	}, &report, max_wait = time.Second) == .None)
+	assert(nbio.run_until(&report.done) == nil && report.done && report.errors == 1)
+	assert(js.messages_stop(&it) == .None)
+
 	it = {connection = c, stream = "WIRE", consumer = "COUNT"}
 	assert(js.messages_start(&it, {max_messages = 4, threshold_messages = 2}) == .None)
 	barrier(c)

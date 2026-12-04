@@ -30,6 +30,7 @@ Messages_Options :: struct {
 	priority: Pull_Priority,
 	stop_on_disconnect: bool,
 	stop_after: int, // Limit accepted deliveries (including buffered ones); zero is unlimited.
+	report_missing_heartbeat: bool, // Standard Messages only: notify a waiting Next without stopping prefetch.
 }
 
 // Start prefetching even without a pending Next. The iterator owns copies of
@@ -51,6 +52,7 @@ messages_start_prefetch :: proc(it: ^Messages, options: Messages_Options, expire
 		opts.threshold_bytes < 0 || opts.threshold_bytes > opts.max_bytes || expires <= 0 || timeout <= expires {
 		return .Invalid_Argument
 	}
+	if ordered != nil && opts.report_missing_heartbeat { return .Invalid_Argument }
 	if ordered != nil && ordered.stop_after != 0 {
 		if opts.stop_after != 0 { return .Invalid_Argument }
 		opts.stop_after = ordered.stop_after
@@ -123,16 +125,17 @@ messages_schedule_next_timeout :: proc(p: ^Messages_State, delay: time.Duration)
 			messages_schedule_next_timeout(p, remaining)
 			return
 		}
-		messages_expire_next(p)
+		messages_complete_next(p, nats.Error.Timeout)
 	})
 }
 
 @(private)
-messages_expire_next :: proc(p: ^Messages_State) {
+messages_complete_next :: proc(p: ^Messages_State, err: Error) {
 	messages_cancel_next_timeout(p)
+	p.missing_heartbeat = false // A deferred notice belongs to this Next, not its replacement.
 	handler, data := p.handler, p.data
 	p.handler, p.data = nil, nil
-	handler(p.c, {}, nats.Error.Timeout, data)
+	handler(p.c, {}, err, data)
 }
 
 @(private)
@@ -194,6 +197,7 @@ messages_drain :: proc(it: ^Messages) -> nats.Error {
 	next_deadline: time.Tick,
 	close_waiter, reconnect_waiter: nats.Connection_Waiter,
 	waiting, busy, ended, discard, byte_blocked: bool,
+	missing_heartbeat: bool,
 	err: Error, // Terminal if ended; otherwise an ordered reset waiting for the queue to empty.
 }
 
@@ -299,7 +303,9 @@ on_messages_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: rawptr
 		case p.ordered != nil && p.err != nil: // A delivery gap cancelled this round; keep its cause.
 		case p.ordered != nil && (ordered_recoverable_pull(err) || err == Error(Client_Error.No_Heartbeat)):
 			messages_set_error(p, err)
-		case err == Error(Client_Error.No_Heartbeat) || pull_leadership_changed(err): // Replace this round's unused credit.
+		case err == Error(Client_Error.No_Heartbeat):
+			p.missing_heartbeat = p.options.report_missing_heartbeat && p.handler != nil && p.count == 0
+		case pull_leadership_changed(err): // Replace this round's unused credit.
 		case err == Error(nats.Error.Disconnected) && !p.options.stop_on_disconnect:
 		case:
 			if is_status && status.code == 423 && p.options.priority.pinned && p.options.priority.id != "" {
@@ -381,6 +387,15 @@ messages_drive :: proc(p: ^Messages_State) {
 		if !p.ended && p.options.stop_on_disconnect && (!active || session != p.session) {
 			messages_end(p, nats.Error.Disconnected)
 		}
+		if p.missing_heartbeat {
+			p.missing_heartbeat = false
+			if !p.ended && p.handler != nil && p.count == 0 {
+				err := Error(Client_Error.No_Heartbeat)
+				if p.next_timer != nil && time.tick_diff(time.tick_now(), p.next_deadline) <= 0 { err = nats.Error.Timeout }
+				messages_complete_next(p, err)
+				continue
+			}
+		}
 		if p.ended && p.pull != 0 && !p.cancelling {
 			p.cancelling = true
 			_ = cancel_fetch(p.c, p.pull)
@@ -401,7 +416,7 @@ messages_drive :: proc(p: ^Messages_State) {
 			// A receive completion can run before a due timer. Keep the
 			// entry for the next call rather than delivering past the deadline.
 			if !p.discard && p.next_timer != nil && time.tick_diff(time.tick_now(), p.next_deadline) <= 0 {
-				messages_expire_next(p)
+				messages_complete_next(p, nats.Error.Timeout)
 				continue
 			}
 			entry := p.queue[p.head]

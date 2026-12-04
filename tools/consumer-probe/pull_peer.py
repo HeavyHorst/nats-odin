@@ -227,11 +227,11 @@ def serve(conn, session, seen):
             def status(code, description):
                 return status_frame(inbox, sid, code, description)
 
-            if name in ("ONESHOT", "CONTINUOUS", "HEARTBEAT"):
+            if name in ("ONESHOT", "CONTINUOUS", "HEARTBEAT", "REPORT_HB"):
                 assert request["batch"] == 1 and request["idle_heartbeat"] == 80_000_000
                 if name == "ONESHOT":
                     assert attempt == 1
-                elif name == "CONTINUOUS":
+                elif name in ("CONTINUOUS", "REPORT_HB"):
                     assert attempt <= 2
                     if attempt == 2:
                         send(1)
@@ -418,7 +418,7 @@ if __name__ == "__main__":
                 serve(conn, session, seen)
     # Heavy scheduling delays may shorten the number of tries in the budget.
     assert 1 <= seen.pop("WAIT_FULL") <= 3
-    assert seen == {"ONESHOT": 1, "CONTINUOUS": 2, "HEARTBEAT": 3, "COUNT": 2,
+    assert seen == {"ONESHOT": 1, "CONTINUOUS": 2, "HEARTBEAT": 3, "REPORT_HB": 2, "COUNT": 2,
                     "BYTES": 2, "CAP": 2, "ORDERED": 2, "ORDERED_PULL": 2,
                     "C_LEAD": 2, "C_DRAIN": 1, "C_OTHER": 1, "F_LEAD": 1, "M_LEAD": 2, "M_DRAIN": 1,
                     "O_LEAD": 2, "O_LEAD_PULL": 2, "O_DRAIN": 1, "O_DRAIN_PULL": 1, "O_OTHER": 1, "O_OTHER_PULL": 1,

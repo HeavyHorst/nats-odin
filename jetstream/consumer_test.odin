@@ -119,6 +119,37 @@ test_messages_next_deadline_precedes_late_delivery :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_messages_next_timeout_discards_deferred_heartbeat :: proc(t: ^testing.T) {
+	assert(nbio.acquire_thread_event_loop() == nil)
+	defer nbio.release_thread_event_loop()
+	Result :: struct { it: ^Messages, timed_out: bool, calls: int, err: Error }
+	c := nats.Connection{state = .Reconnecting}
+	it := Messages{connection = &c}
+	p := new_clone(Messages_State{it = &it, c = &c, allocator = context.allocator,
+		options = {report_missing_heartbeat = true}, busy = true})
+	it.state = p
+	r := Result{it = &it}
+	assert(messages_next(&it, proc(_: ^nats.Connection, _: nats.Message, err: Error, data: rawptr) {
+		r := (^Result)(data)
+		assert(err == Error(nats.Error.Timeout) && !r.timed_out)
+		r.timed_out = true
+		assert(messages_next(r.it, proc(_: ^nats.Connection, _: nats.Message, err: Error, data: rawptr) {
+			r := (^Result)(data)
+			r.calls += 1
+			r.err = err
+		}, r) == .None)
+	}, &r, max_wait = time.Millisecond) == .None)
+	// Model completion of a silent pull while a delivery callback is on stack.
+	on_messages_done(&c, {error = Client_Error.No_Heartbeat}, p)
+	assert(nbio.run_until(&r.timed_out) == nil && r.timed_out)
+	p.busy = false
+	messages_drive(p)
+	testing.expect(t, r.calls == 0)
+	assert(messages_stop(&it) == .None && nbio.run() == nil)
+	testing.expect(t, r.calls == 1 && r.err == Error(nats.Error.Cancelled))
+}
+
+@(test)
 test_ordered_retry_send_reentrant_teardown :: proc(t: ^testing.T) {
 	assert(nbio.acquire_thread_event_loop() == nil)
 	defer nbio.release_thread_event_loop()
