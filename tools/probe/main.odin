@@ -34,6 +34,9 @@ main :: proc() {
 	case "jetstream-route": integration_jetstream_route(endpoint, os.args[3], os.args[4])
 	case "kv": integration_kv(endpoint, os.args[3])
 	case "object": integration_object(endpoint, os.args[3])
+	case "wss-group":
+		assert(len(os.args) == 6 && (os.args[5] == "X25519MLKEM768" || os.args[5] == "X25519"))
+		integration_wss_group(os.args[3], os.args[4], os.args[5] == "X25519MLKEM768")
 	case "ws-close":
 		assert(len(os.args) == 4 || len(os.args) == 5)
 		tls: Maybe(nats.TLS_Options)
@@ -74,8 +77,10 @@ main :: proc() {
 		integration_jetstream_consume_ws_shutdown(os.args[3], tls)
 	case "bench": benchmark(endpoint)
 	case "auth":
-		assert(len(os.args) == 5)
-		integration_auth(endpoint, os.args[3], os.args[4])
+		assert(len(os.args) == 5 || len(os.args) == 6)
+		tls: Maybe(nats.TLS_Options)
+		if len(os.args) == 6 { tls = nats.TLS_Options{server_name = "localhost", ca_file = os.args[5], require_x25519_mlkem768 = true} }
+		integration_auth(endpoint, os.args[3], os.args[4], tls)
 	case "tls":
 		assert(len(os.args) == 5)
 		integration_tls(endpoint, os.args[3], os.args[4])

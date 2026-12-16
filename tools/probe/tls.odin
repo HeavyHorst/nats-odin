@@ -12,6 +12,27 @@ integration_tls :: proc(endpoint: net.Endpoint, mode, directory: string) {
 	ca := fmt.aprintf("%s/ca.pem", directory)
 	defer delete(ca)
 	options := nats.TLS_Options{server_name = "localhost", ca_file = ca, handshake_first = mode == "first"}
+	if mode == "legacy-openssl" {
+		c: nats.Connection
+		options.require_x25519_mlkem768 = true
+		assert(nats.connect(&c, endpoint, tls = options, auth = TLS_TEST_TOKEN) == .TLS)
+		assert(c.state == .Idle && nbio.num_waiting() == 0)
+		options.require_x25519_mlkem768 = false
+		connect(&c, endpoint, options, TLS_TEST_TOKEN)
+		flush(&c)
+		close(&c)
+		fmt.println("PASS: local OpenSSL rejected hybrid TLS before dialing; default TLS still works")
+		return
+	}
+	if mode == "classical" {
+		strict := options
+		strict.require_x25519_mlkem768 = true
+		assert_tls_error(endpoint, strict, .TLS)
+		integration(endpoint, options, TLS_TEST_TOKEN)
+		fmt.println("PASS: X25519-only broker rejected in hybrid mode and accepted by default")
+		return
+	}
+	options.require_x25519_mlkem768 = mode == "hybrid"
 	if mode == "plain" {
 		assert_tls_error(endpoint, options, .TLS)
 		fmt.println("PASS: TLS client did not fall back to plaintext")
@@ -43,6 +64,22 @@ integration_tls :: proc(endpoint: net.Endpoint, mode, directory: string) {
 		if mode == "info" { integration_request(endpoint, options, TLS_TEST_TOKEN) }
 	}
 	fmt.printf("PASS: TLS %s accepted the valid identity and rejected invalid peers\n", mode)
+}
+
+integration_wss_group :: proc(url, ca: string, hybrid: bool) {
+	c: nats.Connection
+	options := nats.TLS_Options{ca_file = ca, require_x25519_mlkem768 = true}
+	assert(nats.connect_urls(&c, {url}, tls = options, reconnect = nats.Reconnect_Options{}) == .None)
+	if !hybrid {
+		for c.state != .Ready && c.state != .Closed { assert(nbio.tick(time.Second) == nil) }
+		assert(c.state == .Closed && c.error == .TLS)
+		options.require_x25519_mlkem768 = false
+		assert(nats.connect_urls(&c, {url}, tls = options, reconnect = nats.Reconnect_Options{}) == .None)
+	}
+	wait_for_ready(&c)
+	flush(&c)
+	close(&c)
+	fmt.println("PASS: strict WSS accepted X25519MLKEM768" if hybrid else "PASS: X25519-only WSS rejected in strict mode and accepted by default")
 }
 
 integration_tls_info_ldm :: proc(endpoint: net.Endpoint, ca: string) {

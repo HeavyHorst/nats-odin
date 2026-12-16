@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mode=${1:-test}
-case "$mode" in test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|jetstream-replicas|kv|object) ;; *) echo "usage: bash tools/verify.sh [test|bench|auth|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|jetstream-replicas|kv|object]" >&2; exit 2 ;; esac
+case "$mode" in test|bench|auth|auth-tls|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|jetstream-replicas|kv|object) ;; *) echo "usage: bash tools/verify.sh [test|bench|auth|auth-tls|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|jetstream-replicas|kv|object]" >&2; exit 2 ;; esac
 port=${NATS_PORT:-4422}
 server=${NATS_SERVER:-nats-server}
 mkdir -p .amp/in
@@ -285,13 +285,16 @@ if [[ $mode == heartbeat ]]; then
     exit "$result"
 fi
 verify_reconnect() {
+    : >"$scratch/primary.log"
+    : >"$scratch/secondary.log"
+    : >"$scratch/reconnect.log"
     "$server" -a 127.0.0.1 -p "$port" -c "$scratch/server.conf" >"$scratch/primary.log" 2>&1 &
     server_pid=$!
     "$server" -a 127.0.0.1 -p "$((port + 1))" -c "$scratch/server.conf" >"$scratch/secondary.log" 2>&1 &
     secondary_pid=$!
     wait_for_log 'Server is ready' "$scratch/primary.log" "$server_pid"
     wait_for_log 'Server is ready' "$scratch/secondary.log" "$secondary_pid"
-    timeout 15 "$scratch/odin" reconnect "$endpoint" "$@" >"$scratch/reconnect.log" 2>&1 &
+    timeout 15 "$scratch/odin" "$@" >"$scratch/reconnect.log" 2>&1 &
     probe_pid=$!
     wait_for_log PRIMARY_READY "$scratch/reconnect.log" "$probe_pid"
     kill "$server_pid"
@@ -308,7 +311,7 @@ verify_reconnect() {
     return "$result"
 }
 
-if [[ $mode == tls || $mode == reconnect || $mode == wss ]]; then
+if [[ $mode == tls || $mode == reconnect || $mode == wss || $mode == auth-tls ]]; then
     umask 077
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 \
         -subj /CN=Local-Test-CA -keyout "$scratch/ca.key" -out "$scratch/ca.pem" 2>"$scratch/openssl.log"
@@ -324,6 +327,8 @@ if [[ $mode == tls || $mode == reconnect || $mode == wss ]]; then
         openssl x509 -req -in "$scratch/$identity.csr" -CA "$scratch/ca.pem" -CAkey "$scratch/ca.key" \
             -CAcreateserial -days 1 -extfile "$scratch/ext" -out "$scratch/$identity.pem" 2>>"$scratch/openssl.log"
     done
+fi
+if [[ $mode == tls || $mode == reconnect || $mode == wss ]]; then
     if [[ $mode == wss ]]; then
         printf 'websocket { listen: "127.0.0.1:%s", tls { cert_file: "%s/server.pem", key_file: "%s/server.key" } }\n' \
             "$((port + 1))" "$scratch" "$scratch" >"$scratch/server.conf"
@@ -341,6 +346,20 @@ if [[ $mode == tls || $mode == reconnect || $mode == wss ]]; then
         kill "$server_pid"
         wait "$server_pid"
         server_pid=
+
+        for group in X25519MLKEM768 X25519; do
+            printf 'websocket { listen: "127.0.0.1:%s", tls { cert_file: "%s/server.pem", key_file: "%s/server.key", curve_preferences: [%s] } }\n' \
+                "$((port + 1))" "$scratch" "$scratch" "$group" >"$scratch/server.conf"
+            log="$scratch/wss-$group.log"
+            : >"$log"
+            "$server" -a 127.0.0.1 -p "$port" -c "$scratch/server.conf" >"$log" 2>&1 &
+            server_pid=$!
+            wait_for_log 'Server is ready' "$log" "$server_pid"
+            timeout 15 "$scratch/odin" wss-group "$endpoint" "wss://127.0.0.1:$((port + 1))" "$scratch/ca.pem" "$group"
+            kill "$server_pid"
+            wait "$server_pid"
+            server_pid=
+        done
 
         # Both server certificates identify localhost, not the advertised IP.
         openssl x509 -req -in "$scratch/server.csr" -CA "$scratch/ca.pem" -CAkey "$scratch/ca.key" \
@@ -373,10 +392,11 @@ if [[ $mode == tls || $mode == reconnect || $mode == wss ]]; then
     fi
     if [[ $mode == reconnect ]]; then
         printf 'ping_interval: "100ms"\nping_max: 1\n' >"$scratch/server.conf"
-        verify_reconnect
+        verify_reconnect reconnect "$endpoint"
         printf 'authorization: { token: "local-tls-test" }\ntls { cert_file: "%s/server.pem", key_file: "%s/server.key" }\n' \
             "$scratch" "$scratch" >"$scratch/server.conf"
-        verify_reconnect "$scratch/ca.pem"
+        verify_reconnect reconnect "$endpoint" "$scratch/ca.pem"
+        : >"$scratch/primary.log"
         "$server" -a 127.0.0.1 -p "$port" -cluster "nats://127.0.0.1:$((port + 3))" \
             -cluster_name discovery -client_advertise "$endpoint" >"$scratch/primary.log" 2>&1 &
         server_pid=$!
@@ -398,20 +418,26 @@ if [[ $mode == tls || $mode == reconnect || $mode == wss ]]; then
         cat "$scratch/discovery.log"
         exit "$result"
     fi
-    for tls_mode in info first mutual plain; do
+    for tls_mode in info first mutual plain hybrid classical; do
         {
             printf 'ping_interval: "100ms"\nping_max: 1\nauthorization: { token: "local-tls-test" }\n'
             if [[ $tls_mode != plain ]]; then
                 printf 'tls { cert_file: "%s/server.pem", key_file: "%s/server.key"\n' "$scratch" "$scratch"
                 if [[ $tls_mode == first ]]; then printf 'handshake_first: true\n'; fi
+                if [[ $tls_mode == hybrid ]]; then printf 'curve_preferences: [X25519MLKEM768]\n'; fi
+                if [[ $tls_mode == classical ]]; then printf 'curve_preferences: [X25519]\n'; fi
                 if [[ $tls_mode == mutual ]]; then printf 'verify: true\nca_file: "%s/ca.pem"\n' "$scratch"; fi
                 printf '}\n'
             fi
         } >"$scratch/server.conf"
+        : >"$scratch/server.log"
         "$server" -a 127.0.0.1 -p "$port" -c "$scratch/server.conf" >"$scratch/server.log" 2>&1 &
         server_pid=$!
         wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
         timeout 15 "$scratch/odin" tls "$endpoint" "$tls_mode" "$scratch" || { cat "$scratch/server.log" >&2; exit 1; }
+        if [[ $tls_mode == classical && -n ${OPENSSL_LEGACY_LIB_DIR:-} ]]; then
+            timeout 15 env LD_LIBRARY_PATH="$OPENSSL_LEGACY_LIB_DIR" "$scratch/odin" tls "$endpoint" legacy-openssl "$scratch"
+        fi
         kill "$server_pid"
         wait "$server_pid"
         server_pid=
@@ -424,18 +450,35 @@ if [[ $mode == tls || $mode == reconnect || $mode == wss ]]; then
     proxy_pid=
     exit
 fi
-if [[ $mode == auth ]]; then
+if [[ $mode == auth || $mode == auth-tls ]]; then
     (cd tools/go-bench && go run -mod=readonly ./fixtures "../../$scratch")
-    for auth_mode in user token nkey creds jwt; do
-        config=$auth_mode
-        if [[ $auth_mode == jwt ]]; then config=creds; fi
-        "$server" -a 127.0.0.1 -p "$port" -c "$scratch/$config.conf" >"$scratch/server.log" 2>&1 &
-        server_pid=$!
-        wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
-        timeout 15 "$scratch/odin" auth "$endpoint" "$auth_mode" "$scratch"
-        kill "$server_pid"
-        wait "$server_pid"
-        server_pid=
+    for alg in ed25519 ml-dsa-44 ml-dsa-65 ml-dsa-87; do
+        if [[ $mode == auth-tls ]]; then
+            if [[ $alg == ed25519 ]]; then continue; fi
+            for config in nkey creds; do
+                printf 'tls { cert_file: "%s/server.pem", key_file: "%s/server.key", curve_preferences: [X25519MLKEM768] }\n' \
+                    "$scratch" "$scratch" >>"$scratch/$alg/$config.conf"
+            done
+        fi
+        echo "Testing $alg"
+        for auth_mode in user token nkey creds jwt; do
+            if [[ $alg != ed25519 && $auth_mode =~ ^(user|token)$ ]]; then continue; fi
+            config=$auth_mode
+            if [[ $auth_mode == jwt ]]; then config=creds; fi
+            if [[ $mode == auth-tls ]]; then
+                cp "$scratch/$alg/$config.conf" "$scratch/server.conf"
+                verify_reconnect auth "$endpoint" "$auth_mode" "$scratch/$alg" "$scratch/ca.pem"
+                continue
+            fi
+            : >"$scratch/server.log"
+            "$server" -a 127.0.0.1 -p "$port" -c "$scratch/$alg/$config.conf" >"$scratch/server.log" 2>&1 &
+            server_pid=$!
+            wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
+            timeout 15 "$scratch/odin" auth "$endpoint" "$auth_mode" "$scratch/$alg"
+            kill "$server_pid"
+            wait "$server_pid"
+            server_pid=
+        done
     done
     exit
 fi

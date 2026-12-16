@@ -14,6 +14,7 @@ bash tools/verify.sh test
 
 ```sh
 bash tools/verify.sh auth
+bash tools/verify.sh auth-tls
 bash tools/verify.sh tls
 bash tools/verify.sh reconnect
 bash tools/verify.sh heartbeat
@@ -26,13 +27,19 @@ bash tools/ws-probe/verify-burst.sh
 
 | Suite | Also needs | Checks |
 | --- | --- | --- |
-| `auth` | Go | Generates temporary NATS credentials and tests acceptance and rejection against a broker. |
-| `tls` | `openssl` CLI and Python 3 | Uses a temporary CA and certificates to test INFO-first, TLS-first, mutual TLS, invalid peers, and no plaintext fallback. |
+| `auth` | Go 1.27+, NATS Server 2.15.4+ | Tests valid and invalid NKeys, JWTs and `.creds` for Ed25519 and ML-DSA-44/65/87, plus password and token auth. |
+| `auth-tls` | Go 1.27+, OpenSSL 3.5+ with CLI, NATS Server 2.15.4+, two ports after `NATS_PORT` | Requires X25519MLKEM768 on both brokers. Tests ML-DSA-44/65/87 with NKeys, JWTs and `.creds`, invalid credentials and binary request/reply. Stops the primary and checks reauthentication, subscription replay and ordered delivery of buffered messages on the secondary. |
+| `tls` | OpenSSL 3.5+ with CLI, NATS Server 2.15.4+, Python 3 | Tests INFO-first, TLS-first, mutual TLS, invalid peers, no plaintext fallback, and required X25519MLKEM768 against hybrid-only and X25519-only brokers. |
 | `reconnect` | `openssl` CLI and four ports after `NATS_PORT` | Stops loopback brokers to test TCP/TLS failover and discovery in a two-node cluster. |
 | `heartbeat` | Python 3 | Drops relayed traffic without closing the socket. Checks idle reconnect and that a heartbeat PONG cannot complete a flush. |
 | `ws` | Python 3 | WebSocket transport against a broker and a scripted peer. |
-| `wss` | Python 3 and `openssl` CLI | TLS WebSocket transport against a broker and a scripted peer. |
+| `wss` | OpenSSL 3.5+ with CLI, NATS Server 2.15.4+, Python 3 | Tests WSS against a broker and a scripted peer, including strict X25519MLKEM768 and rejection of X25519-only brokers. |
 | `verify-burst.sh` | Python 3; no `nats-server` | WebSocket burst parsing against a scripted peer. Set `WS_PORT` to override automatic port selection. |
+
+On Linux, set `OPENSSL_LEGACY_LIB_DIR` to a directory containing OpenSSL 3.0's
+`libssl.so.3` and `libcrypto.so.3` when running `bash tools/verify.sh tls`.
+An extra probe loads those libraries and checks that strict mode returns `.TLS`
+before dialing and that the same client can then connect with default TLS.
 
 ## JetStream, Key/Value, and Object Store suites
 

@@ -10,7 +10,7 @@ import "core:net"
 import "core:os"
 import "core:time"
 
-integration_auth :: proc(endpoint: net.Endpoint, mode, fixtures: string) {
+integration_auth :: proc(endpoint: net.Endpoint, mode, fixtures: string, tls: Maybe(nats.TLS_Options)) {
 	auth, wrong: nats.Auth
 	secret, other: []byte
 	defer {
@@ -38,25 +38,23 @@ integration_auth :: proc(endpoint: net.Endpoint, mode, fixtures: string) {
 		secret = read_fixture(fixtures, "user.seed")
 		other = read_fixture(fixtures, "user.jwt")
 		auth = nats.User_JWT{string(other), string(secret)}
-		bad_seed := [58]byte{}
-		assert(copy(bad_seed[:], secret) == len(bad_seed))
-		bad_seed[32] = 'A' if bad_seed[32] != 'A' else 'B'
-		assert_auth(endpoint, nats.User_JWT{string(other), string(bad_seed[:])}, false)
-		crypto.zero_explicit(&bad_seed, size_of(bad_seed))
+		original := secret[32]
+		secret[32] = 'A' if original != 'A' else 'B'
+		assert_auth(endpoint, nats.User_JWT{string(other), string(secret)}, false, tls)
+		secret[32] = original
 		wrong = nats.User_JWT{"not-a-jwt", string(secret)}
 	case: panic("unknown auth mode")
 	}
-	assert_auth(endpoint, nil, false)
-	assert_auth(endpoint, wrong, false)
-	assert_auth(endpoint, auth, true)
+	assert_auth(endpoint, nil, false, tls)
+	assert_auth(endpoint, wrong, false, tls)
+	assert_auth(endpoint, auth, true, tls)
 	if mode == "token" {
-		assert_auth(endpoint, nil, true, nats.Client_Options{credentials = proc(data: rawptr) -> nats.Auth {
+		assert_auth(endpoint, nil, true, tls, nats.Client_Options{credentials = proc(data: rawptr) -> nats.Auth {
 			return (^nats.Auth)(data)^
 		}, user_data = &auth})
 	}
-	if mode == "jwt" {
+	if mode == "jwt" && len(secret) == 58 {
 		padded: [64]byte
-		assert(len(secret) == 58)
 		copy(padded[:], secret)
 		for i in len(secret)..<len(padded) { padded[i] = '=' }
 		seed, decode_err := base32.decode(string(padded[:]))
@@ -67,13 +65,14 @@ integration_auth :: proc(endpoint: net.Endpoint, mode, fixtures: string) {
 		signer := Test_Signer{jwt = string(other)}
 		assert(ed25519.private_key_set_bytes(&signer.key, seed[2:34]))
 		defer ed25519.private_key_clear(&signer.key)
-		assert_auth(endpoint, nil, true, nats.Client_Options{sign = proc(nonce: string, output: ^[64]byte, data: rawptr) -> (string, string, bool) {
+		assert_auth(endpoint, nil, true, tls, nats.Client_Options{sign = proc(nonce: string, output: ^[64]byte, data: rawptr) -> (string, string, bool) {
 			key := (^Test_Signer)(data)
 			ed25519.sign(&key.key, transmute([]byte)nonce, output[:])
 			return "", key.jwt, true
 		}, user_data = &signer})
 	}
 	fmt.printf("PASS: %s accepted valid auth and rejected missing and invalid auth\n", mode)
+	if tls != nil { integration_reconnect(endpoint, tls, auth) }
 }
 
 Test_Signer :: struct { jwt: string, key: ed25519.Private_Key }
@@ -86,15 +85,23 @@ read_fixture :: proc(directory, name: string) -> []byte {
 	return data
 }
 
-assert_auth :: proc(endpoint: net.Endpoint, auth: nats.Auth, valid: bool, client := nats.Client_Options{}) {
+assert_auth :: proc(endpoint: net.Endpoint, auth: nats.Auth, valid: bool, tls: Maybe(nats.TLS_Options), client := nats.Client_Options{}) {
 	connection: nats.Connection
-	assert(nats.connect(&connection, endpoint, auth = auth, client = client) == .None)
+	assert(nats.connect(&connection, endpoint, auth = auth, tls = tls, client = client) == .None)
 	for connection.state != .Ready && connection.state != .Closed {
 		assert(nbio.tick(time.Second) == nil)
 	}
 	if valid {
 		if connection.state != .Ready { panic(fmt.aprintf("auth failed: %v", connection.error)) }
-		assert(nats.publish(&connection, "auth.test", nil) == .None)
+		delivery := Delivery{expected = {0, 1, 255}}
+		replies := 0
+		_, sub_err := nats.subscribe(&connection, "odin.test", on_message, &delivery)
+		assert(sub_err == .None)
+		_, reply_err := nats.subscribe(&connection, "reply.odin", on_reply, &replies)
+		assert(reply_err == .None)
+		assert(nats.publish(&connection, "odin.test", delivery.expected, reply = "reply.odin") == .None)
+		for replies == 0 && connection.state == .Ready { assert(nbio.tick(time.Second) == nil) }
+		assert(delivery.count == 1 && replies == 1)
 		flush(&connection)
 		close(&connection)
 	} else {

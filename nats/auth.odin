@@ -2,6 +2,7 @@ package nats
 
 import "core:crypto"
 import "core:crypto/ed25519"
+import "core:crypto/mldsa"
 import "core:encoding/base32"
 import "core:encoding/base64"
 import "core:encoding/json"
@@ -43,7 +44,8 @@ send_connect :: proc(connection: ^Connection, nonce: string) -> Error {
 	allocated_key: string
 	defer delete(allocated_key)
 	seed: string
-	signature: [88]byte
+	signature: string
+	defer delete(signature)
 	switch auth in auth_value {
 	case User_Password:
 		if auth.user == "" || len(auth.user) + len(auth.password) > MAX_IN_CONTROL { return .Authentication }
@@ -69,19 +71,14 @@ send_connect :: proc(connection: ^Connection, nonce: string) -> Error {
 		if connection.state == .Closing { return .Cancelled }
 		if !ok || (key == "" && jwt == "") || len(key) > MAX_CONTROL || len(jwt) > MAX_IN_CONTROL { return .Authentication }
 		fields.nkey, fields.jwt = key, jwt
-		encoded, err := base64.encode_into_buf(signature[:], raw_signature[:], base64.ENC_URL_TABLE, {.No_Padding})
-		if err != nil { return .Authentication }
-		fields.sig = string(encoded)
+		signature = base64.encode(raw_signature[:], base64.ENC_URL_TABLE, options = {.No_Padding})
 	} else if seed != "" {
 		if nonce == "" || len(fields.jwt) > MAX_IN_CONTROL { return .Authentication }
-		public_key: [ed25519.PUBLIC_KEY_SIZE + 3]byte
-		if !sign_nonce(seed, nonce, &public_key, signature[:]) { return .Authentication }
-		fields.sig = string(signature[:86]) // Unpadded base64url of a 64-byte signature.
-		if fields.jwt == "" {
-			allocated_key = base32.encode(public_key[:]) // 35 bytes encode without padding.
-			fields.nkey = allocated_key
-		}
+		allocated_key, signature = sign_nonce(seed, nonce, fields.jwt == "")
+		if signature == "" { return .Authentication }
+		fields.nkey = strings.trim_right(allocated_key, "=")
 	}
+	fields.sig = signature
 	encoded, err := json.marshal(fields)
 	if err != nil { return .IO }
 	authenticated := auth_value != nil || connection.options.sign != nil
@@ -113,30 +110,74 @@ credential_fields :: proc(contents: string) -> (jwt, seed: string) {
 }
 
 @(private)
-sign_nonce :: proc(seed, nonce: string, public_key: ^[35]byte, output: []byte) -> bool {
-	// An encoded user seed has two prefix bytes, 32 seed bytes, and a LE CRC.
-	if len(seed) != 58 { return false }
+sign_nonce :: proc(seed, nonce: string, include_key: bool) -> (public_key, signature: string) {
+	// User seeds contain a 2- or 4-byte header, 32 seed bytes and a LE CRC.
+	if len(seed) != 58 && len(seed) != 61 { return }
 	padded: [64]byte
 	defer crypto.zero_explicit(&padded, size_of(padded))
 	copy(padded[:], seed)
 	for index in len(seed)..<len(padded) { padded[index] = '=' }
 	raw, err := base32.decode(string(padded[:]))
-	if err != .None { return false }
+	if err != .None { return }
 	defer delete(raw)
 	defer crypto.zero_explicit(raw_data(raw), len(raw))
-	if len(raw) != 36 || raw[0] != 0x95 || raw[1] != 0 { return false }
-	if nkey_checksum(raw[:34]) != (u16(raw[34]) | u16(raw[35]) << 8) { return false }
-	private_key: ed25519.Private_Key
-	defer ed25519.private_key_clear(&private_key)
-	if !ed25519.private_key_set_bytes(&private_key, raw[2:34]) { return false }
-	public_key[0] = 20 << 3 // NKey user public prefix.
-	ed25519.private_key_public_bytes(&private_key, public_key[1:33])
-	checksum := nkey_checksum(public_key[:33])
-	public_key[33], public_key[34] = byte(checksum), byte(checksum >> 8)
-	signature: [ed25519.SIGNATURE_SIZE]byte
-	ed25519.sign(&private_key, transmute([]byte)nonce, signature[:])
-	encoded, encoding_error := base64.encode_into_buf(output, signature[:], base64.ENC_URL_TABLE, {.No_Padding})
-	return encoding_error == nil && len(encoded) == 86
+	if len(raw) != len(seed) * 5 / 8 { return }
+	// Reject nonzero spare bits in the final unpadded Base32 character.
+	spare := uint(len(seed) * 5 % 8)
+	if base32.DEC_TABLE[seed[len(seed)-1]] & ((1 << spare) - 1) != 0 { return }
+	n := len(raw) - 2
+	if nkey_checksum(raw[:n]) != (u16(raw[n]) | u16(raw[n+1]) << 8) { return }
+	msg := transmute([]byte)nonce
+	if len(raw) == 36 {
+		if raw[0] != 0x95 || raw[1] != 0 { return }
+		key: ed25519.Private_Key
+		defer ed25519.private_key_clear(&key)
+		if !ed25519.private_key_set_bytes(&key, raw[2:n]) { return }
+		sig: [ed25519.SIGNATURE_SIZE]byte
+		ed25519.sign(&key, msg, sig[:])
+		signature = base64.encode(sig[:], base64.ENC_URL_TABLE, options = {.No_Padding})
+		if include_key {
+			pub: [ed25519.PUBLIC_KEY_SIZE + 3]byte
+			pub[0] = 20 << 3
+			ed25519.private_key_public_bytes(&key, pub[1:33])
+			public_key = encode_public_key(pub[:])
+		}
+		return
+	}
+	// SUPQ<parameter> occupies 25 bits; the remaining seven must be zero.
+	if raw[0] != 0x95 || raw[1] != 0x1f || raw[2] > 15 || raw[3] & 0x7f != 0 { return }
+	param := raw[2] << 1 | raw[3] >> 7
+	params: mldsa.Parameters
+	switch param {
+	case 26: params = .ML_DSA_44 // SUPQ2
+	case 27: params = .ML_DSA_65 // SUPQ3
+	case 29: params = .ML_DSA_87 // SUPQ5
+	case: return
+	}
+	key: mldsa.Private_Key
+	defer mldsa.private_key_clear(&key)
+	if !mldsa.private_key_set_bytes(&key, params, raw[4:n]) { return }
+	sig := make([]byte, mldsa.signature_size(&key))
+	defer delete(sig)
+	ctx := "NATS client auth nonce v1"
+	if !mldsa.sign(&key, transmute([]byte)ctx, msg, sig) { return }
+	signature = base64.encode(sig, base64.ENC_URL_TABLE, options = {.No_Padding})
+	if include_key {
+		pub := make([]byte, 3 + mldsa.PUBLIC_KEY_SIZES[params] + 2)
+		defer delete(pub)
+		pub[0], pub[1], pub[2] = 0xa3, 0xe1, param << 4 // UPQ<parameter>, full key.
+		mldsa.private_key_public_bytes(&key, pub[3:len(pub)-2])
+		public_key = encode_public_key(pub)
+	}
+	return
+}
+
+@(private)
+encode_public_key :: proc(pub: []byte) -> string {
+	n := len(pub) - 2
+	checksum := nkey_checksum(pub[:n])
+	pub[n], pub[n+1] = byte(checksum), byte(checksum >> 8)
+	return base32.encode(pub)
 }
 
 @(private)

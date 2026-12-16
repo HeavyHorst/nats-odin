@@ -246,8 +246,14 @@ Pass `auth = ...` to `nats.connect`. The supported values are `nats.User_Passwor
 and its seed), and `nats.Credentials` (the contents of an `nsc` `.creds` file,
 not its path). With a server pool, keep auth strings and TLS option strings
 alive through `.Closed`; an ordinary single attempt only borrows auth through
-`.Ready` or `.Closed`. The client signs the server nonce with Odin's Ed25519 package;
-the seed is not sent to the server.
+`.Ready` or `.Closed`. The client signs the server nonce locally and never sends
+the seed to the server.
+
+With NATS Server 2.15.4 or later, pass an ML-DSA user seed through the same
+`NKey`, `User_JWT`, or `Credentials` API. Odin selects ML-DSA-44 (`SUPQ2`),
+ML-DSA-65 (`SUPQ3`), or ML-DSA-87 (`SUPQ5`) from the seed. The server must
+allow that algorithm. The external `sign` callback still accepts only Ed25519
+signatures. ML-DSA authenticates the client; use TLS for transport encryption.
 
 Pass `client = nats.Client_Options{...}` to either connect function to set the
 client name, disable echo, or choose an inbox prefix. Credential and signature
@@ -273,6 +279,21 @@ the connection. Set `handshake_first = true` if the broker expects TLS before
 `INFO`. The client requires TLS 1.2 or newer, sends `CONNECT` and its credentials
 only after verification, and never falls back to plaintext. For mutual TLS, set
 both `certificate_file` (PEM chain) and `private_key_file` (unencrypted PEM key).
+
+To require hybrid post-quantum key exchange on TCP or WSS, use:
+
+```odin
+tls := nats.TLS_Options{
+	server_name = "nats.example.net",
+	require_x25519_mlkem768 = true,
+}
+```
+
+Pass `tls = tls` to `connect` or `connect_urls`. This requires OpenSSL 3.5+
+and a broker that supports TLS 1.3 with `X25519MLKEM768`. If either side lacks
+support, the connection fails with `.TLS` instead of using classical key exchange.
+With the option off, OpenSSL chooses from its default groups. This setting does
+not change certificate verification or the NKey signature algorithm.
 
 The package links against OpenSSL (`libssl` and `libcrypto`) and zlib even for
 plaintext connections. TLS uses OpenSSL for the handshake and encryption, but

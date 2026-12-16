@@ -11,6 +11,7 @@ TLS_Options :: struct {
 	server_name, ca_file: string,
 	handshake_first: bool,
 	certificate_file, private_key_file: string, // Optional client identity (PEM).
+	require_x25519_mlkem768: bool, // TLS 1.3 hybrid key exchange only (OpenSSL 3.5+).
 }
 
 @(private)
@@ -39,7 +40,14 @@ tls_init :: proc(options: TLS_Options) -> (transport: ^TLS_Transport, err: Error
 	if ctx == nil { return nil, .TLS }
 	defer SSL_CTX_free(ctx)
 	SSL_CTX_set_verify(ctx, 1, nil) // SSL_VERIFY_PEER.
-	if SSL_CTX_ctrl(ctx, 123, 0x0303, nil) != 1 { return nil, .TLS } // Minimum TLS 1.2.
+	minimum: c.long = 0x0303 // TLS 1.2
+	if options.require_x25519_mlkem768 {
+		minimum = 0x0304 // TLS 1.3
+		// SSL_CTX_set1_groups_list: offer no classical fallback group.
+		group: cstring = "X25519MLKEM768"
+		if SSL_CTX_ctrl(ctx, 92, 0, rawptr(group)) != 1 { return nil, .TLS }
+	}
+	if SSL_CTX_ctrl(ctx, 123, minimum, nil) != 1 { return nil, .TLS }
 	if options.ca_file == "" {
 		if SSL_CTX_set_default_verify_paths(ctx) != 1 { return nil, .TLS }
 	} else {

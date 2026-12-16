@@ -24,6 +24,7 @@ integration_reconnect :: proc(primary: net.Endpoint, tls: Maybe(nats.TLS_Options
 	wait_for_ready(&connection)
 	assert(nats.connect(&cancel, secondary, tls = tls, auth = auth, reconnect = options) == .None)
 	wait_for_ready(&cancel)
+	assert(nats.server_info(&connection).id != nats.server_info(&cancel).id)
 	count := 0
 	sid, err := nats.subscribe(&connection, "restore.*", proc(_: ^nats.Connection, msg: nats.Message, data: rawptr) {
 		count := (^int)(data)
@@ -52,6 +53,7 @@ integration_reconnect :: proc(primary: net.Endpoint, tls: Maybe(nats.TLS_Options
 	assert(nats.publish(&connection, "restore.pressure.extra", fill) == .None)
 	assert(nats.publish(&connection, "restore.pressure.extra", fill) == .Backpressure)
 	wait_for_ready(&connection)
+	assert(nats.server_info(&connection).id == nats.server_info(&cancel).id)
 	flush(&connection)
 	assert(count == 2)
 	assert(nats.unsubscribe(&connection, sid) == .None)
