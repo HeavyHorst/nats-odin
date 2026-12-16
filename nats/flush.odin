@@ -44,7 +44,7 @@ start_ping :: proc(c: ^Connection, handler: Ping_Handler, start, deadline: time.
 	remaining := time.tick_diff(start, deadline)
 	if remaining <= 0 { return .Timeout }
 	if c.flush_count == len(c.flushes) { return .Backpressure }
-	if err := enqueue(c, PING, limit = cap(c.pending) if c.drain_phase == .Writes else MAX_PENDING); err != .None { return err }
+	if err := enqueue(c, PING, limit = cap(c.pending) if c.drain_phase == .Writes else write_limit(c)); err != .None { return err }
 	c.ping_sent += 1
 	index := (c.flush_head + c.flush_count) % len(c.flushes)
 	p := &c.flushes[index]

@@ -9,6 +9,10 @@ import "core:time"
 Client_Options :: struct {
 	name, inbox_prefix: string,
 	no_echo: bool,
+	// Bytes including headers. Zero selects 1 MiB for ordinary deliveries.
+	max_in_payload: int,
+	// Combined queued and in-flight writes. Zero selects 2 MiB.
+	max_pending: int,
 	// WebSocket only. Request per-message DEFLATE without context takeover.
 	compression: bool,
 	// WebSocket only. Override the URL's upgrade target for a reverse proxy;

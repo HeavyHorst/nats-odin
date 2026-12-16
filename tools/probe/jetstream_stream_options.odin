@@ -348,7 +348,33 @@ integration_jetstream_stream_options_wire :: proc(endpoint: net.Endpoint) {
 	assert(err == .None)
 	assert(nbio.run_until(&p.result.done) == nil && p.result.err == js.Error(js.Client_Error.Invalid_Response))
 	assert(p.creates == 1 && p.updates == 0)
+	for config in ([2]js.Stream_Config{{name = "WIRE", allow_batched = true}, {name = "WIRE", allow_msg_schedules = true}}) {
+		p = {}
+		_, err = js.stream_create(&c, config, stream_done, &p.result, route = route)
+		assert(err == .None && nbio.run_until(&p.result.done) == nil)
+		assert(p.creates == 1 && p.result.err == js.Error(js.Client_Error.Invalid_Response))
+	}
 	assert(nats.unsubscribe(&c, upsert_sub) == .None)
+	_, err = nats.subscribe(&c, "custom.CONSUMER.RESET.WIRE.READER", proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		p := (^Probe)(data)
+		assert(string(msg.data) == `{}`)
+		assert(nats.publish(c, msg.reply, transmute([]byte)p.reply) == .None)
+	}, &p)
+	assert(err == .None)
+	for reply in ([?]string{
+		`{"reset_seq":2}`, `{"name":"READER","stream_name":"WIRE"}`,
+		`{"name":"READER","stream_name":"OTHER","reset_seq":2}`,
+		`{"name":"OTHER","stream_name":"WIRE","reset_seq":2}`,
+		`{"name":"READER","stream_name":"WIRE","reset_seq":"2"}`,
+		`{"name":"READER","stream_name":"WIRE","reset_seq":18446744073709551616}`,
+	}) {
+		p = {reply = reply}
+		_, err = js.consumer_reset(&c, "WIRE", "READER", proc(_: ^nats.Connection, value: js.Consumer_Reset, e: js.Error, data: rawptr) {
+			assert(e == js.Error(js.Client_Error.Invalid_Response) && value.reset_seq == 0)
+			(^Probe)(data).result.done = true
+		}, &p, route = route)
+		assert(err == .None && nbio.run_until(&p.result.done) == nil && p.result.done)
+	}
 	_, err = nats.subscribe(&c, "custom.STREAM.INFO.WIRE", proc(c: ^nats.Connection, msg: nats.Message, _: rawptr) {
 		assert(strings.contains(string(msg.data), `"offset":4`) && strings.contains(string(msg.data), `"subjects_filter":">"`))
 		body := `{"config":{"name":"WIRE"},"state":{"subjects":{"wire.e":19}},"offset":4,"total":6,"limit":4}`

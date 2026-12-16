@@ -187,6 +187,7 @@ messages_drain :: proc(it: ^Messages) -> nats.Error {
 	queued_bytes: i64,
 	pull: Fetch_ID,
 	pull_bytes: i64,
+	recovery: Pull_Recovery,
 	waiting_retry: ^nbio.Operation,
 	waiting_deadline: time.Tick,
 	waiting_delay: time.Duration,
@@ -257,6 +258,7 @@ on_messages_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr
 		if ordered.start != .Last_Per_Subject { ordered.start = .By_Start_Sequence }
 		ordered.recovering, ordered.reset_attempts = false, 0
 	}
+	p.recovery = {}
 	nats.set_reply_stream_idle(c, nats.Subscription_ID(p.pull), true)
 	if p.options.priority.pinned {
 		pin, _ := pull_pin_header(msg)
@@ -292,6 +294,8 @@ on_messages_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: rawptr
 		}
 		p.waiting_delay = 0
 		p.byte_blocked = false
+		retry, delay := false, time.Duration(0)
+		if p.ordered == nil { retry, delay = pull_replacement(&p.recovery, err, p.timeout, p.heartbeat) }
 		switch {
 		case err == nil:
 			if p.ordered != nil { p.ordered.recovering = false }
@@ -303,9 +307,16 @@ on_messages_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: rawptr
 		case p.ordered != nil && p.err != nil: // A delivery gap cancelled this round; keep its cause.
 		case p.ordered != nil && (ordered_recoverable_pull(err) || err == Error(Client_Error.No_Heartbeat)):
 			messages_set_error(p, err)
-		case err == Error(Client_Error.No_Heartbeat):
-			p.missing_heartbeat = p.options.report_missing_heartbeat && p.handler != nil && p.count == 0
-		case pull_leadership_changed(err): // Replace this round's unused credit.
+		case retry:
+			if err == Error(Client_Error.No_Heartbeat) {
+				p.missing_heartbeat = p.options.report_missing_heartbeat && p.handler != nil && p.count == 0
+			}
+			if delay > 0 {
+				p.waiting_retry = nbio.timeout_poly(delay, p, proc(_: ^nbio.Operation, p: ^Messages_State) {
+					p.waiting_retry = nil
+					messages_drive(p)
+				})
+			}
 		case err == Error(nats.Error.Disconnected) && !p.options.stop_on_disconnect:
 		case:
 			if is_status && status.code == 423 && p.options.priority.pinned && p.options.priority.id != "" {

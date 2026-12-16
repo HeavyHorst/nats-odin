@@ -113,5 +113,5 @@ func main() {
 	}
 	must(cl.Err())
 	checkCount(i)
-	fmt.Println("Go v1.47.0 traversal: all four lists matched 1025 ordered entries")
+	fmt.Println("Go traversal: all four lists matched 1025 ordered entries")
 }

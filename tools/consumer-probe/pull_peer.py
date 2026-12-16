@@ -333,17 +333,50 @@ def serve(conn, session, seen):
             elif name == "TERMINAL":
                 assert attempt == 1 and request["batch"] == 1
                 conn.sendall(status(409, "Scripted terminal status"))
-            elif name in ("C_LEAD", "C_DRAIN", "C_OTHER", "F_LEAD", "M_LEAD", "M_DRAIN"):
+            elif name in ("C_LEAD", "C_DRAIN", "C_OTHER", "F_LEAD", "M_LEAD", "M_DRAIN",
+                          "C_SHUTDOWN", "C_SHUTDOWN_OTHER", "M_SHUTDOWN"):
                 assert session == 1
                 if attempt == 1:
                     assert request["batch"] == 2
                     if name != "F_LEAD":
                         send(1)
-                    description = "Leadership Change pending" if name == "C_OTHER" else "Leadership Change"
+                    description = "Server Shutdown" if "SHUTDOWN" in name else "Leadership Change"
+                    if name.endswith("_OTHER"):
+                        description += " pending"
                     conn.sendall(status(409, description))
                 else:
-                    assert attempt == 2 and name in ("C_LEAD", "M_LEAD") and request["batch"] == 1
+                    assert attempt == 2 and name in ("C_LEAD", "M_LEAD", "C_SHUTDOWN", "M_SHUTDOWN") and request["batch"] == 1
                     send(2)
+            elif name.startswith(("C_REC_", "M_REC_")):
+                scenario = name[6:]
+                assert session == 1 and request["batch"] == 1
+                assert request.get("idle_heartbeat") == (15_000_000 if scenario == "READY" else None)
+                if scenario == "TIMEOUT":
+                    assert attempt == 1
+                elif scenario == "INITIAL":
+                    assert attempt == 1
+                    conn.sendall(status(503, "No Responders"))
+                elif attempt == 1:
+                    conn.sendall(status(409, "Leadership Change" if name.startswith("C") else "Server Shutdown"))
+                elif scenario == "RESET":
+                    assert attempt <= 3
+                    conn.sendall(status(408, "Request Timeout") if attempt == 2 else status(503, "No Responders"))
+                elif scenario == "LOST":
+                    if attempt == 2:
+                        stale, rejected_at = sid, time.monotonic()
+                    else:
+                        assert attempt == 3 and time.monotonic() - rejected_at >= .115
+                        send(2, target=stale)
+                        send(1)
+                elif scenario == "READY" and attempt == 3:
+                    assert time.monotonic() - rejected_at >= .010
+                    send(1)
+                else:
+                    if attempt > 2:
+                        assert scenario == "FULL" and attempt <= 4
+                        assert time.monotonic() - rejected_at >= (.010 if attempt == 3 else .025)
+                    rejected_at = time.monotonic()
+                    conn.sendall(status(503, "No Responders"))
             elif name == "RESTART":
                 assert attempt <= 4 and request["batch"] == 2
                 if attempt == 1:
@@ -480,9 +513,14 @@ if __name__ == "__main__":
                 serve(conn, session, seen)
     # Heavy scheduling delays may shorten the number of tries in the budget.
     assert 1 <= seen.pop("WAIT_FULL") <= 3
+    for prefix in ("C_REC_", "M_REC_"):
+        assert 3 <= seen.pop(prefix + "FULL") <= 4
+        for scenario, count in {"READY": 3, "LOST": 3, "STOP": 2, "DRAIN": 2, "INITIAL": 1, "TIMEOUT": 1, "RESET": 3}.items():
+            assert seen.pop(prefix + scenario) == count
     assert seen == {"ONESHOT": 1, "CONTINUOUS": 2, "HEARTBEAT": 3, "REPORT_HB": 2, "COUNT": 2,
                     "BYTES": 2, "CAP": 2, "ORDERED": 2, "ORDERED_PULL": 2,
                     "C_LEAD": 2, "C_DRAIN": 1, "C_OTHER": 1, "F_LEAD": 1, "M_LEAD": 2, "M_DRAIN": 1,
+                    "C_SHUTDOWN": 2, "C_SHUTDOWN_OTHER": 1, "M_SHUTDOWN": 2,
                     "O_LEAD": 2, "O_LEAD_PULL": 2, "O_DRAIN": 1, "O_DRAIN_PULL": 1, "O_OTHER": 1, "O_OTHER_PULL": 1,
                     "O_LAST": 2, "O_LAST_PULL": 2, "O_NEW": 2, "O_NEW_PULL": 2,
                     "O_LPS": 1, "O_LPS_PULL": 1, "O_LPS_RESET": 1, "O_LPS_RESET_PULL": 1,

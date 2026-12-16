@@ -11,6 +11,8 @@ for transport in nats ws; do
     args=()
     mode=wire
     if [[ $transport == ws ]]; then args=(ws); mode=ordered-ws; fi
+    # Don't let the next readiness check see the previous transport's READY.
+    : >"$scratch/peer.log"
     python3 tools/consumer-probe/pull_peer.py "$port" "${args[@]}" >"$scratch/peer.log" 2>&1 &
     pid=$!
     for ((i=0; i<200; i++)); do

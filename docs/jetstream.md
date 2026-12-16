@@ -33,19 +33,28 @@ during the callback. The walk is not a snapshot, and an error can follow
 entries already delivered. An incomplete detail page stops the walk; use
 `management_list_cancel` to stop it yourself.
 
-The broker sets the page size. The automatic detail walkers accept up to 4 MiB
-per active reply, including headers. The name walkers and single-page APIs
-keep the Core limit of 1 MiB. The limit is chosen when Core accepts the frame
+The broker sets the page size. The automatic detail walkers accept the larger
+of 4 MiB and `max_in_payload` per active reply, including headers. The name walkers
+and single-page APIs use the [Core limit](core.md#per-connection-limits) (default
+1 MiB). The limit is chosen when Core accepts the frame
 header; an oversized frame closes the connection with `.Protocol`. Changing
 the offset does not lower the page size. If detail pages are too large, list
 names and look up individual entries. Pass `filter = "orders.eu"` to list
 streams for a subject without fetching unrelated configurations.
 
-### Pause and configure consumers
+### Pause, reset and configure consumers
 
 `consumer_pause` takes an absolute `time.Time`; the broker uses its wall clock
 to decide when delivery resumes. `consumer_resume` clears the pause. Neither
 operation replaces the rest of the consumer configuration.
+
+Stop active pulls and finish outstanding acknowledgments before calling
+`consumer_reset(c, stream, consumer, handler)`. The broker resets delivery to
+the first sequence after the acknowledgment floor. Pass `sequence = 42` to
+start at stream sequence 42 **inclusive**. Zero selects the broker default.
+The callback receives `Consumer_Reset.reset_seq` and the updated `info`.
+The broker may reject a reset before the consumer's configured start.
+Resetting does not discard messages already buffered by a local iterator.
 
 `consumer_create_or_update` applies the same replacement configuration to a
 durable pull consumer whether or not it exists. With a literal filter such as
@@ -73,6 +82,12 @@ oversized configuration returns `Payload_Too_Large` before sending a request.
 There is no fixed subject-count limit. The budget leaves room for repeated
 configuration fields but does not bound broker-generated reply data.
 
+`allow_batched` enables fast batch publishing on the stream (NATS Server 2.14+).
+It is separate from `allow_atomic` and from the client-side `Publish_Group`.
+If a create, update or upsert requests `allow_batched` or `allow_msg_schedules`
+and the broker does not confirm it, the callback reports `Invalid_Response`.
+The stream may still have changed. Check `stream_info` before retrying.
+
 ### Inspect subjects and stored messages
 
 `stream_info` can return deleted sequences and one page of counts for a subject
@@ -80,9 +95,9 @@ filter. Use `stream_list_subjects` to visit counts across all pages under one
 deadline. Pass `>` for all subjects. Subject strings are borrowed, and a
 later page can fail after earlier callbacks have run. The traversal is not a
 snapshot: concurrent writes can change counts or cause misses or duplicates.
-The broker controls page size. Core accepts up to 4 MiB per reply frame while
-the request is active. If the frame header arrives after the deadline, the
-normal 1 MiB limit applies. Exceeding the applicable limit closes the connection
+The broker controls page size. Core accepts the larger of 4 MiB and `max_in_payload`
+per active reply. If the frame header arrives after the deadline, the
+normal Core limit applies. Exceeding the applicable limit closes the connection
 with `.Protocol`. A frame admitted before the deadline is read to completion
 even if the request times out; its late reply is not delivered. Narrow the filter
 for very large streams.
@@ -102,6 +117,30 @@ sequence and cannot be combined with `keep`.
 | Notification when a group has space | `publish_group_when_writable` |
 | Final completion after all results | `publish_group_finish` |
 
+### Scheduled publishing
+
+Enable `allow_msg_schedules` on the stream and pass `conditions.schedule` to
+`publish` or `publish_group_send`. The acknowledgment confirms that the broker
+stored the schedule. The target receives the generated messages later.
+
+```odin
+id, err := js.publish(c, "jobs.schedule.daily", payload, on_ack,
+    conditions = {schedule = js.Publish_Schedule{
+        trigger = "0 0 9 * * *", time_zone = "Europe/Berlin", target = "jobs.daily",
+    }})
+```
+
+Use a `time.Time` for a single delivery (UTC, whole seconds), a `time.Duration`
+of at least one second for an interval, or a cron string such as `@hourly`.
+Only cron accepts `time_zone`. The broker validates cron syntax and zone names.
+Use a distinct literal target. Set `source` to sample the latest message on
+another subject instead of sending the schedule's payload.
+
+`schedule.ttl` or `schedule.ttl_never` controls generated messages and needs
+`allow_msg_ttl`. `conditions.ttl` applies to the schedule itself. Set `rollup`
+with `allow_rollup` to replace earlier messages on the target. Do not mix
+typed schedules with raw `Nats-Schedule` or `Nats-Schedule-*` headers.
+
 ### Group lifetime and backpressure
 
 - A full group returns `.Backpressure` without sending. Use `publish_group_pending` to count sends still awaiting a result.
@@ -119,7 +158,7 @@ Use `last_subject` with `last_subject_sequence` to check the newest message
 matching a subject filter, including `*` or `>`.
 `Publish_Retry` controls retries on protocol-level No Responders; by default
 there are two retries 250 ms apart under the original deadline. A timeout or
-lost ACK is not retried. The connection retains at most 2 MiB of retry data;
+lost ACK is not retried. The connection retains up to `max_pending` bytes of retry data (default 2 MiB);
 an over-budget publish returns `.Backpressure` before sending.
 `publish_group_cleanup` cancels pending ACK waits for
 one group without undoing any accepted publishes. Use `stream_name_by_subject`
@@ -157,7 +196,7 @@ filter, `.Last_Per_Subject` uses `>`.
 
 ### What happens on recovery
 
-Recovery can follow consumer loss, Core reconnect, a delivery gap, or an explicit `409 Leadership Change`. Ordered uses one replica, so don't rely on a Raft notification on failover. Set `max_reset_attempts` to cap consecutive recoveries with no delivery.
+Recovery can follow consumer loss, Core reconnect, a delivery gap, `409 Leadership Change`, or `409 Server Shutdown`. Ordered uses one replica, so don't rely on a Raft notification on failover. Set `max_reset_attempts` to cap consecutive recoveries with no delivery.
 
 | Position | Recovery behavior |
 | --- | --- |
@@ -264,12 +303,22 @@ reply. Delivery is at-least-once.
 
 Use `consume` for continuous callback delivery from an existing pull consumer.
 It renews after confirmed broker expiry. If transport loss interrupts a pull,
-it issues a fresh pull when Core reconnects. A local round timeout, terminal
-close, or terminal broker status (such as `409 Server Shutdown`, which may
-arrive before transport loss during a graceful restart) ends consumption.
+it issues a fresh pull when Core reconnects. An ordinary local timeout, terminal
+close, or terminal broker status ends consumption.
+
 `consume` and the `Messages` iterator replace a pull after a missed heartbeat
-or `409 Leadership Change` without forcing a Core reconnect. Ordinary one-shot
-Fetch and Next still report those errors.
+or an exact `409 Leadership Change` or `409 Server Shutdown` without forcing
+a Core reconnect. A graceful restart can send the status before closing the
+socket. Enable Core reconnect to resume after the socket closes, and set
+`idle_heartbeat` to detect a lost pull if a leader disappears without notice.
+
+After either `409`, the new leader may not yet be accepting pulls. Both
+handles retry a replacement that gets `503` or, without heartbeats, times
+out before any delivery. Retries use bounded backoff. A delivery or confirmed
+round end restores normal behavior. An initial `503` is terminal. Buffered
+messages remain available, and stop or drain cancels pending retries.
+One-shot Fetch and Next still report these interruptions.
+
 Acknowledge messages as with `fetch`; call `consume_stop` to stop local delivery
 without deleting the consumer, including while waiting for reconnect.
 

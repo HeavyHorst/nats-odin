@@ -219,11 +219,11 @@ WS_Frame :: struct {
 
 // Each call emits one final, masked client frame (Binary/Ping/Pong/Close).
 // Payload may be staged at dst[WS_MAX_FRAME_HEADER:] for in-place framing.
-ws_encode_frame :: proc(dst, payload: []byte, opcode := WS_Opcode.Binary, compressed := false) -> ([]byte, Error) {
+ws_encode_frame :: proc(dst, payload: []byte, opcode := WS_Opcode.Binary, compressed := false, limit := WS_MAX_FRAME_PAYLOAD) -> ([]byte, Error) {
 	if compressed && opcode != .Binary { return nil, .Invalid_Argument }
 	#partial switch opcode {
 	case .Binary:
-		if len(payload) > WS_MAX_FRAME_PAYLOAD { return nil, .Payload_Too_Large }
+		if len(payload) > limit { return nil, .Payload_Too_Large }
 	case .Ping, .Pong, .Close:
 		if len(payload) > 125 || opcode == .Close && !ws_valid_close(payload) { return nil, .Invalid_Argument }
 	case:

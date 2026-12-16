@@ -7,6 +7,45 @@ import "core:net"
 import "core:strings"
 import "core:time"
 
+integration_limits :: proc(url, hosts: string, tls: Maybe(nats.TLS_Options) = nil, compression := false) {
+	net.dns_configuration.hosts_file = hosts
+	c: nats.Connection
+	MiB :: 1024 * 1024
+	options := nats.Client_Options{max_in_payload = 5 * MiB, max_pending = 6 * MiB, compression = compression}
+	// Leave room for framing, but not a second full write alongside a compressed frame.
+	if compression { options.max_pending = 5 * MiB + 1024 }
+	auth: nats.Auth
+	if tls != nil { auth = TLS_TEST_TOKEN }
+	assert(nats.connect_urls(&c, {url}, tls = tls, auth = auth, client = options) == .None)
+	// Cancel while DNS is outstanding, then reuse the same connection immediately.
+	close(&c)
+	assert(nats.connect_urls(&c, {url}, tls = tls, auth = auth, client = options, reconnect = nats.Reconnect_Options{}) == .None)
+	wait_for_ready(&c)
+	assert(nats.server_count(&c) == 1 && nats.stats(&c).reconnects == 0)
+	if tls != nil { assert(c.tls != nil && c.tls.established) }
+	if c.ws != nil { assert(c.ws.upgrade.compression == compression) }
+	payload := make([]byte, 5 * MiB + 1)
+	defer delete(payload)
+	for &b, i in payload { b = byte(i % 251) }
+	seen := 0
+	_, err := nats.subscribe(&c, "large", proc(_: ^nats.Connection, msg: nats.Message, data: rawptr) {
+		assert(len(msg.data) == 5 * MiB)
+		for b, i in msg.data { assert(b == byte(i % 251)) }
+		(^int)(data)^ += 1
+	}, &seen)
+	assert(err == .None)
+	assert(nats.publish(&c, "large", payload[:5 * MiB]) == .None)
+	if compression { assert(nats.buffered(&c) < MiB) }
+	pressure := 5 * MiB if compression else MiB
+	assert(nats.publish(&c, "large", payload[:pressure]) == .Backpressure)
+	flush(&c)
+	assert(seen == 1)
+	assert(nats.publish(&c, "large", payload) == .None)
+	for c.state != .Closed { assert(nbio.tick(time.Millisecond) == nil) }
+	assert(c.error == .Protocol && seen == 1)
+	fmt.println("PASS:", url, "compression:", compression, "DNS fallback within one seed, 5 MiB delivery, write pressure and receive limit + 1")
+}
+
 integration_core :: proc(endpoint: net.Endpoint, args: []string) {
 	c, peer: nats.Connection
 	options := nats.Client_Options{name = "odin-core", no_echo = true, inbox_prefix = "odin.inbox"}

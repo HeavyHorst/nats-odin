@@ -51,6 +51,9 @@ if [[ $mode == object && ${OBJECT_PROBE_PEAK:-0} == 1 ]]; then
 fi
 odin build tools/probe -o:speed -out:"$scratch/odin" "${probe_flags[@]}"
 endpoint="127.0.0.1:$port"
+if [[ $mode == core || $mode == ws || $mode == tls ]]; then
+    printf '127.0.0.2 failover.test\n127.0.0.1 failover.test\n::1 failover.test\n' >"$scratch/hosts"
+fi
 if [[ $mode == jetstream-replicas ]]; then
     for i in 0 1 2; do
         first_peer=$((port + 3 + (i + 1) % 3))
@@ -201,6 +204,12 @@ EOF
     timeout 15 "$scratch/odin" jetstream-stream-options "$endpoint"
     (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" ./jetstream)
     timeout 10 "$scratch/go" "$endpoint" stream-options
+    if [[ $("$server" -v) =~ v([0-9]+)\.([0-9]+)\. ]] && ((BASH_REMATCH[1] > 2 || BASH_REMATCH[2] >= 15)); then
+        timeout 10 "$scratch/odin" jetstream-schedules "$endpoint"
+        timeout 10 "$scratch/go" "$endpoint" schedules
+    else
+        echo 'SKIP: combined schedule, batch and consumer reset probe needs nats-server 2.15+'
+    fi
     timeout 10 "$scratch/go" "$endpoint" seed-subject-pages
     timeout 15 "$scratch/odin" jetstream-subject-pages "$endpoint"
     timeout 10 "$scratch/go" "$endpoint"
@@ -447,9 +456,10 @@ if [[ $mode == tls || $mode == reconnect || $mode == wss ]]; then
         cat "$scratch/discovery.log"
         exit "$result"
     fi
-    for tls_mode in info first mutual plain hybrid classical; do
+    for tls_mode in info first mutual plain hybrid classical limits; do
         {
             printf 'ping_interval: "100ms"\nping_max: 1\nauthorization: { token: "local-tls-test" }\n'
+            if [[ $tls_mode == limits ]]; then printf 'max_payload: 6291456\n'; fi
             if [[ $tls_mode != plain ]]; then
                 printf 'tls { cert_file: "%s/server.pem", key_file: "%s/server.key"\n' "$scratch" "$scratch"
                 if [[ $tls_mode == first ]]; then printf 'handshake_first: true\n'; fi
@@ -463,7 +473,11 @@ if [[ $mode == tls || $mode == reconnect || $mode == wss ]]; then
         "$server" -a 127.0.0.1 -p "$port" -c "$scratch/server.conf" >"$scratch/server.log" 2>&1 &
         server_pid=$!
         wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
-        timeout 15 "$scratch/odin" tls "$endpoint" "$tls_mode" "$scratch" || { cat "$scratch/server.log" >&2; exit 1; }
+        if [[ $tls_mode == limits ]]; then
+            timeout 15 "$scratch/odin" limits "$endpoint" "tls://failover.test:$port" "$scratch/hosts" "$scratch/ca.pem" || { cat "$scratch/server.log" >&2; exit 1; }
+        else
+            timeout 15 "$scratch/odin" tls "$endpoint" "$tls_mode" "$scratch" || { cat "$scratch/server.log" >&2; exit 1; }
+        fi
         if [[ $tls_mode == classical && -n ${OPENSSL_LEGACY_LIB_DIR:-} ]]; then
             timeout 15 env LD_LIBRARY_PATH="$OPENSSL_LEGACY_LIB_DIR" "$scratch/odin" tls "$endpoint" legacy-openssl "$scratch"
         fi
@@ -512,7 +526,7 @@ if [[ $mode == auth || $mode == auth-tls ]]; then
     exit
 fi
 if [[ $mode == ws ]]; then
-    printf 'websocket { listen: "127.0.0.1:%s", no_tls: true }\n' "$((port + 1))" >"$scratch/server.conf"
+    printf 'websocket { listen: "127.0.0.1:%s", no_tls: true, compression: true }\n' "$((port + 1))" >"$scratch/server.conf"
     server_config=(-c "$scratch/server.conf")
 elif [[ $mode == bench ]]; then
     (cd tools/go-bench && go build -mod=readonly -o "../../$scratch/go" .)
@@ -521,14 +535,23 @@ else
     printf 'ping_interval: "100ms"\nping_max: 1\n' >"$scratch/server.conf"
     server_config=(-c "$scratch/server.conf")
 fi
+if [[ $mode == core || $mode == ws ]]; then
+    printf 'max_payload: 6291456\n' >>"$scratch/server.conf"
+fi
 "${server_prefix[@]}" "$server" "${server_config[@]}" -a 127.0.0.1 -p "$port" >"$scratch/server.log" 2>&1 &
 server_pid=$!
 wait_for_log 'Server is ready' "$scratch/server.log" "$server_pid"
 
 if [[ $mode == core ]]; then
     timeout 15 "$scratch/odin" core "$endpoint"
+    timeout 15 "$scratch/odin" limits "$endpoint" "nats://failover.test:$port" "$scratch/hosts"
+    printf '127.0.0.1 ipv4.test\n' >>"$scratch/hosts"
+    printf 'nameserver 127.0.0.58\n' >"$scratch/resolv.conf"
+    timeout 5 "$scratch/odin" dns "$endpoint" "$scratch/hosts" "$scratch/resolv.conf"
 elif [[ $mode == ws ]]; then
     timeout 15 "$scratch/odin" core "$endpoint" "ws://127.0.0.1:$((port + 1))"
+    timeout 15 "$scratch/odin" limits "$endpoint" "ws://failover.test:$((port + 1))" "$scratch/hosts"
+    timeout 15 "$scratch/odin" limits "$endpoint" "ws://failover.test:$((port + 1))" "$scratch/hosts" compression
     python3 tools/ws_close_peer.py "$((port + 2))" >"$scratch/close.log" 2>&1 &
     proxy_pid=$!
     wait_for_log LISTENING "$scratch/close.log" "$proxy_pid"

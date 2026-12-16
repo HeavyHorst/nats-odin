@@ -158,7 +158,7 @@ func main() {
 		must(sealed.Put(ctx, jetstream.ObjectMeta{Name: "item", Description: "Go sealed"}, bytes.NewReader(value)))
 		check(sealed.Seal(ctx))
 		seedObjectMirror(ctx, js)
-		fmt.Println("PASS: Go v1.47.0 fixture")
+		fmt.Println("PASS: Go fixture")
 		return
 	}
 	sealed := must(js.ObjectStore(ctx, "ODIN_SEAL"))
@@ -248,5 +248,5 @@ watchSnapshot:
 		require(bytes.Equal(must(gb.GetBytes(ctx, name)), value), "Go can still read chunks through "+name)
 	}
 	check(js.DeleteObjectStore(ctx, "ODIN_OBJ"))
-	fmt.Println("PASS: Go v1.47.0 read and deleted Odin bucket; object/tombstone interoperability verified")
+	fmt.Println("PASS: Go read and deleted Odin bucket; object/tombstone interoperability verified")
 }

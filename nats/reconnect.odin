@@ -39,6 +39,7 @@ Server_Pool :: struct {
 dial_target :: proc(c: ^Connection, target: Server_Target, timeout: time.Duration) {
 	c.state = .Dialing
 	c.lame_duck = false
+	c.deadline_at = time.tick_add(time.tick_now(), timeout)
 	endpoint := target.endpoint
 	if c.options.resolve != nil {
 		c.dialing = true // Keep the connection and target alive across the hook.
@@ -47,20 +48,31 @@ dial_target :: proc(c: ^Connection, target: Server_Target, timeout: time.Duratio
 		c.dialing = false
 		if c.state == .Closing { finish_close(c); return }
 		if !var_ok { stop(c, .Dial_Failed); return }
-	} else if endpoint.address == nil && target.host != "" {
-		ipv4, ipv6, err := net.resolve(target.host)
-		if err != nil { stop(c, .Dial_Failed); return }
-		endpoint.address = ipv4.address if ipv4.address != nil else ipv6.address
 	}
+	remaining := time.tick_diff(time.tick_now(), c.deadline_at)
+	if remaining <= 0 { stop(c, .Timeout); return }
+	c.deadline = nbio.timeout_poly(timer_delay(remaining), c, on_timeout)
 	c.server.endpoint = endpoint
 	if target.ws_authority != "" {
 		c.ws = new_clone(WebSocket_Transport{authority = target.ws_authority, path = target.ws_path})
-		c.ws.outgoing = make([]byte, MAX_PENDING + 32)
+		c.ws.outgoing = make([]byte, write_limit(c) + 32)
 		ws_decoder_init(&c.ws.decoder, c.ws.control[:], stream = true)
 	}
+	if c.options.resolve == nil && endpoint.address == nil && target.host != "" {
+		resolve_target(c, target.host)
+		return
+	}
+	dial_address(c)
+}
+
+@(private)
+dial_address :: proc(c: ^Connection, remaining := 1) {
+	timeout := time.tick_diff(time.tick_now(), c.deadline_at)
+	if timeout <= 0 { stop(c, .Timeout); return }
+	// A silent address must leave time for the rest of this seed.
+	timeout = max(1, timeout / time.Duration(remaining))
+	endpoint := c.server.endpoint
 	c.dialing = true
-	c.deadline_at = time.tick_add(time.tick_now(), timeout)
-	c.deadline = nbio.timeout_poly(timer_delay(timeout), c, on_timeout)
 	if c.options.dial != nil {
 		socket, err := c.options.dial(endpoint, timeout, c.options.user_data)
 		dial_completed(c, socket, err)
@@ -120,7 +132,7 @@ connected :: proc(c: ^Connection) {
 		if pool.largest_pending > c.max_payload { stop(c, .Payload_Too_Large); return }
 		budget := len(c.pending) + len(c.in_flight) + len(pool.pending) + (14 if c.ws != nil else 0)
 		for _, sub in c.subscriptions { budget += len(sub.command) + (48 if sub.limit != 0 else 0) }
-		if budget > MAX_PENDING {
+		if budget > write_limit(c) {
 			stop(c, .Backpressure)
 			return
 		}

@@ -435,8 +435,8 @@ on_ordered_pull_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: ra
 @(private)
 ordered_recoverable_pull :: proc(err: Error) -> bool {
 	status, has_status := err.(Status)
-	return err == Error(nats.Error.Disconnected) || err == Error(nats.Error.No_Responders) || pull_leadership_changed(err) ||
-	       has_status && (status.code == 409 && (status.description == "Consumer Deleted" || status.description == "Server Shutdown") ||
+	return err == Error(nats.Error.Disconnected) || err == Error(nats.Error.No_Responders) || pull_interrupted(err) ||
+	       has_status && (status.code == 409 && status.description == "Consumer Deleted" ||
 	                      status.code == 404 && status.description == "Consumer Not Found")
 }
 

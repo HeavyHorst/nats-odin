@@ -34,7 +34,7 @@ frame_pending :: proc(c: ^Connection, start: int) {
 			payload, compressed = data, true
 		}
 	}
-	frame, err := ws_encode_frame(c.ws.outgoing, payload, compressed = compressed)
+	frame, err := ws_encode_frame(c.ws.outgoing, payload, compressed = compressed, limit = write_limit(c))
 	assert(err == .None)
 	resize(&c.pending, start + len(frame))
 	copy(c.pending[start:], frame)

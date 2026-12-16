@@ -215,6 +215,7 @@ wire :: proc(c: ^nats.Connection) {
 	wire_lifetime(c)
 	wire_waiting_limit(c)
 	wire_leadership(c)
+	wire_recovery(c)
 	wire_ordered_leadership(c)
 	wire_ordered_bytes(c)
 	wire_ordered_messages(c)
@@ -384,9 +385,13 @@ wire_waiting_limit :: proc(c: ^nats.Connection) {
 
 wire_leadership :: proc(c: ^nats.Connection) {
 	Consume_Test :: struct { r: Result, id: js.Consume_ID, drain: bool, failure: string }
-	for name in ([3]string{"C_LEAD", "C_DRAIN", "C_OTHER"}) {
-		s := Consume_Test{drain = name == "C_DRAIN", failure = "Leadership Change pending" if name == "C_OTHER" else
-			("Leadership Change" if name == "C_DRAIN" else "")}
+	for name in ([?]string{"C_LEAD", "C_DRAIN", "C_OTHER", "C_SHUTDOWN", "C_SHUTDOWN_OTHER"}) {
+		s := Consume_Test{drain = name == "C_DRAIN"}
+		switch name {
+		case "C_DRAIN": s.failure = "Leadership Change"
+		case "C_OTHER": s.failure = "Leadership Change pending"
+		case "C_SHUTDOWN_OTHER": s.failure = "Server Shutdown pending"
+		}
 		id, err := js.consume(c, "WIRE", name, 2, proc(c: ^nats.Connection, msg: nats.Message, data: rawptr) {
 			s := (^Consume_Test)(data)
 			assert(string(msg.data) == ("a" if s.r.count == 0 else "b"))
@@ -415,15 +420,17 @@ wire_leadership :: proc(c: ^nats.Connection) {
 	}, &r)
 	assert(err == .None); wait(&r)
 
-	it := js.Messages{connection = c, stream = "WIRE", consumer = "M_LEAD"}
-	assert(js.messages_start(&it, {max_messages = 2, threshold_messages = 2}) == .None)
-	barrier(c) // The partial batch and leadership status arrive before PONG.
-	barrier(c) // The replacement pull fills the remaining queue slot.
-	assert(js.messages_drain(&it) == .None)
-	read_item(&it, "a", true); read_item(&it, "b", true)
-	assert(js.messages_stop(&it) == .None)
+	for name in ([?]string{"M_LEAD", "M_SHUTDOWN"}) {
+		it := js.Messages{connection = c, stream = "WIRE", consumer = name}
+		assert(js.messages_start(&it, {max_messages = 2, threshold_messages = 2}) == .None)
+		barrier(c) // The partial batch and status arrive before PONG.
+		barrier(c) // The replacement pull fills the remaining queue slot.
+		assert(js.messages_drain(&it) == .None)
+		read_item(&it, "a", true); read_item(&it, "b", true)
+		assert(js.messages_stop(&it) == .None)
+	}
 
-	it = {connection = c, stream = "WIRE", consumer = "M_DRAIN"}
+	it := js.Messages{connection = c, stream = "WIRE", consumer = "M_DRAIN"}
 	assert(js.messages_start(&it, {max_messages = 2}) == .None)
 	assert(js.messages_next(&it, proc(_: ^nats.Connection, msg: nats.Message, err: js.Error, data: rawptr) {
 		check(err)
@@ -435,6 +442,54 @@ wire_leadership :: proc(c: ^nats.Connection) {
 		assert(err == js.Error(nats.Error.Cancelled))
 		(^Result)(data).done = true
 	}, &r) == .None && r.done)
+}
+
+wire_recovery :: proc(c: ^nats.Connection) {
+	Expiry :: 40 * time.Millisecond
+	Budget :: 120 * time.Millisecond
+	Trial :: struct { r: Result, expected: js.Error, delivery: bool }
+	for iterator in ([2]bool{false, true}) {
+		for scenario in ([?]string{"READY", "LOST", "STOP", "DRAIN", "FULL", "INITIAL", "TIMEOUT", "RESET"}) {
+			name := fmt.tprintf("%s_REC_%s", "M" if iterator else "C", scenario)
+			heartbeat := 15 * time.Millisecond if scenario == "READY" else time.Duration(0)
+			s := Trial{delivery = scenario == "READY" || scenario == "LOST"}
+			switch scenario {
+			case "INITIAL", "FULL", "RESET": s.expected = nats.Error.No_Responders
+			case "TIMEOUT": s.expected = nats.Error.Timeout
+			case "STOP": s.expected = nats.Error.Cancelled
+			case "DRAIN": if iterator { s.expected = nats.Error.Cancelled }
+			}
+			it := js.Messages{connection = c, stream = "WIRE", consumer = name}
+			if iterator {
+				assert(js.messages_start(&it, {max_messages = 2, stop_after = 1}, Expiry, Budget, heartbeat) == .None)
+				assert(js.messages_next(&it, proc(_: ^nats.Connection, msg: nats.Message, err: js.Error, data: rawptr) {
+					s := (^Trial)(data)
+					assert(!s.r.done && err == s.expected && (!s.delivery || string(msg.data) == "a"))
+					s.r.done = true
+				}, &s) == .None)
+			} else {
+				err: nats.Error
+				s.r.id, err = js.consume(c, "WIRE", name, 2, proc(_: ^nats.Connection, msg: nats.Message, data: rawptr) {
+					assert(string(msg.data) == "a")
+					(^Trial)(data).r.count += 1
+				}, proc(_: ^nats.Connection, err: js.Error, data: rawptr) {
+					s := (^Trial)(data)
+					assert(!s.r.done && err == s.expected && s.r.count == int(s.delivery))
+					s.r.done = true
+				}, &s, Expiry, Budget, idle_heartbeat = heartbeat, options = {stop_after = 1})
+				assert(err == .None)
+			}
+			if scenario == "STOP" || scenario == "DRAIN" {
+				barrier(c); barrier(c) // First 409, then the replacement's 503.
+				assert(!s.r.done)
+				drain := scenario == "DRAIN"
+				if iterator { assert((js.messages_drain(&it) if drain else js.messages_stop(&it)) == .None) }
+				else { assert((js.consume_drain(c, s.r.id) if drain else js.consume_stop(c, s.r.id)) == .None) }
+				assert(s.r.done)
+			} else { wait(&s.r) }
+			if iterator { assert(js.messages_stop(&it) == .None) }
+		}
+	}
 }
 
 wire_ordered_leadership :: proc(c: ^nats.Connection) {

@@ -51,7 +51,7 @@ request_replies_until :: proc(c: ^Connection, subject: string, payload: []byte, 
 	pub := fmt.bprintf(buf[len(sub):], "PUB %s %s %d\r\n", subject, inbox, len(payload))
 	if len(pub) > MAX_CONTROL { return 0, .Invalid_Argument }
 	// Queue SUB and PUB together. Neither can escape on a start error.
-	if err := enqueue(c, string(buf[:len(sub) + len(pub)]), payload, "\r\n", limit = MAX_PENDING - REPLY_UNSUB_RESERVE); err != .None { return 0, err }
+	if err := enqueue(c, string(buf[:len(sub) + len(pub)]), payload, "\r\n", limit = write_limit(c) - REPLY_UNSUB_RESERVE); err != .None { return 0, err }
 	c.next_sid = sid
 	c.reply_streams += 1
 	c.statistics.out_messages += 1

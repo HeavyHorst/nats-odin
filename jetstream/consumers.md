@@ -1,4 +1,4 @@
-# Consumer APIs and nats.go v1.47.0
+# Consumer APIs and nats.go
 
 `Consumer_Config` uses the broker's JSON field names and policy strings. It
 supports delivery and replay policies, start sequence/time, all ACK policies,
@@ -101,6 +101,17 @@ still fail with `No_Heartbeat` after two silent intervals. `consume` and
 An ordinary local round deadline or fatal broker status is not retried as a
 heartbeat failure.
 
+For `consume` and standard `Messages`, an exact `409 Leadership Change` or
+`409 Server Shutdown` starts recovery with an immediate replacement. If that
+pull gets another interruption, `503 No Responders`, or a missed heartbeat,
+retries back off from 20 ms to 250 ms. Without heartbeats, a replacement
+that times out without a delivery also qualifies. The first failed replacement
+starts a `timeout`-long window for scheduling retries. Each pull retains its
+own local deadline. If the next delay no longer fits, the last error wins.
+A delivery or confirmed round end clears recovery. Stop, drain and terminal
+close cancel the timer; `consume_drain` during backoff completes successfully
+because no round is active.
+
 ## Ordered delivery and ACKs
 
 `Ordered_Options` accepts multiple filters, original-timing replay, inactivity
@@ -140,11 +151,11 @@ first Next. Synchronous argument or setup failures are returned by Start;
 an asynchronous CREATE failure is reported by Next. The same AckNone
 ephemeral is reused across pulls and Next calls until it needs recovery.
 
-As in [nats.go v1.47.0 Ordered Messages](https://github.com/nats-io/nats.go/blob/01f1814fb350e62ed67a8125bcaaa63c391cc932/jetstream/ordered.go#L235-L355),
+As in [nats.go v1.56.0 Ordered Messages](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/ordered.go#L244-L355),
 the consumer sequence must be consecutive. When Odin recreates a consumer
 after delivery, it resumes at the stream revision after the last message
 handed to the caller. Go issues its first
-pull [in `Next`](https://github.com/nats-io/nats.go/blob/01f1814fb350e62ed67a8125bcaaa63c391cc932/jetstream/pull.go#L596-L647);
+pull [in `Next`](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/pull.go#L634-L684);
 Odin starts pulling as soon as CREATE is confirmed. Odin keeps already validated
 messages queued on deletion, a sequence gap, heartbeat loss, or a connection
 change. If it can replace the consumer, it waits for Next to read those messages first.
@@ -161,7 +172,7 @@ retention and filters.
   in the stream when the broker creates the consumer. As in standalone Odin
   Ordered operations, the iterator saves `delivered.stream_seq` from the
   CREATE reply and uses that value plus one if it must reset before the
-  first delivery. [Go v1.47.0](https://github.com/nats-io/nats.go/blob/01f1814fb350e62ed67a8125bcaaa63c391cc932/jetstream/ordered.go#L552-L666)
+  first delivery. [Go v1.56.0](https://github.com/nats-io/nats.go/blob/v1.56.0/jetstream/ordered.go#L532-L656)
   instead reapplies the configured policy on reset until Next has returned
   a message.
 - If the initial `Last` or `New` CREATE outcome is unknown, Next ends the
@@ -209,7 +220,7 @@ they do not track Go's per-message "already acknowledged" state.
 
 Run `bash tools/verify-consumers.sh` with `NATS_SERVER` and `NATS_PORT` as
 needed (default port 5280). It builds a separate Odin probe and the Go peer
-in `tools/go-bench/consumers`, using nats.go v1.47.0. No existing probe dispatch
+in `tools/go-bench/consumers`, using nats.go v1.56.0. No existing probe dispatch
 entry needs modification. Setting `NRC_ROOT` also runs 1,000 Hegel cases over
 ACK metadata, including full-width sequence numbers and invalid overflow.
 The broker probe checks allocation cleanup, configuration in both directions,

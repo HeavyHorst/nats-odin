@@ -2,6 +2,7 @@ package jetstream
 
 import "../nats"
 import "base:runtime"
+import "core:nbio"
 import "core:strings"
 import "core:time"
 
@@ -23,10 +24,10 @@ Consume_Options :: struct {
 // deadline, measured from submission on a monotonic clock, and must be longer
 // than expires. A confirmed broker expiry renews the pull. On transport loss,
 // consumption resumes with a fresh pull if Core reconnects, or completes with
-// Disconnected if the connection closes. A local round timeout or terminal
-// broker status (such as 409 Server Shutdown) ends consumption without retry.
-// A missing opt-in idle heartbeat or 409 Leadership Change replaces the pull,
-// unless draining.
+// Disconnected if the connection closes. An ordinary local timeout or terminal
+// broker status ends consumption without retry. A missing opt-in heartbeat,
+// 409 Leadership Change or 409 Server Shutdown replaces the pull unless draining.
+// After either 409, transient replacement failures get bounded retries.
 // Start errors are returned without callbacks. After a successful start,
 // on_done runs exactly once, with nats.Error.Cancelled on an explicit stop.
 // Any description in the callback's error is borrowed for that call.
@@ -98,6 +99,9 @@ consume_drain :: proc(c: ^nats.Connection, id: Consume_ID) -> nats.Error {
 	pull: Fetch_ID,
 	phase: Consume_Phase,
 	waiter: nats.Connection_Waiter,
+	recovery: Pull_Recovery,
+	retry: ^nbio.Operation,
+	session: time.Tick,
 	invalid_response, stopped, draining: bool,
 	options: Consume_Options,
 	delivered: int,
@@ -131,6 +135,7 @@ on_consume_message :: proc(c: ^nats.Connection, msg: nats.Message, data: rawptr)
 		_ = cancel_fetch(c, p.pull)
 		return
 	}
+	p.recovery = {}
 	if p.idle_heartbeat > 0 { nats.set_reply_stream_idle(c, nats.Subscription_ID(p.pull), true) }
 	if p.options.priority.pinned {
 		pin, _ := pull_pin_header(msg)
@@ -160,7 +165,35 @@ on_consume_round_done :: proc(c: ^nats.Connection, result: Fetch_Result, data: r
 		p.options.priority.id = ""
 		err = nil
 	}
-	if !p.draining && (err == Error(Client_Error.No_Heartbeat) || pull_leadership_changed(err)) { err = nil }
+	if !p.draining {
+		if retry, delay := pull_replacement(&p.recovery, err, p.timeout, p.idle_heartbeat); retry {
+			if delay > 0 {
+				p.phase = .Waiting
+				p.session, _ = nats.delivery_session(c)
+				p.waiter = {terminal_only = true, data = p, handler = proc(_: ^nats.Connection, _: bool, data: rawptr) {
+					finish_consume((^Consume_State)(data), nats.Error.Disconnected)
+				}}
+				nats.add_connection_waiter(c, &p.waiter)
+				p.retry = nbio.timeout_poly(delay, p, proc(_: ^nbio.Operation, p: ^Consume_State) {
+					p.retry = nil
+					nats.remove_connection_waiter(p.c, &p.waiter)
+					if session, _ := nats.delivery_session(p.c); p.options.stop_on_disconnect && session != p.session {
+						finish_consume(p, nats.Error.Disconnected)
+						return
+					}
+					resume_consume(p, nil)
+				})
+				return
+			}
+			err = nil
+		}
+	}
+	resume_consume(p, err)
+}
+
+@(private)
+resume_consume :: proc(p: ^Consume_State, err: Error) {
+	c, err := p.c, err
 	if err == nil {
 		// The completed round was removed before starting its replacement.
 		// For a waiting pull with no byte limit, Exhausted means broker expiry.
@@ -192,15 +225,9 @@ on_consume_round_done :: proc(c: ^nats.Connection, result: Fetch_Result, data: r
 	finish_consume(p, err)
 }
 
-// The broker invalidated this pull's remaining credit on the old leader.
-@(private)
-pull_leadership_changed :: proc(err: Error) -> bool {
-	status, ok := err.(Status)
-	return ok && status.code == 409 && status.description == "Leadership Change"
-}
-
 @(private)
 finish_consume :: proc(p: ^Consume_State, err: Error) {
+	if p.retry != nil { nbio.remove(p.retry) }
 	runtime.delete_key(&consumes, p.id)
 	if len(consumes) == 0 { delete(consumes); consumes = nil }
 	c, on_done, user_data := p.c, p.on_done, p.data

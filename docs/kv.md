@@ -65,7 +65,7 @@ defaults to no bucket-level limit, though the broker still limits each publish
 (`max_payload` defaults to 1 MiB, including headers). In a shared bucket, keep
 Go-written keys within 512 bytes and values within 512 KiB for Odin compatibility.
 A bucket message limit can constrain writes from both clients, but it does not
-limit key length. Larger values may fit a Go publish but exceed Odin's 1 MiB
+limit key length. Larger values may fit a Go publish but exceed Odin's default 1 MiB
 receive limit when returned as base64 inside a `STREAM.MSG.GET` JSON response.
 
 ## Expiration and delete markers
@@ -73,7 +73,7 @@ receive limit when returned as base64 inside a `STREAM.MSG.GET` JSON response.
 Set `allow_msg_ttl` or a positive `limit_marker_ttl` to opt in to `ttl` on
 `create` and `purge`. The latter expires the purge marker, not the purged value.
 Write TTLs must be at least one second; fractional seconds are accepted and
-sent without rounding, as in nats.go v1.47.0. Servers 2.11.9 and 2.15.3 truncate
+sent without rounding, as in nats.go v1.56.0. Servers 2.11.9 and 2.15.3 truncate
 them to whole seconds for expiration. The broker may extend a shorter
 write TTL to `limit_marker_ttl` when history is greater than one. An expiry
 marker is reported as a purge. TTL configuration requires broker support.
@@ -106,7 +106,7 @@ Direct Get. A miss or a response from a mirror is checked with Stream Message
 Get on the requested stream; permissions must allow that request as well.
 In a cluster a Direct Get may read a replica; CAS still runs at the broker.
 Stored messages over the value limit are unsupported; a Direct Get
-reply or Watch delivery that exceeds the core 1 MiB frame limit can close the connection.
+reply or Watch delivery that exceeds the configured Core limit (default 1 MiB) can close the connection.
 
 ## Listing, history, and watch
 
@@ -154,7 +154,7 @@ with broker inactivity expiry as a fallback.
 
 ## Verification
 
-The KV interop suite checks these policies against pinned nats.go v1.47.0 in
+The KV interop suite checks these policies against pinned nats.go v1.56.0 in
 both directions. An optional Hegel test generates Put/Delete/Purge programs,
 history caps, filters and resume boundaries, then compares key listing and
 watch results with an independent retained-revision model. It needs the NRC

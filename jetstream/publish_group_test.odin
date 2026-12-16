@@ -6,6 +6,31 @@ import "core:testing"
 import "core:time"
 
 @(test)
+test_scheduled_publish_rejects_invalid_options_before_send :: proc(t: ^testing.T) {
+	c: nats.Connection
+	group, err := publish_group_open(&c, 1)
+	assert(err == .None)
+	unexpected := proc(_: ^nats.Connection, _: Pub_Ack, _: Error, _: rawptr) { panic("unexpected publish callback") }
+	for schedule in ([?]Publish_Schedule{
+		{target = "out"}, {trigger = time.Second}, {trigger = time.Second, target = "in"},
+		{trigger = time.Second - 1, target = "out"}, {trigger = " ", target = "out"},
+		{trigger = time.Second, target = "out.*"}, {trigger = time.Second, target = "out", source = "bad..name"},
+		{trigger = time.Second, target = "out", time_zone = "UTC"},
+		{trigger = time.now(), target = "out", time_zone = "UTC"},
+		{trigger = "@hourly", target = "out", ttl = -1},
+		{trigger = "@hourly", target = "out", ttl_never = true, ttl = time.Second},
+	}) {
+		id, start_err := publish_group_send(&group, "in", nil, unexpected, conditions = {schedule = schedule})
+		testing.expect(t, id == 0 && start_err == .Invalid_Argument && publish_group_pending(&group) == 0)
+	}
+	for name in ([3]string{"nats-SCHEDULE", "Nats-Schedule-Target", "Nats-Schedule-Time-Zone"}) {
+		id, start_err := publish(&c, "in", nil, unexpected, headers = {{name, "conflict"}},
+			conditions = {schedule = Publish_Schedule{trigger = time.Second, target = "out"}})
+		testing.expect(t, id == 0 && start_err == .Invalid_Argument)
+	}
+}
+
+@(test)
 test_publish_group_finish_during_failed_tls_send :: proc(t: ^testing.T) {
 	test_publish_group_completion_during_failed_tls_send(t, publish_group_finish)
 }

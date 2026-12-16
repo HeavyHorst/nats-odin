@@ -22,7 +22,7 @@ func seedObjectMirror(ctx context.Context, js jetstream.JetStream) {
 		if edit != nil {
 			edit(spec)
 		}
-		// Same config as nats.go v1.47.0 TestObjectStoreMirror.
+		// Same config as nats.go TestObjectStoreMirror.
 		return must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "OBJ_" + dst, Mirror: spec, AllowRollup: true}))
 	}
 	stream := create(origin, mirror, nil)
@@ -92,5 +92,5 @@ func seedObjectMirror(ctx context.Context, js jetstream.JetStream) {
 		check(ctx.Err())
 		time.Sleep(15 * time.Millisecond)
 	}
-	fmt.Println("PASS: Go v1.47.0 reads the Object mirror and seeds unsupported shapes and forged metadata")
+	fmt.Println("PASS: Go reads the Object mirror and seeds unsupported shapes and forged metadata")
 }

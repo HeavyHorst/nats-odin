@@ -75,7 +75,7 @@ object_probe_payload :: proc() -> []byte {
 	return value
 }
 
-// Both modes use disposable bucket names. For "go", use nats.go v1.47.0 to
+// Both modes use disposable bucket names. For "go", use the pinned nats.go to
 // create default GO_OBJ, then seed:
 // - "path/é.世界 >": object_probe_payload's bytes, default chunk size, description
 //   "Go metadata", with ordinary, control and non-BMP map keys in both maps.

@@ -75,7 +75,7 @@ Use `object_cancel` with the `_cancellable` streaming or file variants. Cancella
 - **Update:** Pass the existing storage type. Zero `max_bytes` or `num_replicas` retains the value; use `-1` for unlimited bytes. A positive cap below reported usage is rejected. An empty description clears it. Placement, compression, and metadata can also change.
 - **Compression:** `compressed` reports the configured setting. On 2.11.9 and 2.15.3, a change takes effect when the file store reopens.
 - **Upsert:** Creates only when the broker reports the stream is missing. Lookup and mutation share a deadline.
-- **Listing:** Skips incompatible buckets and buckets deleted mid-lookup, but errors on an incomplete broker page. Entries are borrowed and are not a snapshot. One deadline covers requests, not time in an entry callback. The 1 MiB Core receive limit still applies before filtering names; long escaped names can exceed it.
+- **Listing:** Skips incompatible buckets and buckets deleted mid-lookup, but errors on an incomplete broker page. Entries are borrowed and are not a snapshot. One deadline covers requests, not time in an entry callback. The Core receive limit (default 1 MiB) applies before filtering names; long escaped names can exceed it.
 - **Deleting mirrors:** The INFO check prevents accidental mirror deletion. Use `stream_delete` with the full stream name when you intend to bypass that check.
 
 ### Sealing
@@ -119,7 +119,7 @@ Neither reads chunks or resolves links. `modified_unix_ns` is the broker timesta
 
 ### Starting and resuming
 
-- Watch can start with retained history or new updates only. A nonzero `resume_from_revision` overrides either and includes that revision. This is an Odin extension: nats.go v1.47.0 ignores this option for Object Store watches.
+- Watch can start with retained history or new updates only. A nonzero `resume_from_revision` overrides either and includes that revision. This is an Odin extension: nats.go v1.56.0 ignores this option for Object Store watches.
 - With `auto_recover`, reconnect or `409 Leadership Change` resumes after the last observed revision. Only metadata still retained by the broker can replay. An initial snapshot across recovery is not a point-in-time view.
 
 ### Stopping and cleanup

@@ -21,10 +21,21 @@ main :: proc() {
 	case "disconnect": disconnect(endpoint)
 	case "permissions": integration_permissions(endpoint)
 	case "core": integration_core(endpoint, os.args[3:])
+	case "dns": integration_dns(endpoint.port, os.args[3], os.args[4])
+	case "limits":
+		assert(len(os.args) == 5 || len(os.args) == 6)
+		if len(os.args) == 5 {
+			integration_limits(os.args[3], os.args[4])
+		} else if os.args[5] == "compression" {
+			integration_limits(os.args[3], os.args[4], compression = true)
+		} else {
+			integration_limits(os.args[3], os.args[4], tls = nats.TLS_Options{server_name = "localhost", ca_file = os.args[5]})
+		}
 	case "jetstream": integration_jetstream(endpoint, os.args[3])
 	case "jetstream-replicas": integration_jetstream_replicas(endpoint)
 	case "jetstream-stored-wire": integration_jetstream_stored_wire(endpoint)
 	case "jetstream-stream-options": integration_jetstream_stream_options(endpoint)
+	case "jetstream-schedules": integration_schedules(endpoint)
 	case "jetstream-stream-options-wire": integration_jetstream_stream_options_wire(endpoint)
 	case "jetstream-subject-pages": integration_jetstream_subject_pages(endpoint)
 	case "jetstream-pull-script": integration_jetstream_pull_script(endpoint)

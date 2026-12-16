@@ -2,6 +2,7 @@ package main
 
 import "../../nats"
 import "core:fmt"
+import "core:math/rand"
 import "core:nbio"
 import "core:net"
 import "core:time"
@@ -20,9 +21,30 @@ integration_reconnect :: proc(primary: net.Endpoint, tls: Maybe(nats.TLS_Options
 	defer delete(primary_url)
 	secondary_url := fmt.aprintf("127.0.0.1:%d/", secondary.port)
 	defer delete(secondary_url)
-	assert(nats.connect_urls(&connection, {primary_url, secondary_url}, tls = tls, auth = auth, reconnect = options) == .None)
+	client: nats.Client_Options
+	if tls == nil {
+		// Exercise both initial choices deterministically without changing the caller's RNG.
+		state := rand.create_u64(42)
+		context.random_generator = rand.default_random_generator(&state)
+		seen: [2]bool
+		shuffled := options
+		shuffled.randomize = true
+		for i in 0..<16 {
+			assert(nats.connect_urls(&connection, {primary_url, secondary_url}, reconnect = shuffled) == .None)
+			wait_for_ready(&connection)
+			assert(nats.server_count(&connection) == 2 && nats.stats(&connection).reconnects == 0)
+			seen[nats.server_info(&connection).endpoint.port - primary.port] = true
+			close(&connection)
+			if seen[0] && seen[1] { break }
+		}
+		assert(seen[0] && seen[1])
+		fmt.println("PASS: randomized seed selection reached both brokers before reconnect")
+		client.max_pending = 4 * 1024 * 1024
+		options.buffer_bytes = 2 * 1024 * 1024
+	}
+	assert(nats.connect_urls(&connection, {primary_url, secondary_url}, tls = tls, auth = auth, reconnect = options, client = client) == .None)
 	wait_for_ready(&connection)
-	assert(nats.connect(&cancel, secondary, tls = tls, auth = auth, reconnect = options) == .None)
+	assert(nats.connect(&cancel, secondary, tls = tls, auth = auth, reconnect = options, client = client) == .None)
 	wait_for_ready(&cancel)
 	assert(nats.server_info(&connection).id != nats.server_info(&cancel).id)
 	count := 0
@@ -51,6 +73,7 @@ integration_reconnect :: proc(primary: net.Endpoint, tls: Maybe(nats.TLS_Options
 	fill := make([]byte, 900_000)
 	defer delete(fill)
 	assert(nats.publish(&connection, "restore.pressure.extra", fill) == .None)
+	if tls == nil { assert(nats.publish(&connection, "restore.pressure.extra", fill) == .None) }
 	assert(nats.publish(&connection, "restore.pressure.extra", fill) == .Backpressure)
 	wait_for_ready(&connection)
 	assert(nats.server_info(&connection).id == nats.server_info(&cancel).id)

@@ -17,7 +17,6 @@ Request_Retry :: struct { attempts: int, wait: time.Duration }
 
 @(private) MAX_REQUESTS :: 1024
 // Retry copies survive writes and are bounded separately from queued output.
-@(private) MAX_REQUEST_RETRY_BYTES :: MAX_PENDING
 @(private) Pending_Request :: struct {
 	connection: ^Connection,
 	id: Request_ID,
@@ -55,9 +54,9 @@ request_until :: proc(c: ^Connection, subject: string, data: []byte, deadline: t
 	return start_request(c, subject, data, deadline, {}, handler, user_data, headers)
 }
 
-// Like request_until, without retries, but allows up to 4 MiB of headers and
-// payload combined for this active request's exact reply on the shared inbox SID.
-// Other frames retain the 1 MiB limit. Exceeding the applicable limit closes
+// Like request_until, but raises the receive limit to at least 4 MiB for
+// this active request's exact reply on the shared inbox SID.
+// Other frames retain the configured limit. Exceeding the applicable limit closes
 // the connection with .Protocol and fails pending requests with .Disconnected.
 // If the deadline expires after the frame header was accepted, the body is
 // consumed without delivering a late reply.
@@ -68,7 +67,7 @@ request_until_large_reply :: proc(c: ^Connection, subject: string, data: []byte,
 
 // Like request_until, but retry explicit no-responders replies. A retry keeps
 // the original deadline, callback and cancellation ID. Retained input copies
-// have a 2 MiB budget per connection; exceeding it returns .Backpressure before sending.
+// have a separate max_pending budget; exceeding it returns .Backpressure before sending.
 request_until_with_retry :: proc(c: ^Connection, subject: string, data: []byte, deadline: time.Tick,
 	retry: Request_Retry, handler: Request_Handler, user_data: rawptr = nil, headers: []Header = nil) -> (Request_ID, Error) {
 	return start_request(c, subject, data, deadline, retry, handler, user_data, headers)
@@ -85,7 +84,7 @@ start_request :: proc(c: ^Connection, subject: string, data: []byte, deadline: t
 	if len(c.requests) >= MAX_REQUESTS || c.request_id == max(Request_ID) { return 0, .Backpressure }
 	reserved := 0
 	if retry.attempts > 0 {
-		available := MAX_REQUEST_RETRY_BYTES - c.request_retry_bytes - size_of(Pending_Request_Retry) - len(subject)
+		available := write_limit(c) - c.request_retry_bytes - size_of(Pending_Request_Retry) - len(subject)
 		if available < len(data) { return 0, .Backpressure }
 		available -= len(data)
 		if len(headers) > available / size_of(Header) { return 0, .Backpressure }
@@ -96,7 +95,7 @@ start_request :: proc(c: ^Connection, subject: string, data: []byte, deadline: t
 			if len(header.value) > available { return 0, .Backpressure }
 			available -= len(header.value)
 		}
-		reserved = MAX_REQUEST_RETRY_BYTES - c.request_retry_bytes - available
+		reserved = write_limit(c) - c.request_retry_bytes - available
 		c.request_retry_bytes += reserved
 	}
 	// Start failures do not install a pending request. Roll back their reservation.

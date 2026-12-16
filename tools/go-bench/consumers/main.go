@@ -44,7 +44,7 @@ func main() {
 			Replicas: 1, MemoryStorage: true, SampleFrequency: "25%", Metadata: map[string]string{"owner": "go"},
 		})
 		must(err)
-		fmt.Println("PASS: nats.go v1.47.0 consumer fixture")
+		fmt.Println("PASS: nats.go consumer fixture")
 		return
 	}
 	c, err := js.Consumer(ctx, "CP_GO", "ODIN_CONFIG")

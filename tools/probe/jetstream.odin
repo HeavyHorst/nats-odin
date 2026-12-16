@@ -510,6 +510,7 @@ integration_jetstream_replicas :: proc(endpoint: net.Endpoint) {
 	js_wait(&p.result)
 	assert(p.replicas == 3 && p.size == 1024)
 	fmt.println("PASS: replacing stream limits preserves explicitly selected replicas on an R3 stream")
+	integration_consumer_stepdown(&c)
 }
 
 integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
@@ -537,6 +538,9 @@ integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
 			p.done = true
 		}, &ordered, options = {start_sequence = 7}, expires = 4 * time.Second)
 		assert(ordered_err == .None && nbio.run_until(&ordered.first) == nil && ordered.first)
+		pulls: Failover_Pulls
+		start_failover_pulls(&c, &pulls, 1)
+		delete(wait_for_pulls(&c))
 		waiting: JS_Batch
 		_, start_err := js.fetch(&c, JS_Stream, JS_Consumer, 4, js_message, js_done, &waiting)
 		assert(start_err == .None)
@@ -549,6 +553,8 @@ integration_jetstream :: proc(endpoint: net.Endpoint, mode: string) {
 			assert(c.state != .Closed && nbio.tick(time.Millisecond) == nil)
 		}
 		wait_for_ready(&c)
+		finish_failover_pulls(&c, &pulls)
+		fmt.println("PASS: consume and pending Messages Next resumed after graceful broker restart")
 		waiting = {}
 		_, start_err = js.next_no_wait(&c, JS_Stream, JS_Consumer, js_message, js_done, &waiting)
 		assert(start_err == .None)

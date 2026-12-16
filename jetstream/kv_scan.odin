@@ -344,8 +344,8 @@ on_kv_pull_done :: proc(_: ^nats.Connection, result: Fetch_Result, data: rawptr)
 	if result.error != nil {
 		status, has_status := result.error.(Status)
 		if result.error == Error(nats.Error.Disconnected) || result.error == Error(nats.Error.No_Responders) ||
-		   pull_leadership_changed(result.error) ||
-		   has_status && (status.code == 409 && (status.description == "Consumer Deleted" || p.on_raw != nil && status.description == "Server Shutdown") ||
+		   pull_interrupted(result.error, include_shutdown = p.on_raw != nil) ||
+		   has_status && (status.code == 409 && status.description == "Consumer Deleted" ||
 		                  status.code == 404 && status.description == "Consumer Not Found") {
 			recover_kv_scan(p, result.error)
 		} else { finish_kv_scan(p, result.error) }

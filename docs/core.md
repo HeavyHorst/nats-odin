@@ -99,13 +99,22 @@ with a flush barrier before publishing, see the
 | --- | --- |
 | Incoming payload | 1 MiB by default; see [JetStream reply limits](jetstream.md#listing-and-pagination) |
 | Outgoing payload | Broker-advertised limit and available queue space |
-| Queued application writes | 2 MiB; keepalive traffic has a separate reserve |
+| Queued and in-flight application writes | 2 MiB by default; keepalive traffic has a separate reserve |
 | Active subscriptions | 1,024 |
 | Outstanding flushes | 64 |
 
-The client reserves receive and write buffers at connect. If the write queue
-is full, drive the loop before retrying. If the subscription table is full,
-remove a subscription before retrying.
+Set `Client_Options.max_in_payload` in bytes (up to 64 MiB, including headers)
+and `max_pending` (2 to 128 MiB). Zero keeps the defaults. For example, to
+send and receive 5 MiB messages on a broker that allows them, pass
+`client = {max_in_payload = 5 * 1024 * 1024, max_pending = 6 * 1024 * 1024}`.
+Leave room for protocol commands and concurrent writes. A full queue returns
+`.Backpressure`; drive the loop before retrying. An incoming frame above its
+limit closes the connection with `.Protocol`.
+
+The receive buffer grows on demand for larger deliveries. The client reserves
+two `max_pending` buffers at connect, plus a framing buffer for WebSockets.
+JetStream retry copies have a separate budget of the same size. Raising these
+limits does not change the broker's `max_payload` or KV value limits.
 
 ### Heartbeats
 
@@ -128,7 +137,7 @@ For WebSockets, use `ws://` or `wss://` (default ports 80 and 443) with an
 optional path. Use one WebSocket scheme per pool. Set `Client_Options.compression`
 to request per-message DEFLATE; a server can decline it. The decoder streams
 inflated bytes into the NATS parser, so a compressed frame can carry several
-deliveries. The normal per-delivery limit and the 2 MiB outbound frame limit
+deliveries. The configured per-delivery and write limits
 still apply. If the compressed message ends with invalid data, the connection
 closes with `.Protocol`; callbacks already delivered from its valid prefix are
 not rolled back. `proxy_path` overrides the upgrade path and query for a reverse
@@ -140,15 +149,22 @@ A `tls://` seed or explicit TLS options require TLS for the entire pool. By
 default each configured target's host is checked against its certificate. IPs
 discovered over a verified TLS connection inherit its DNS identity when it has
 one; they still dial the advertised IP. Set `server_name` to require a common
-identity instead. DNS and TLS setup are synchronous on the event-loop thread;
-use IP endpoints to avoid DNS during retries.
+identity instead. The built-in resolver runs on a worker for each attempt.
+DNS, TCP and the handshake share one timeout per target. The client starts
+dialing IPv4 addresses without waiting for the IPv6 lookup. If none connect,
+it tries IPv6 within the remaining time before moving to the next server.
+TLS setup and custom `resolve` and `dial` hooks still run on
+the event loop. A custom resolver supplies a single endpoint.
 
 ### When reconnect runs
 
 `connect_urls` enables reconnect and discovery by default. The endpoint API
 does the same when given `servers = ...` or explicit `Reconnect_Options`.
 An endpoint-only `connect` with neither option retains its single-attempt
-behavior. The client tries seeds in order at startup. After losing a live
+behavior. The client tries seeds in order at startup. Set `randomize = true`
+in `Reconnect_Options` to shuffle a private copy before the first dial. For
+example, `reconnect = nats.Reconnect_Options{randomize = true, max_attempts = 60, wait = 2 * time.Second}`
+keeps the default retry policy. After losing a live
 connection it rotates through the pool, with up to 60 attempts per server by
 default and a 2-second delay plus jitter at the end of each round. Set
 `max_attempts = 0` to disable reconnect after reaching `.Ready`.
@@ -161,8 +177,11 @@ trusted brokers, or set `no_discovery = true` in `Reconnect_Options`.
 
 ### What gets replayed
 
-During recovery, new publishes are copied into a buffer capped just below
-1 MiB. A full buffer returns `.Backpressure`. Subscriptions are restored before
+During recovery, new publishes are copied into a buffer just below 1 MiB by
+default. Set `Reconnect_Options.buffer_bytes` to change it or `-1` to disable
+it. For example, `max_pending = 4194304` allows `buffer_bytes = 2097152`
+while leaving room for subscription replay. A full buffer returns
+`.Backpressure`. Subscriptions are restored before
 buffered publishes are sent in order. `subscribe`, `unsubscribe`, and `flush`
 require `.Ready`. A flush outstanding on the lost socket fails; writes queued
 on that socket are not replayed because the broker may already have received

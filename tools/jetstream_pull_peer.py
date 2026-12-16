@@ -119,6 +119,11 @@ def serve(conn, version):
                     conn.sendall(delivery(1))
                 continue
 
+            if consumer == "SHUTDOWN":
+                assert request["batch"] == 1
+                conn.sendall(header_message(b"NATS/1.0 409 Server Shutdown\r\n\r\n"))
+                continue
+
             assert request["batch"] == (3 if consumer == "PARTIAL" else 2)
             assert request["max_bytes"] == (len("jet.pull$JS.ACK.PULL_PROBE.EXACT.1.1.1.1767225600000000000.0a")
                                             if consumer == "EXACT" else 1024)
@@ -167,7 +172,7 @@ def serve(conn, version):
     assert seen == (["OLD"] if version == "2.11.8" else [
         "SILENT", "SILENT_CAPPED", "WRONG_STREAM", "WRONG_CONSUMER", "LEGACY_ACK", "ITERATOR", "ITERATOR",
         "COMPLETE", "PARTIAL", "EXACT", "MISSING", "DUPLICATE", "SIGNED", "OVERFLOW", "TOO_BIG", "WRONG_ZERO",
-        "ALREADY_DELIVERED", "NO_WAIT_EMPTY", "NO_WAIT_PARTIAL", "BROKER_TIMEOUT", "TIMEOUT", "CANCEL", "DISCONNECT",
+        "ALREADY_DELIVERED", "NO_WAIT_EMPTY", "NO_WAIT_PARTIAL", "BROKER_TIMEOUT", "SHUTDOWN", "TIMEOUT", "CANCEL", "DISCONNECT",
     ]), seen
 
 

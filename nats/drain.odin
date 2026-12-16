@@ -15,7 +15,7 @@ drain :: proc(c: ^Connection, timeout := 30 * time.Second) -> Error {
 	for sid in c.subscriptions {
 		used += len(fmt.bprintf(commands[used:][:32], "UNSUB %d\r\n", sid))
 	}
-	if c.flush_count == len(c.flushes) || used + len(PING) + (2 * WS_MAX_FRAME_HEADER if c.ws != nil else 0) > MAX_PENDING - len(c.pending) - len(c.in_flight) - c.reply_streams * REPLY_UNSUB_RESERVE { return .Backpressure }
+	if c.flush_count == len(c.flushes) || used + len(PING) + (2 * WS_MAX_FRAME_HEADER if c.ws != nil else 0) > write_limit(c) - len(c.pending) - len(c.in_flight) - c.reply_streams * REPLY_UNSUB_RESERVE { return .Backpressure }
 	c.drain_phase = .Subscriptions
 	c.drain_deadline = time.tick_add(time.tick_now(), timeout)
 	if err := enqueue(c, string(commands[:used])); err != .None { return err }
@@ -41,7 +41,7 @@ drain_subscription :: proc(c: ^Connection, sid: Subscription_ID, handler: Flush_
 	if sub == nil || sub.reply_stream != nil || sub.draining || handler == nil || timeout <= 0 { return .Invalid_Argument }
 	buf: [32]byte = ---
 	command := fmt.bprintf(buf[:], "UNSUB %d\r\n", sid)
-	if c.flush_count == len(c.flushes) || len(command) + len(PING) + (2 * WS_MAX_FRAME_HEADER if c.ws != nil else 0) > MAX_PENDING - len(c.pending) - len(c.in_flight) - c.reply_streams * REPLY_UNSUB_RESERVE { return .Backpressure }
+	if c.flush_count == len(c.flushes) || len(command) + len(PING) + (2 * WS_MAX_FRAME_HEADER if c.ws != nil else 0) > write_limit(c) - len(c.pending) - len(c.in_flight) - c.reply_streams * REPLY_UNSUB_RESERVE { return .Backpressure }
 	if err := enqueue(c, command); err != .None { return err }
 	sub.draining = true
 	data := new_clone(Subscription_Drain{sid, handler, user_data})

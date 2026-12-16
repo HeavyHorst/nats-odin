@@ -49,14 +49,15 @@ js_consume_done :: proc(c: ^nats.Connection, err: js.Error, data: rawptr) {
 	p.done = true
 }
 
-js_consume_setup :: proc(c: ^nats.Connection) {
+js_consume_setup :: proc(c: ^nats.Connection, replicas := 0) {
 	r: JS_Result
-	_, err := js.stream_create(c, {name = JS_Consume_Stream, subjects = {JS_Consume_Subject}, storage = .Memory},
+	_, err := js.stream_create(c, {name = JS_Consume_Stream, subjects = {JS_Consume_Subject},
+		storage = .File if replicas > 0 else .Memory, num_replicas = replicas},
 		proc(_: ^nats.Connection, _: js.Stream_Info, err: js.Error, data: rawptr) { js_result(data, err) }, &r)
 	assert(err == .None)
 	js_wait(&r)
 	r = {}
-	_, err = js.consumer_create(c, JS_Consume_Stream, {name = JS_Consume_Consumer},
+	_, err = js.consumer_create(c, JS_Consume_Stream, {name = JS_Consume_Consumer, num_replicas = replicas},
 		proc(_: ^nats.Connection, _: js.Consumer_Info, err: js.Error, data: rawptr) { js_result(data, err) }, &r)
 	assert(err == .None)
 	js_wait(&r)
@@ -259,6 +260,8 @@ integration_jetstream_consume_ws_shutdown :: proc(url: string, tls: Maybe(nats.T
 			calls^ += 1
 		}, &completions, idle_heartbeat = 250 * time.Millisecond)
 	assert(err == .None)
+	// A draining handle must not replace its interrupted pull on either socket.
+	assert(js.consume_drain(&c, id) == .None)
 	started := time.tick_now()
 	for nats.stats(&c).reconnects == 0 && time.tick_since(started) < 3 * time.Second { assert(nbio.tick(time.Millisecond) == nil) }
 	assert(nats.stats(&c).reconnects == 1 && completions == 1)
@@ -266,12 +269,12 @@ integration_jetstream_consume_ws_shutdown :: proc(url: string, tls: Maybe(nats.T
 	assert(js.consume_stop(&c, id) == .Invalid_Argument)
 	close(&c)
 	assert(nbio.run() == nil && nbio.num_waiting() == 0 && completions == 1)
-	fmt.println("PASS: 409 Server Shutdown completes consume once and does not restart it after reconnect")
+	fmt.println("PASS: drain reports 409 Server Shutdown once without pulling after reconnect")
 }
 
 // Hook for a separate disposable broker. Kill it (SIGKILL) once this probe
 // prints CONSUME_WAITING so the pull is interrupted by transport loss, not by
-// a terminal status that a graceful shutdown may send first.
+// a status that a graceful shutdown may send first.
 integration_jetstream_consume_disconnect :: proc(endpoint: net.Endpoint) {
 	c: nats.Connection
 	connect(&c, endpoint)

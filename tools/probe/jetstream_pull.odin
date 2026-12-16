@@ -323,6 +323,17 @@ integration_jetstream_pull_script :: proc(endpoint: net.Endpoint) {
 	assert(broker_err == .None)
 	js_wait_pull_probe(&c, &broker_timeout, .Failed, .Timeout)
 
+	shutdown := false
+	_, shutdown_err := js.next(&c, JS_Pull_Stream, "SHUTDOWN",
+		proc(_: ^nats.Connection, _: nats.Message, _: rawptr) { panic("unexpected shutdown delivery") },
+		proc(_: ^nats.Connection, result: js.Fetch_Result, data: rawptr) {
+			status, ok := result.error.(js.Status)
+			assert(ok && status.code == 409 && status.description == "Server Shutdown")
+			assert(result.end == .Failed && result.received == 0 && !(^bool)(data)^)
+			(^bool)(data)^ = true
+		}, &shutdown)
+	assert(shutdown_err == .None && nbio.run_until(&shutdown) == nil && shutdown)
+
 	missing: JS_Pull_Probe
 	_, err := js.fetch(&c, JS_Pull_Stream, "TIMEOUT", 2, js_pull_probe_message, js_pull_probe_done, &missing,
 		timeout = 200 * time.Millisecond, max_bytes = 1024)

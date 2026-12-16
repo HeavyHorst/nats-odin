@@ -36,6 +36,7 @@ Connection :: struct {
 	max_payload: int,
 	socket: net.TCP_Socket,
 	socket_open, receiving, sending, dialing: bool,
+	lookup: ^DNS_Lookup,
 	deadline: ^nbio.Operation,
 	deadline_at: time.Tick,
 	ready_at: time.Tick,
@@ -93,12 +94,18 @@ Connection :: struct {
 @(private) MAX_CONTROL :: 1024 // Local token and subscription command limit.
 @(private) MAX_IN_CONTROL :: 64 * 1024 // INFO can include a list of cluster endpoints.
 @(private) MAX_IN_PAYLOAD :: 1024 * 1024
+@(private) MAX_CONFIGURED_PAYLOAD :: 64 * 1024 * 1024
 @(private) MAX_IN_LARGE_REPLY :: 4 * 1024 * 1024
 @(private) MAX_PENDING :: 2 * 1024 * 1024
 @(private) MAX_SUBSCRIPTIONS :: 1024
 @(private) PING :: "PING\r\n"
 @(private) PONG :: "PONG\r\n"
 #assert(MAX_PENDING >= MAX_IN_PAYLOAD + MAX_CONTROL + 2)
+
+@(private)
+write_limit :: proc(c: ^Connection) -> int {
+	return max(MAX_PENDING, c.options.max_pending)
+}
 
 // A successful return starts the handshake; drive nbio until .Ready or .Closed.
 // When using a server pool or reconnect, keep borrowed auth and TLS paths alive through .Closed.
@@ -117,8 +124,13 @@ connect_targets :: proc(c: ^Connection, targets: []Server_Target, timeout: time.
 	if timeout <= 0 || heartbeat.interval < 0 || (heartbeat.interval > 0 && heartbeat.timeout <= 0) { return .Invalid_Argument }
 	if len(client.name) > MAX_CONTROL || (client.inbox_prefix != "" && (len(client.inbox_prefix) > 128 || !valid_subject(client.inbox_prefix, false))) { return .Invalid_Argument }
 	options := reconnect.? or_else Reconnect_Options{max_attempts = 60, wait = 2 * time.Second}
+	if client.max_in_payload < 0 || client.max_in_payload > MAX_CONFIGURED_PAYLOAD ||
+	   client.max_pending != 0 && (client.max_pending < MAX_PENDING || client.max_pending > 128 * 1024 * 1024) {
+		return .Invalid_Argument
+	}
+	replay_limit := MAX_RECONNECT_PENDING + max(0, client.max_pending - MAX_PENDING)
 	if options.max_attempts < 0 || options.max_attempts > max(int) / MAX_SERVERS ||
-	   options.buffer_bytes < -1 || options.buffer_bytes > MAX_RECONNECT_PENDING ||
+	   options.buffer_bytes < -1 || options.buffer_bytes > replay_limit ||
 	   (options.max_attempts > 0 && options.delay == nil && (options.wait <= 0 || options.wait > max(time.Duration) - time.Second)) {
 		return .Invalid_Argument
 	}
@@ -155,8 +167,8 @@ connect_targets :: proc(c: ^Connection, targets: []Server_Target, timeout: time.
 	c.input = make([dynamic]byte, 0, MAX_IN_CONTROL + 2 + MAX_IN_PAYLOAD + 2 + len(c.read_buffer))
 	// Reserve room for heartbeat and server keepalive at the application queue limit.
 	control_reserve := len(PING) + len(PONG) + (2 * WS_MAX_FRAME_HEADER + 131 if ordered[0].ws_authority != "" else 0)
-	c.pending = make([dynamic]byte, 0, MAX_PENDING + control_reserve)
-	c.in_flight = make([dynamic]byte, 0, MAX_PENDING + control_reserve)
+	c.pending = make([dynamic]byte, 0, write_limit(c) + control_reserve)
+	c.in_flight = make([dynamic]byte, 0, write_limit(c) + control_reserve)
 	c.subscriptions = make(map[Subscription_ID]Subscription, 2 * MAX_SUBSCRIPTIONS)
 	dial_target(c, c.pool.servers[0] if c.pool != nil else ordered[0], timeout)
 	return .None
@@ -179,7 +191,7 @@ publish :: proc(c: ^Connection, subject: string, data: []byte, reply := "", head
 	if len(headers) != 0 {
 		if !(c.pool.last_headers if recovering else c.headers) { return .Unsupported_Server }
 		err: Error
-		block, err = encode_headers(headers, min(max_payload - len(data), MAX_PENDING))
+		block, err = encode_headers(headers, min(max_payload - len(data), write_limit(c)))
 		if err != .None { return err }
 	}
 	size := len(block) + len(data)
@@ -281,6 +293,7 @@ stop :: proc(c: ^Connection, why: Error) {
 	if why != .None { c.last_error = why }
 	c.drain_phase = .None
 	c.input_large_end = 0
+	clear_lookup(c)
 	clear_deadline(c)
 	clear_heartbeat_timer(c)
 	c.heartbeat_pending = false
@@ -367,6 +380,13 @@ on_dial :: proc(op: ^nbio.Operation, c: ^Connection) {
 @(private)
 dial_completed :: proc(c: ^Connection, socket: net.TCP_Socket, err: Error) {
 	c.dialing = false
+	if (err == .Dial_Failed || err == .Timeout) && c.lookup != nil {
+		c.lookup.last_error = err
+		// A synchronous dial hook must not recurse through the address list.
+		c.lookup.timer = nbio.timeout_poly(timer_delay(time.Nanosecond), c, poll_lookup)
+		return
+	}
+	clear_lookup(c)
 	if err == .None {
 		c.socket = socket
 		c.socket_open = true
@@ -430,8 +450,9 @@ receive_plaintext :: proc(c: ^Connection, data: []byte) {
 }
 
 @(private)
-enqueue :: proc(c: ^Connection, line: string, payload: []byte = nil, trailer := "", limit := MAX_PENDING, prefix := "", sensitive := false) -> Error {
+enqueue :: proc(c: ^Connection, line: string, payload: []byte = nil, trailer := "", limit := 0, prefix := "", sensitive := false) -> Error {
 	if ws_stopping(c) { return .Disconnected }
+	limit := write_limit(c) if limit == 0 else limit
 	assert(limit <= cap(c.pending))
 	framed := c.ws != nil && c.ws.phase == .Open
 	if len(line) + len(prefix) + len(payload) + len(trailer) + (WS_MAX_FRAME_HEADER if framed else 0) >
@@ -566,17 +587,18 @@ parse_input :: proc(c: ^Connection) {
 		case c.state == .Ready && (strings.equal_fold(line, "MSG") || strings.equal_fold(line, "HMSG")):
 			with_headers := len(line) == 4
 			msg, sid, size, header_size, ok := message_header(rest, with_headers)
-			if !ok || (size > MAX_IN_PAYLOAD && c.input_large_end == 0 && !admits_large_reply(c, sid, msg.subject)) {
+			limit := c.options.max_in_payload if c.options.max_in_payload != 0 else MAX_IN_PAYLOAD
+			if !ok || (size > limit && c.input_large_end == 0 && (size > MAX_IN_LARGE_REPLY || !admits_large_reply(c, sid, msg.subject))) {
 				stop(c, .Protocol)
 				break frames
 			}
 			if len(data) < end + size + 2 {
-				if size > MAX_IN_PAYLOAD {
+				if size > min(limit, MAX_IN_PAYLOAD) {
 					c.input_large_end = end + size + 2
 					// Grow only for an admitted frame, using the input's allocator.
 					// Retain room for one receive completion past the pending frame.
 					if c.input_large_end + len(c.read_buffer) > cap(c.input) &&
-					   non_zero_reserve(&c.input, MAX_IN_CONTROL + 2 + MAX_IN_LARGE_REPLY + 2 + len(c.read_buffer)) != nil {
+					   non_zero_reserve(&c.input, MAX_IN_CONTROL + 2 + size + 2 + len(c.read_buffer)) != nil {
 						stop(c, .Backpressure)
 					}
 				}
@@ -682,7 +704,7 @@ message_header :: proc(header: string, with_headers: bool) -> (msg: Message, sid
 	}
 	v, id_ok := decimal(id)
 	n, n_ok := decimal(count)
-	if msg.subject == "" || !id_ok || v == 0 || !n_ok || n > MAX_IN_LARGE_REPLY || headers > n || tail != "" {
+	if msg.subject == "" || !id_ok || v == 0 || !n_ok || n > MAX_CONFIGURED_PAYLOAD || headers > n || tail != "" {
 		return msg, 0, 0, 0, false
 	}
 	return msg, Subscription_ID(v), int(n), int(headers), true

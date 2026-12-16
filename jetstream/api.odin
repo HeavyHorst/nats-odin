@@ -61,7 +61,7 @@ Stream_Config :: struct {
 	sources: []Stream_Origin,
 	subject_transform: Maybe(Stream_Subject_Transform),
 	consumer_limits: Maybe(Stream_Consumer_Limits),
-	allow_msg_counter, allow_atomic, allow_msg_schedules, async_persist: bool,
+	allow_msg_counter, allow_atomic, allow_msg_schedules, async_persist, allow_batched: bool,
 }
 Stream_Origin_Info :: struct {
 	name, filter_subject: string,
@@ -101,7 +101,7 @@ Stream_Info :: struct {
 		first_seq: u64,
 		discard_new_per_subject, deny_delete, mirror_direct: bool,
 		consumer_limits: Maybe(Stream_Consumer_Limits),
-		allow_atomic, allow_msg_schedules: bool,
+		allow_atomic, allow_msg_schedules, allow_batched: bool,
 		persist_mode: string,
 	},
 	state: struct {
@@ -169,6 +169,10 @@ Consumer_Info :: struct {
 		replicas: []struct { name: string, current, offline: bool, active: time.Duration, lag: u64 },
 	}),
 }
+Consumer_Reset :: struct {
+	info: Consumer_Info,
+	reset_seq: u64,
+}
 Consumer_Pause :: struct {
 	paused: bool,
 	pause_until: string, // RFC3339, borrowed until the callback returns.
@@ -181,11 +185,18 @@ Pub_Ack :: struct {
 	domain: string,
 	value: string `json:"val"`,
 }
+Publish_Schedule :: struct {
+	trigger: union { time.Time, time.Duration, string }, // UTC instant, interval, or cron expression.
+	target, source, time_zone: string,
+	ttl: time.Duration, // Applies to generated messages, not the schedule itself.
+	ttl_never, rollup: bool,
+}
 Publish_Conditions :: struct {
 	last_sequence, last_subject_sequence: Maybe(u64), // Explicit zero asserts no previous message.
 	last_subject: string, // Optional subject filter (including wildcards) for last_subject_sequence; defaults to the publish subject.
 	last_msg_id: string,
 	ttl: time.Duration, // At least one second; zero omits the header.
+	schedule: Maybe(Publish_Schedule),
 }
 Publish_Retry :: struct {
 	attempts: int, // Additional sends after protocol 503; zero disables retries.
@@ -237,6 +248,7 @@ Stored_Message_Handler :: #type proc(^nats.Connection, Stored_Message, Error, ra
 
 Stream_Handler :: #type proc(c: ^nats.Connection, value: Stream_Info, err: Error, data: rawptr)
 Consumer_Handler :: #type proc(c: ^nats.Connection, value: Consumer_Info, err: Error, data: rawptr)
+Reset_Handler :: #type proc(c: ^nats.Connection, value: Consumer_Reset, err: Error, data: rawptr)
 Pause_Handler :: #type proc(c: ^nats.Connection, value: Consumer_Pause, err: Error, data: rawptr)
 Publish_Handler :: #type proc(c: ^nats.Connection, value: Pub_Ack, err: Error, data: rawptr)
 Delete_Handler :: #type proc(c: ^nats.Connection, value: Delete_Result, err: Error, data: rawptr)
@@ -329,7 +341,7 @@ stream_create_or_update :: proc(c: ^nats.Connection, config: Stream_Config, hand
 		deadline: time.Tick,
 		sealed, confirm_config: bool,
 	}
-	confirm_config := config.subject_transform != nil || len(config.sources) != 0
+	confirm_config := needs_stream_confirmation(config)
 	p := new_clone(Pending{handler, data, payload, strings.clone(config.name), route,
 		deadline, config.sealed, confirm_config})
 	_, err := rpc_until(Stream_Info, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.UPDATE.%s", config.name), payload,
@@ -356,7 +368,12 @@ stream_configure :: proc(c: ^nats.Connection, config: Stream_Config, handler: St
 	defer delete(payload)
 	return rpc_until(Stream_Info, c, api_subject(&Routed_Subject_Buffer{}, route, "STREAM.%s.%s", action, config.name),
 		payload, handler, data, time.tick_add(time.tick_now(), timeout), expected_stream = config.name,
-		confirm_config = config.subject_transform != nil || len(config.sources) != 0)
+		confirm_config = needs_stream_confirmation(config))
+}
+
+@(private)
+needs_stream_confirmation :: proc(config: Stream_Config) -> bool {
+	return config.subject_transform != nil || len(config.sources) != 0 || config.allow_batched || config.allow_msg_schedules
 }
 
 // Budget for two copies of the config (including normalized source/mirror
@@ -454,7 +471,7 @@ valid_stream_transform :: proc(transform: Stream_Subject_Transform) -> bool {
 	first_seq: Maybe(u64) `json:",omitempty"`,
 	subject_transform: Maybe(Stream_Subject_Transform) `json:",omitempty"`,
 	consumer_limits: Maybe(Stream_Consumer_Limits) `json:",omitempty"`,
-	allow_msg_counter, allow_atomic, allow_msg_schedules: Maybe(bool) `json:",omitempty"`,
+	allow_msg_counter, allow_atomic, allow_msg_schedules, allow_batched: Maybe(bool) `json:",omitempty"`,
 	persist_mode: string `json:",omitempty"`,
 }
 
@@ -494,6 +511,7 @@ stream_config_wire :: proc(config: Stream_Config) -> Stream_Config_Wire {
 	if config.mirror_direct { wire.mirror_direct = true }
 	if config.allow_msg_counter { wire.allow_msg_counter = true }
 	if config.allow_atomic { wire.allow_atomic = true }
+	if config.allow_batched { wire.allow_batched = true }
 	if config.allow_msg_schedules { wire.allow_msg_schedules = true }
 	switch config.retention {
 	case .Limits: // Default on the broker.
@@ -723,6 +741,17 @@ consumer_delete :: proc(c: ^nats.Connection, stream, consumer: string, handler: 
 	return rpc(Delete_Result, c, api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.DELETE.%s.%s", stream, consumer), nil, handler, data, timeout)
 }
 
+// Reset delivery to the broker's default (normally the first unacknowledged
+// message), or pass an inclusive stream sequence. Stop active pulls first.
+consumer_reset :: proc(c: ^nats.Connection, stream, consumer: string, handler: Reset_Handler,
+	data: rawptr = nil, timeout := DEFAULT_TIMEOUT, route: Route = {}, sequence: u64 = 0) -> (nats.Request_ID, nats.Error) {
+	if !valid_name(stream) || !valid_name(consumer) { return 0, .Invalid_Argument }
+	request: struct { seq: Maybe(u64) `json:",omitempty"` }
+	if sequence != 0 { request.seq = sequence }
+	return control(Consumer_Reset, c, api_subject(&Routed_Subject_Buffer{}, route, "CONSUMER.RESET.%s.%s", stream, consumer),
+		request, handler, data, timeout, expected_stream = stream, expected_consumer = consumer)
+}
+
 // Pause delivery until an absolute broker wall-clock time, without replacing
 // the consumer configuration. Use consumer_resume to clear the pause.
 consumer_pause :: proc(c: ^nats.Connection, stream, consumer: string, until: time.Time, handler: Pause_Handler,
@@ -774,10 +803,13 @@ publish_until :: proc(c: ^nats.Connection, subject: string, payload: []byte, han
 	if len(headers) > 128 || (expected_stream != "" && !valid_name(expected_stream)) ||
 	   (conditions.last_subject != "" && (conditions.last_subject_sequence == nil || !valid_filter(conditions.last_subject))) ||
 	   (conditions.ttl != 0 && conditions.ttl < time.Second) { return 0, .Invalid_Argument }
-	fields: [135]nats.Header
+	fields: [128 + 7 + 6]nats.Header // Caller fields, publish conditions, schedule.
 	n := copy(fields[:], headers)
 	for header in headers {
 		if strings.equal_fold(header.name, "Nats-Msg-Id") || strings.equal_fold(header.name, "Nats-Expected-Stream") { return 0, .Invalid_Argument }
+		if conditions.schedule != nil && len(header.name) >= len("Nats-Schedule") &&
+		   strings.equal_fold(header.name[:len("Nats-Schedule")], "Nats-Schedule") &&
+		   (len(header.name) == len("Nats-Schedule") || header.name[len("Nats-Schedule")] == '-') { return 0, .Invalid_Argument }
 		if conditions.last_subject_sequence != nil && strings.equal_fold(header.name, "Nats-Expected-Last-Subject-Sequence-Subject") {
 			return 0, .Invalid_Argument
 		}
@@ -799,6 +831,36 @@ publish_until :: proc(c: ^nats.Connection, subject: string, payload: []byte, han
 	for header in headers {
 		for option in fields[start:n] { if strings.equal_fold(header.name, option.name) { return 0, .Invalid_Argument } }
 	}
+	trigger_buf: [40]byte
+	schedule_ttl_buf: [24]byte
+	if s, present := conditions.schedule.?; present {
+		if !valid_filter(s.target) || strings.contains_any(s.target, "*>") || s.target == subject ||
+		   (s.source != "" && (!valid_filter(s.source) || strings.contains_any(s.source, "*>"))) ||
+		   s.ttl < 0 || (s.ttl_never && s.ttl != 0) { return 0, .Invalid_Argument }
+		trigger: string
+		switch v in s.trigger {
+		case time.Time:
+			stamp, ok := time.time_to_rfc3339(v, include_nanos = false)
+			defer delete(stamp)
+			if !ok || s.time_zone != "" { return 0, .Invalid_Argument }
+			trigger = fmt.bprintf(trigger_buf[:], "@at %s", stamp)
+		case time.Duration:
+			if v < time.Second || s.time_zone != "" { return 0, .Invalid_Argument }
+			trigger = fmt.bprintf(trigger_buf[:], "@every %dns", i64(v))
+		case string:
+			trigger = strings.trim_space(v)
+			if trigger == "" || strings.has_prefix(trigger, "@at ") || strings.has_prefix(trigger, "@every ") { return 0, .Invalid_Argument }
+		case nil: return 0, .Invalid_Argument
+		}
+		fields[n] = {"Nats-Schedule", trigger}; n += 1
+		fields[n] = {"Nats-Schedule-Target", s.target}; n += 1
+		if s.source != "" { fields[n] = {"Nats-Schedule-Source", s.source}; n += 1 }
+		if s.time_zone != "" { fields[n] = {"Nats-Schedule-Time-Zone", s.time_zone}; n += 1 }
+		if s.rollup { fields[n] = {"Nats-Schedule-Rollup", "sub"}; n += 1 }
+		if s.ttl_never || s.ttl != 0 {
+			fields[n] = {"Nats-Schedule-TTL", "never" if s.ttl_never else fmt.bprintf(schedule_ttl_buf[:], "%dns", i64(s.ttl))}; n += 1
+		}
+	}
 	return rpc_until(Pub_Ack, c, {subject = subject}, payload, handler, data, deadline, fields[:n], expected_stream, publish_retry = retry)
 }
 
@@ -806,7 +868,7 @@ publish_until :: proc(c: ^nats.Connection, subject: string, payload: []byte, han
 RPC :: struct($T: typeid) {
 	handler: proc(^nats.Connection, T, Error, rawptr),
 	data: rawptr,
-	expected_stream: string,
+	expected_stream, expected_consumer: string,
 	allocator: mem.Allocator,
 	config_payload: []byte,
 	confirm_config, upsert_update, publish_response: bool,
@@ -815,13 +877,13 @@ RPC :: struct($T: typeid) {
 @(private)
 control :: proc($T: typeid, c: ^nats.Connection, subject: RPC_Target, value: any,
 	handler: proc(^nats.Connection, T, Error, rawptr), data: rawptr, timeout: time.Duration,
-	expected_stream := "", confirm_config := false) -> (nats.Request_ID, nats.Error) {
+	expected_stream := "", confirm_config := false, expected_consumer := "") -> (nats.Request_ID, nats.Error) {
 	if timeout <= 0 { return 0, .Invalid_Argument }
 	payload, err := json.marshal(value)
 	if err != nil { return 0, .Invalid_Argument }
 	defer delete(payload)
 	return rpc_until(T, c, subject, payload, handler, data, time.tick_add(time.tick_now(), timeout),
-		expected_stream = expected_stream, confirm_config = confirm_config)
+		expected_stream = expected_stream, confirm_config = confirm_config, expected_consumer = expected_consumer)
 }
 
 @(private)
@@ -836,16 +898,18 @@ rpc :: proc($T: typeid, c: ^nats.Connection, subject: RPC_Target, payload: []byt
 rpc_until :: proc($T: typeid, c: ^nats.Connection, target: RPC_Target, payload: []byte,
 	handler: proc(^nats.Connection, T, Error, rawptr), data: rawptr, deadline: time.Tick,
 	headers: []nats.Header = nil, expected_stream := "", confirm_config := false, upsert_update := false,
-	publish_retry: Maybe(Publish_Retry) = nil) -> (nats.Request_ID, nats.Error) {
+	publish_retry: Maybe(Publish_Retry) = nil, expected_consumer := "") -> (nats.Request_ID, nats.Error) {
 	if handler == nil { return 0, .Invalid_Argument }
 	p := new_clone(RPC(T){handler = handler, data = data, expected_stream = strings.clone(expected_stream),
 		allocator = context.allocator, confirm_config = confirm_config, upsert_update = upsert_update})
+	when T == Consumer_Reset { p.expected_consumer = strings.clone(expected_consumer) }
 	when T == Pub_Ack { p.publish_response = publish_retry != nil }
 	when T == Stream_Info { if confirm_config { p.config_payload = slice.clone(payload) } }
 	on_reply := proc(c: ^nats.Connection, msg: nats.Message, err: nats.Error, data: rawptr) {
 		p := (^RPC(T))(data)^
 		free((^RPC(T))(data), p.allocator)
 		defer delete(p.expected_stream, p.allocator)
+		defer delete(p.expected_consumer, p.allocator)
 		defer delete(p.config_payload, p.allocator)
 		when T == Pub_Ack {
 			if err == .No_Responders && p.publish_response { p.handler(c, {}, Client_Error.No_Stream_Response, p.data); return }
@@ -888,7 +952,7 @@ rpc_until :: proc($T: typeid, c: ^nats.Connection, target: RPC_Target, payload: 
 				}
 			}
 			p.handler(c, {}, api_error, p.data)
-		} else if !decode_response(msg.data, &value, p.expected_stream, mem.dynamic_arena_allocator(&arena)) {
+		} else if !decode_response(msg.data, &value, p.expected_stream, mem.dynamic_arena_allocator(&arena), p.expected_consumer) {
 			p.handler(c, {}, Client_Error.Invalid_Response, p.data)
 		} else {
 			when T == Consumer_Info {
@@ -911,14 +975,19 @@ rpc_until :: proc($T: typeid, c: ^nats.Connection, target: RPC_Target, payload: 
 	} else {
 		id, err = api_request_until(c, target, payload, deadline, on_reply, p, headers, large_reply = T == Stream_Subjects_Page)
 	}
-	if err != .None { delete(p.expected_stream); delete(p.config_payload); free(p) }
+	if err != .None { delete(p.expected_stream); delete(p.expected_consumer); delete(p.config_payload); free(p) }
 	return id, err
 }
 
 @(private)
 stream_config_confirmed :: proc(payload: []byte, info: Stream_Info, a: mem.Allocator) -> bool {
-	requested: struct { subject_transform: Maybe(Stream_Subject_Transform), sources: []Stream_Origin }
+	requested: struct {
+		subject_transform: Maybe(Stream_Subject_Transform), sources: []Stream_Origin,
+		allow_batched, allow_msg_schedules: bool,
+	}
 	if json.unmarshal(payload, &requested, .JSON, a) != nil ||
+	   (requested.allow_batched && !info.config.allow_batched) ||
+	   (requested.allow_msg_schedules && !info.config.allow_msg_schedules) ||
 	   (requested.subject_transform != nil && info.config.subject_transform == nil) { return false }
 	if len(requested.sources) == 0 { return true }
 	if len(requested.sources) != len(info.config.sources) { return false }
@@ -946,7 +1015,7 @@ pub_ack_fields :: proc(body: string, allocator: mem.Allocator) -> (map[string]Bu
 }
 
 @(private)
-decode_response :: proc(data: []byte, value: ^$T, expected_stream: string, allocator: mem.Allocator) -> bool {
+decode_response :: proc(data: []byte, value: ^$T, expected_stream: string, allocator: mem.Allocator, expected_consumer := "") -> bool {
 	when T == Stream_Subjects_Page {
 		return decode_stream_subjects_page(data, value, expected_stream, allocator)
 	} else when T == Streams_Page || T == Consumers_Page {
@@ -972,6 +1041,12 @@ decode_response :: proc(data: []byte, value: ^$T, expected_stream: string, alloc
 		}
 		value^ = {total, offset, limit, rows, wire.missing, wire.offline}
 		return true
+	} else when T == Consumer_Reset {
+		fields, ok := raw_json_fields(string(data), allocator)
+		if !ok || !valid_object_wire_uint(fields["reset_seq"].value, max(u64)) { return false }
+		value.reset_seq, ok = strconv.parse_u64(fields["reset_seq"].value, 10)
+		return ok && value.reset_seq != 0 && decode_response(data, &value.info, expected_stream, allocator) &&
+		       value.info.stream_name == expected_stream && value.info.name == expected_consumer
 	} else when T == Consumer_Info {
 		if json.unmarshal(data, value, .JSON, allocator) != nil { return false }
 		value.config.ephemeral = value.config.durable_name == ""

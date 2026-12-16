@@ -6,6 +6,21 @@ import "core:testing"
 import "core:time"
 
 @(test)
+test_connection_limits_rejected_before_dial :: proc(t: ^testing.T) {
+	c: Connection
+	for options in ([?]Client_Options{
+		{max_in_payload = -1}, {max_in_payload = 64 * 1024 * 1024 + 1},
+		{max_pending = 2 * 1024 * 1024 - 1}, {max_pending = 128 * 1024 * 1024 + 1},
+	}) {
+		testing.expect_value(t, connect(&c, {}, client = options), .Invalid_Argument)
+	}
+	// The reconnect buffer must leave space for subscription replay.
+	reconnect := Reconnect_Options{max_attempts = 1, wait = time.Second, buffer_bytes = 3 * 1024 * 1024}
+	testing.expect_value(t, connect(&c, {}, reconnect = reconnect, client = {max_pending = 4 * 1024 * 1024}), .Invalid_Argument)
+	testing.expect_value(t, c.state, .Idle)
+}
+
+@(test)
 test_rtt_ping_order_and_timeout :: proc(t: ^testing.T) {
 	assert(nbio.acquire_thread_event_loop() == nil)
 	defer nbio.release_thread_event_loop()
