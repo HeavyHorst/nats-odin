@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mode=${1:-test}
-case "$mode" in test|bench|auth|auth-tls|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|jetstream-replicas|kv|object) ;; *) echo "usage: bash tools/verify.sh [test|bench|auth|auth-tls|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|jetstream-replicas|kv|object]" >&2; exit 2 ;; esac
+case "$mode" in test|bench|auth|auth-tls|pq-migration|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|jetstream-replicas|kv|object) ;; *) echo "usage: bash tools/verify.sh [test|bench|auth|auth-tls|pq-migration|tls|reconnect|heartbeat|permissions|core|ws|wss|jetstream|jetstream-replicas|kv|object]" >&2; exit 2 ;; esac
 port=${NATS_PORT:-4422}
 server=${NATS_SERVER:-nats-server}
 mkdir -p .amp/in
@@ -311,7 +311,7 @@ verify_reconnect() {
     return "$result"
 }
 
-if [[ $mode == tls || $mode == reconnect || $mode == wss || $mode == auth-tls ]]; then
+if [[ $mode == tls || $mode == reconnect || $mode == wss || $mode == auth-tls || $mode == pq-migration ]]; then
     umask 077
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 \
         -subj /CN=Local-Test-CA -keyout "$scratch/ca.key" -out "$scratch/ca.pem" 2>"$scratch/openssl.log"
@@ -327,6 +327,35 @@ if [[ $mode == tls || $mode == reconnect || $mode == wss || $mode == auth-tls ]]
         openssl x509 -req -in "$scratch/$identity.csr" -CA "$scratch/ca.pem" -CAkey "$scratch/ca.key" \
             -CAcreateserial -days 1 -extfile "$scratch/ext" -out "$scratch/$identity.pem" 2>>"$scratch/openssl.log"
     done
+fi
+if [[ $mode == pq-migration ]]; then
+    python3 -E tools/pq_migration.py "$scratch"
+    for step in {0..8}; do
+        log="$scratch/$step.log"
+        : >"$log"
+        "$server" -a 127.0.0.1 -p "$port" -c "$scratch/$step.conf" >"$log" 2>&1 &
+        server_pid=$!
+        wait_for_log 'Server is ready' "$log" "$server_pid"
+        # Both probes use reply.odin. Finish the reconnect before starting new clients.
+        if [[ $step == 8 ]]; then
+            wait "$probe_pid" || { cat "$scratch/rotation.log"; exit 1; }
+            probe_pid=
+            cat "$scratch/rotation.log"
+        fi
+        timeout 15 "$scratch/odin" pq-migration "$endpoint" "$scratch" "$step"
+        if [[ $step == 7 ]]; then
+            cp "$scratch/5-u.creds" "$scratch/current.creds"
+            : >"$scratch/rotation.log"
+            timeout 15 "$scratch/odin" pq-rotate "$endpoint" "$scratch" >"$scratch/rotation.log" 2>&1 &
+            probe_pid=$!
+            wait_for_log ROTATION_READY "$scratch/rotation.log" "$probe_pid"
+            cp "$scratch/6-u.creds" "$scratch/current.creds"
+        fi
+        kill "$server_pid"
+        wait "$server_pid"
+        server_pid=
+    done
+    exit
 fi
 if [[ $mode == tls || $mode == reconnect || $mode == wss ]]; then
     if [[ $mode == wss ]]; then

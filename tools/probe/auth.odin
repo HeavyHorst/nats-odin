@@ -85,7 +85,7 @@ read_fixture :: proc(directory, name: string) -> []byte {
 	return data
 }
 
-assert_auth :: proc(endpoint: net.Endpoint, auth: nats.Auth, valid: bool, tls: Maybe(nats.TLS_Options), client := nats.Client_Options{}) {
+assert_auth :: proc(endpoint: net.Endpoint, auth: nats.Auth, valid: bool, tls: Maybe(nats.TLS_Options), client := nats.Client_Options{}, scoped: Maybe(bool) = nil) {
 	connection: nats.Connection
 	assert(nats.connect(&connection, endpoint, auth = auth, tls = tls, client = client) == .None)
 	for connection.state != .Ready && connection.state != .Closed {
@@ -102,7 +102,12 @@ assert_auth :: proc(endpoint: net.Endpoint, auth: nats.Auth, valid: bool, tls: M
 		assert(nats.publish(&connection, "odin.test", delivery.expected, reply = "reply.odin") == .None)
 		for replies == 0 && connection.state == .Ready { assert(nbio.tick(time.Second) == nil) }
 		assert(delivery.count == 1 && replies == 1)
+		if scoped != nil { assert(nats.publish(&connection, "outside.scope", nil) == .None) }
 		flush(&connection)
+		if limited, check := scoped.?; check {
+			expected: nats.Error = .Permission_Violation if limited else .None
+			assert(nats.last_error(&connection) == expected)
+		}
 		close(&connection)
 	} else {
 		assert(connection.state == .Closed)

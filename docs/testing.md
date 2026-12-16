@@ -15,6 +15,7 @@ bash tools/verify.sh test
 ```sh
 bash tools/verify.sh auth
 bash tools/verify.sh auth-tls
+bash tools/verify.sh pq-migration
 bash tools/verify.sh tls
 bash tools/verify.sh reconnect
 bash tools/verify.sh heartbeat
@@ -29,6 +30,7 @@ bash tools/ws-probe/verify-burst.sh
 | --- | --- | --- |
 | `auth` | Go 1.27+, NATS Server 2.15.4+ | Tests valid and invalid NKeys, JWTs and `.creds` for Ed25519 and ML-DSA-44/65/87, plus password and token auth. |
 | `auth-tls` | Go 1.27+, OpenSSL 3.5+ with CLI, NATS Server 2.15.4+, two ports after `NATS_PORT` | Requires X25519MLKEM768 on both brokers. Tests ML-DSA-44/65/87 with NKeys, JWTs and `.creds`, invalid credentials and binary request/reply. Stops the primary and checks reauthentication, subscription replay and ordered delivery of buffered messages on the secondary. |
+| `pq-migration` | `nsc` 2.16.0+, NATS Server 2.15.4+, OpenSSL 3.5+ with CLI, Python 3 | Runs the [NSC migration](https://github.com/nats-io/nsc/blob/main/pq-migration-notes.md) over X25519MLKEM768, including scoped users and credential rotation on reconnect. |
 | `tls` | OpenSSL 3.5+ with CLI, NATS Server 2.15.4+, Python 3 | Tests INFO-first, TLS-first, mutual TLS, invalid peers, no plaintext fallback, and required X25519MLKEM768 against hybrid-only and X25519-only brokers. |
 | `reconnect` | `openssl` CLI and four ports after `NATS_PORT` | Stops loopback brokers to test TCP/TLS failover and discovery in a two-node cluster. |
 | `heartbeat` | Python 3 | Drops relayed traffic without closing the socket. Checks idle reconnect and that a heartbeat PONG cannot complete a flush. |
@@ -40,6 +42,24 @@ On Linux, set `OPENSSL_LEGACY_LIB_DIR` to a directory containing OpenSSL 3.0's
 `libssl.so.3` and `libcrypto.so.3` when running `bash tools/verify.sh tls`.
 An extra probe loads those libraries and checks that strict mode returns `.TLS`
 before dialing and that the same client can then connect with default TLS.
+
+### Post-quantum migration
+
+`pq-migration` creates an isolated `nsc -H` store, backs it up and runs
+`nsc validate -A` at each stage. It starts a fresh loopback broker for each
+snapshot. The operator moves to ML-DSA-44, the account keeps its ID while
+moving to ML-DSA-65, and the regular and scoped users move to ML-DSA-87 and
+ML-DSA-44 respectively. The test directory, including the backup and keys,
+is removed on exit.
+
+The suite tries each generation of `.creds` against every subsequent snapshot.
+For each successful login it checks that only the regular user can publish
+outside the copied role's subject list.
+Removing the old signing keys in step 7 invalidates the original credentials.
+The Ed25519 users re-signed in step 5 can still connect until a separate
+revocation. Across that last broker restart, one Odin process reloads the
+step 6 credentials through `Client_Options.credentials` and receives a message
+on its existing subscription.
 
 ## JetStream, Key/Value, and Object Store suites
 

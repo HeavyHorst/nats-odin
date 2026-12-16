@@ -76,6 +76,8 @@ main :: proc() {
 		integration_jetstream_messages_ws_reconnect(os.args[3], tls)
 		integration_jetstream_consume_ws_shutdown(os.args[3], tls)
 	case "bench": benchmark(endpoint)
+	case "pq-migration": integration_pq_migration(endpoint, os.args[3], os.args[4])
+	case "pq-rotate": integration_pq_rotation(endpoint, os.args[3])
 	case "auth":
 		assert(len(os.args) == 5 || len(os.args) == 6)
 		tls: Maybe(nats.TLS_Options)
